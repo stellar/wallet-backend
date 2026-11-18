@@ -2,11 +2,14 @@ package datamigrations
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
 	"github.com/stellar/go-stellar-sdk/toid"
+	"github.com/stellar/go-stellar-sdk/xdr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -444,6 +447,95 @@ func TestRunner_CancelWhileWaitingToRebuildIndexesIsNotDone(t *testing.T) {
 
 	row := f.row(t, ctx)
 	assert.Equal(t, data.DataMigrationInProgress, row.Status)
+	assert.Equal(t, f.oldest, row.CursorLedger)
+	assert.Nil(t, row.LastError)
+}
+
+// oneWorkerFailsBackend serves the fixture's ledgers, except that while failing is set it
+// refuses failSeq, and only after gate returns. It counts the reads of watchSeq.
+type oneWorkerFailsBackend struct {
+	fakeBackend
+	failSeq, watchSeq uint32
+	failing           *atomic.Bool
+	watchReads        *atomic.Int32
+	gate              func()
+}
+
+func (b *oneWorkerFailsBackend) GetLedger(ctx context.Context, seq uint32) (xdr.LedgerCloseMeta, error) {
+	if seq == b.watchSeq {
+		b.watchReads.Add(1)
+	}
+	if seq == b.failSeq && b.failing.Load() {
+		b.gate()
+		return xdr.LedgerCloseMeta{}, fmt.Errorf("ledger %d is not served", seq)
+	}
+	return b.fakeBackend.GetLedger(ctx, seq)
+}
+
+// One worker of a slice commits its ledger range and the other fails. The cursor stays
+// above the slice, every attempt starts both workers again, and the next run rewrites the
+// whole slice, the committed range included.
+func TestRunner_OneWorkerFailingRedoesTheWholeSlice(t *testing.T) {
+	ctx := context.Background()
+	withRunnerSizes(t, 2, 1) // with two workers: slices of four ledgers, two ranges of two
+	f := newRunnerFixture(t, ctx)
+	f.runner.Workers = 2
+
+	// The first slice is [108, 111]: one worker has [108, 109], the other [110, 111].
+	// Ledger 109 is refused only once the other worker's rows of ledger 110 are committed,
+	// so the slice fails with one range written.
+	var (
+		failing        atomic.Bool
+		reads110       atomic.Int32
+		otherCommitted atomic.Bool
+	)
+	failing.Store(true)
+	gate := func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			var unwritten int
+			err := f.pool.QueryRow(ctx, `SELECT count(*) FROM transactions WHERE ledger_number = 110 AND memo_type IS NULL`).Scan(&unwritten)
+			if err == nil && unwritten == 0 {
+				otherCommitted.Store(true)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	f.runner.BackendFactory = func(context.Context) (ledgerbackend.LedgerBackend, error) {
+		return &oneWorkerFailsBackend{
+			fakeBackend: fakeBackend{ledgers: f.ledgers},
+			failSeq:     109, watchSeq: 110,
+			failing: &failing, watchReads: &reads110, gate: gate,
+		}, nil
+	}
+
+	err := f.runner.Run(ctx, memoMigration)
+	require.ErrorContains(t, err, "ledgers [108, 111] failed 3 times")
+	require.True(t, otherCommitted.Load(), "the other worker committed before the failure")
+
+	row := f.row(t, ctx)
+	assert.Equal(t, data.DataMigrationInProgress, row.Status)
+	assert.Equal(t, f.latest+1, row.CursorLedger, "the cursor does not move past a slice with a failed worker")
+	require.NotNil(t, row.LastError)
+	assert.Equal(t, int32(3), reads110.Load(), "every attempt starts the committed worker again")
+	got := f.memos(t, ctx)
+	for toID, want := range f.want {
+		switch uint32(toid.Parse(toID).LedgerSequence) {
+		case 110:
+			assert.Equal(t, want, got[toID], "the committed range is written although the slice failed")
+		case 109:
+			assert.Equal(t, int16(-1), got[toID].MemoType, "the failed ledger is not written")
+		}
+	}
+
+	// Once ledger 109 is served, the next run starts at the same slice and rewrites all of it.
+	failing.Store(false)
+	require.NoError(t, f.runner.Run(ctx, memoMigration))
+	assert.Equal(t, int32(4), reads110.Load(), "the committed range is read and written again")
+	assert.Equal(t, f.want, f.memos(t, ctx), "every row carries the memo its ledger says")
+	row = f.row(t, ctx)
+	assert.Equal(t, data.DataMigrationDone, row.Status)
 	assert.Equal(t, f.oldest, row.CursorLedger)
 	assert.Nil(t, row.LastError)
 }
