@@ -1,5 +1,5 @@
-// memo_migration_test.go tests that `data-migrate run transactions-memo` restores memos
-// on history ingested before the memo columns existed.
+// memo_migration_test.go tests that `data-migrate run 2026-11-10-transactions-memo`
+// restores memos on history ingested before the memo columns existed.
 package integrationtests
 
 import (
@@ -15,7 +15,7 @@ import (
 	"github.com/stellar/wallet-backend/pkg/wbclient/types"
 )
 
-const memoMigrationName = "transactions-memo"
+const memoMigrationName = "2026-11-10-transactions-memo"
 
 // MemoMigrationTestSuite rewinds the database to its pre-memo shape (memo columns
 // NULL, no data_migrations row) and checks the operator sequence: the command refuses

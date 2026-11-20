@@ -124,7 +124,7 @@ Chunk skipping is on for these columns. It lets queries that filter on them skip
 | `memo_type` | `SMALLINT` | XDR `MemoType` discriminant: 0 none, 1 text, 2 id, 3 hash, 4 return |
 | `memo` | `BYTEA` | Raw value bytes: text as-is, id as 8-byte big-endian, hash and return as 32 bytes. `NULL` for none. |
 
-Both columns `NULL` means the `transactions-memo` data migration has not reached the row yet. See [data migrations](database.md#data-migrations).
+Both columns `NULL` means the `2026-11-10-transactions-memo` data migration has not reached the row yet. See [data migrations](database.md#data-migrations).
 
 Each migration drops the single-column `ledger_created_at` index TimescaleDB creates by default. No query filters these tables by `ledger_created_at` alone.
 

@@ -143,13 +143,13 @@ Changes that affect the upgrade itself, newest first.
 
 ### Transaction memos
 
-The release adds `Transaction.memoType` and `Transaction.memo` to the API and ships the `transactions-memo` [data migration](data-migrations.md). Follow the normal [procedure](#procedure), then run the data migration.
+The release adds `Transaction.memoType` and `Transaction.memo` to the API and ships the `2026-11-10-transactions-memo` [data migration](data-migrations.md). Follow the normal [procedure](#procedure), then run the data migration.
 
 | Stage | What happens |
 | --- | --- |
 | `migrate up` | Adds nullable `memo_type` and `memo` columns to `transactions` and creates the `data_migrations` table. The column change is metadata-only, so it is fast on any history size |
-| First `ingest` start | Live ingestion writes memos from its resume ledger onward. The ingester records `transactions-memo` as `pending`, with that ledger as its boundary |
-| `data-migrate run transactions-memo` | Rewrites older rows newest-first, down to `oldest_ingest_ledger`. Run it as a one-off process after the ingester has started. See [data migrations](data-migrations.md#order-of-operations) |
+| First `ingest` start | Live ingestion writes memos from its resume ledger onward. The ingester records `2026-11-10-transactions-memo` as `pending`, with that ledger as its boundary |
+| `data-migrate run 2026-11-10-transactions-memo` | Rewrites older rows newest-first, down to `oldest_ingest_ledger`. Run it as a one-off process after the ingester has started. See [data migrations](data-migrations.md#order-of-operations) |
 
 Until the data migration reaches a transaction, its `memoType` and `memo` are `null`, and a memo filter does not match it. After it, `memoType` is `NONE` for a transaction without a memo.
 
