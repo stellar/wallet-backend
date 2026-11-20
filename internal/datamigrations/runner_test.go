@@ -27,7 +27,7 @@ import (
 	"github.com/stellar/wallet-backend/internal/utils"
 )
 
-const memoMigration = "transactions-memo"
+const memoMigration = "2026-11-10-transactions-memo"
 
 // fakeBackend serves the ledgers in its map and fails GetLedger for any other one, as an
 // RPC past its retention window would.

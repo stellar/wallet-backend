@@ -33,8 +33,10 @@ type Deps struct {
 
 // Migration rewrites the history rows of one ledger at a time.
 type Migration interface {
-	// Name identifies the migration in data_migrations and on the command line. It never
-	// changes once released; a later fix to the same data is a new migration.
+	// Name identifies the migration in data_migrations and on the command line. It is
+	// YYYY-MM-DD-<what-it-rewrites>, dated the day the migration is added, for example
+	// 2026-11-10-transactions-memo. It never changes once released; a later fix to the same
+	// data is a new migration.
 	Name() string
 	// Tables lists the hypertables Apply writes to. Their compressed chunks are
 	// recompressed once the walk has passed them.
@@ -46,7 +48,8 @@ type Migration interface {
 	Apply(ctx context.Context, deps Deps, dbTx pgx.Tx, rows []any) error
 }
 
-// All is every data migration this binary knows.
+// All is every data migration this binary knows, in ascending order by name, which is the
+// order the migrations were added.
 var All = []Migration{
 	transactionsMemo{},
 }

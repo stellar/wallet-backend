@@ -31,7 +31,7 @@ The data migrations this release knows:
 
 | Name | Rewrites | Until it reaches a row |
 | --- | --- | --- |
-| `transactions-memo` | `memo_type` and `memo` on `transactions`. See [Transaction memos](upgrading.md#transaction-memos) | `Transaction.memoType` and `Transaction.memo` are `null`, and a memo filter does not match the transaction |
+| `2026-11-10-transactions-memo` | `memo_type` and `memo` on `transactions`. See [Transaction memos](upgrading.md#transaction-memos) | `Transaction.memoType` and `Transaction.memo` are `null`, and a memo filter does not match the transaction |
 
 ## Which command fixes which data
 
@@ -65,7 +65,7 @@ A data migration rewrites each ledger from that ledger alone. Data that depends 
    ```bash
    DATABASE_URL=<DATABASE_URL> NETWORK_PASSPHRASE=<NETWORK_PASSPHRASE> \
      LEDGER_BACKEND_TYPE=datastore DATASTORE_BUCKET_PATH=<DATASTORE_BUCKET_PATH> \
-     wallet-backend data-migrate run transactions-memo
+     wallet-backend data-migrate run 2026-11-10-transactions-memo
    ```
 
    Verify: the process exits with status 0 and `data-migrate status` shows `done`.
@@ -132,7 +132,7 @@ WHERE proc_name = 'transaction_hashes_maintenance'
    OR (proc_name = 'policy_compression' AND hypertable_name = 'transactions');
 ```
 
-`hypertable_name` is the table the migration writes. `transactions-memo` writes `transactions`. This advice follows from the timeline of one observed slowdown. It was not tested in a second run.
+`hypertable_name` is the table the migration writes. `2026-11-10-transactions-memo` writes `transactions`. This advice follows from the timeline of one observed slowdown. It was not tested in a second run.
 
 ### Workers
 
@@ -175,8 +175,8 @@ DATABASE_URL=<DATABASE_URL> wallet-backend data-migrate status
 ```
 
 ```text
-NAME               STATUS       BOUNDARY    CURSOR    FLOOR     STARTED                 FINISHED  LAST ERROR
-transactions-memo  in_progress  <BOUNDARY>  <CURSOR>  <FLOOR>   <YYYY-MM-DDTHH:MM:SSZ>  -         -
+NAME                          STATUS       BOUNDARY    CURSOR    FLOOR     STARTED                 FINISHED  LAST ERROR
+2026-11-10-transactions-memo  in_progress  <BOUNDARY>  <CURSOR>  <FLOOR>   <YYYY-MM-DDTHH:MM:SSZ>  -         -
 ```
 
 | Column | Meaning |
@@ -242,7 +242,7 @@ LIMIT 20;
 | `cmd/data_migrate.go` | `data-migrate run` and `data-migrate status` options and output |
 | `internal/datamigrations/runner.go` | Lock, source check, walk, retries, recompression |
 | `internal/datamigrations/migration.go` | `Migration` interface and the list of known migrations |
-| `internal/datamigrations/transactions_memo.go` | `transactions-memo` |
+| `internal/datamigrations/transactions_memo.go` | `2026-11-10-transactions-memo` |
 | `internal/data/data_migrations.go` | `data_migrations` reads and writes |
 | `internal/services/ingest_live.go` | Records each migration's boundary on start |
 | `internal/metrics/data_migration.go` | Data migration metrics |

@@ -2,7 +2,7 @@
 
 For a contributor whose change alters what the indexer writes for history rows: a new column, or a corrected value. After following these steps, deployments that ingested history with an earlier release can rewrite those rows with `data-migrate run <name>`.
 
-`transactions-memo` is the reference implementation. Every code block below is trimmed from it. Read [Data migrations](../deploy/data-migrations.md) first for how operators run one.
+`2026-11-10-transactions-memo` is the reference implementation. Every code block below is trimmed from it. Read [Data migrations](../deploy/data-migrations.md) first for how operators run one.
 
 ## Contents
 
@@ -64,7 +64,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 
    | Method | Returns | Rules |
    | --- | --- | --- |
-   | `Name` | the name in `data_migrations` and on the command line | Lower-case, hyphenated. Permanent once released |
+   | `Name` | the name in `data_migrations` and on the command line | `YYYY-MM-DD-<what-it-rewrites>`, lower-case and hyphenated, dated the day you add the migration. Permanent once released |
    | `Tables` | the hypertables `Apply` writes | The runner lists their compressed chunks before the walk, compresses again each one the walk wrote to, and rebuilds its indexes. A table left out keeps its written chunks partly decompressed |
    | `Extract` | the rows to write for one ledger, as `[]any` | Pure: reads only the ledger and `Deps`. No database access. Runs concurrently across workers |
    | `Apply` | error | Writes the rows `Extract` returned for one batch of up to 1,000 consecutive ledgers, inside `dbTx`, which commits after it. Called once per batch per worker, concurrently across workers on different ledger ranges. Idempotent |
@@ -74,7 +74,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
    ```go
    type transactionsMemo struct{}
 
-   func (transactionsMemo) Name() string { return "transactions-memo" }
+   func (transactionsMemo) Name() string { return "2026-11-10-transactions-memo" }
 
    func (transactionsMemo) Tables() []string { return []string{"transactions"} }
 
@@ -113,7 +113,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 
 4. **Register it in `All`.**
 
-   Add the type to `All` in `internal/datamigrations/migration.go`:
+   Add the type at the end of `All` in `internal/datamigrations/migration.go`. Names in `All` are in ascending order, so the date prefix keeps them in the order they were added. `TestAll_NamesAreDatedAndAscending` checks the order and the name format:
 
    ```go
    var All = []Migration{
@@ -127,7 +127,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 
 5. **Add tests.**
 
-   | Kind | Where `transactions-memo`'s live | Covers |
+   | Kind | Where `2026-11-10-transactions-memo`'s live | Covers |
    | --- | --- | --- |
    | Runner tests | `internal/datamigrations/runner_test.go`, `runner_failure_test.go`, `runner_overlap_test.go` | Walk order, workers, recompression, resume from the cursor, a failing slice that records `last_error` and then resumes, cancellation, index rebuilds, and the cases that do not run |
    | Integration | `internal/integrationtests/memo_migration_test.go` | Clears memos on a real database, runs `data-migrate run`, and checks every row |
@@ -157,6 +157,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 | `Apply` is idempotent | An interrupted run redoes up to one slice. A ledger written twice must end the same as written once |
 | `Apply` is safe to call concurrently | With `--data-migration-workers` above 1, workers call it at the same time on different ledger ranges, each in its own transaction. It must not depend on rows another call writes |
 | The name is permanent | `done` is final. A later fix to the same data is a migration with a new name, so deployments that finished the first one run the fix too |
+| The name starts with the day the migration is added | `YYYY-MM-DD-<what-it-rewrites>`. Names sort in the order the migrations were added, in `All`, in `data-migrate status`, and in the `data_migrations` table |
 | `Apply` writes only the rows of the ledgers it is given | The runner gives it only ledgers below the boundary. The live ingester writes every ledger from the boundary on, and the two never coordinate |
 | No tuning knobs | Slice size per worker, flush size, and retries are constants in `runner.go`. `--data-migration-workers` is the only tuning option, and operators run every migration the same way |
 
@@ -175,7 +176,7 @@ Model the delete on `DeleteNamespaceLedgerRange` in `internal/data/statechanges.
 
 ## Checklist
 
-Files touched for `transactions-memo`:
+Files touched for `2026-11-10-transactions-memo`:
 
 | Path | Purpose |
 | --- | --- |
@@ -186,7 +187,7 @@ Files touched for `transactions-memo`:
 | `internal/data/transactions.go` | `TransactionMemo` and `BatchUpdateMemo` |
 | `internal/datamigrations/transactions_memo.go` | The `Migration` |
 | `internal/datamigrations/migration.go` | Registers it in `All` |
-| `internal/datamigrations/runner_test.go` | Runner tests on `transactions-memo` |
+| `internal/datamigrations/runner_test.go` | Runner tests on `2026-11-10-transactions-memo` |
 | `internal/integrationtests/memo_migration_test.go` | End-to-end migration test |
 | `docs/deploy/data-migrations.md` | Known migrations table |
 | `docs/deploy/upgrading.md` | Release note |

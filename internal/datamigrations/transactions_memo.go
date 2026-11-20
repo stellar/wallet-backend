@@ -17,7 +17,7 @@ import (
 // columns existed, from each transaction's envelope.
 type transactionsMemo struct{}
 
-func (transactionsMemo) Name() string { return "transactions-memo" }
+func (transactionsMemo) Name() string { return "2026-11-10-transactions-memo" }
 
 func (transactionsMemo) Tables() []string { return []string{"transactions"} }
 
