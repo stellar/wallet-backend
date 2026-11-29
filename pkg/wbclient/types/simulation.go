@@ -14,17 +14,22 @@ type SimulatedStateChanges struct {
 	// Tokens is display metadata for the tokens the state changes reference.
 	// A token the server has never indexed has no entry.
 	Tokens []SimulatedTokenMetadata `json:"tokens"`
+	// AuthEntries are the authorization entries RPC simulation reported for a
+	// contract call, each as base64 SorobanAuthorizationEntry XDR. Empty for
+	// classic transactions.
+	AuthEntries []string `json:"authEntries"`
 }
 
 // UnmarshalJSON decodes each state change into its concrete type. The GraphQL
-// schema declares stateChanges and tokens as non-null lists of non-null
-// elements, so a missing or null list, or a null element, is a malformed
+// schema declares stateChanges, tokens and authEntries as non-null lists of
+// non-null elements, so a missing or null list, or a null element, is a malformed
 // server response and is rejected.
 func (s *SimulatedStateChanges) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		LatestLedger uint32                    `json:"latestLedger"`
 		StateChanges []json.RawMessage         `json:"stateChanges"`
 		Tokens       []*SimulatedTokenMetadata `json:"tokens"`
+		AuthEntries  []*string                 `json:"authEntries"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("unmarshaling simulated state changes: %w", err)
@@ -56,9 +61,21 @@ func (s *SimulatedStateChanges) UnmarshalJSON(data []byte) error {
 		tokens = append(tokens, *token)
 	}
 
+	if raw.AuthEntries == nil {
+		return fmt.Errorf("simulated state changes missing required authEntries field: the GraphQL schema declares authEntries as non-null")
+	}
+	authEntries := make([]string, 0, len(raw.AuthEntries))
+	for i, authEntry := range raw.AuthEntries {
+		if authEntry == nil {
+			return fmt.Errorf("simulated auth entry at index %d is null: the GraphQL schema declares authEntries elements as non-null", i)
+		}
+		authEntries = append(authEntries, *authEntry)
+	}
+
 	s.LatestLedger = raw.LatestLedger
 	s.StateChanges = stateChanges
 	s.Tokens = tokens
+	s.AuthEntries = authEntries
 	return nil
 }
 

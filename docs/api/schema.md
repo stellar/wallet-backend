@@ -1197,6 +1197,7 @@ Result of simulating an unsubmitted transaction: the state changes the indexer w
 | `latestLedger` | [UInt32](#uint32)! | Latest ledger the simulation was evaluated against. |
 | `stateChanges` | \[[BaseSimulatedStateChange](#basesimulatedstatechange)!\]! | State changes the transaction would produce. |
 | `tokens` | \[[SimulatedTokenMetadata](#simulatedtokenmetadata)!\]! | Display metadata for the tokens the state changes reference, from the backend's token registry. A token that has never been indexed has no entry, so its display data is unavailable. |
+| `authEntries` | \[`String`!\]! | Authorization entries RPC simulation reported for a contract call, each as base64 SorobanAuthorizationEntry XDR. For a call sent without auth these are the entries it would need. Empty for classic transactions. |
 
 ### SimulatedThresholdChange
 

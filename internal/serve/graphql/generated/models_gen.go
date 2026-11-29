@@ -1022,6 +1022,10 @@ type SimulatedStateChanges struct {
 	// backend's token registry. A token that has never been indexed has no entry,
 	// so its display data is unavailable.
 	Tokens []*SimulatedTokenMetadata `json:"tokens"`
+	// Authorization entries RPC simulation reported for a contract call, each as
+	// base64 SorobanAuthorizationEntry XDR. For a call sent without auth these are
+	// the entries it would need. Empty for classic transactions.
+	AuthEntries []string `json:"authEntries"`
 }
 
 // Simulated mirror of ThresholdChange.

@@ -731,6 +731,7 @@ func buildSimulateStateChangesQuery() string {
 					symbol
 					decimals
 				}
+				authEntries
 			}
 		}
 	`, simulatedStateChangeFragments)

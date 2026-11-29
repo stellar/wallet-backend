@@ -22,13 +22,14 @@ func TestSimulateStateChanges(t *testing.T) {
 			{"__typename":"SimulatedBalanceChange","category":"BALANCE","reason":"DEBIT","accountAddress":"GSENDER","operationIndex":null,"balanceTokenId":"CXLM","amount":"100"},
 			{"__typename":"SimulatedBalanceChange","category":"BALANCE","reason":"DEBIT","accountAddress":"GSENDER","operationIndex":0,"balanceTokenId":"CUSDC","amount":"5000000"},
 			{"__typename":"SimulatedTrustlineAddedChange","category":"TRUSTLINE","reason":"ADD","accountAddress":"GSENDER","operationIndex":1,"trustlineAddedTokenId":"CUSDC","liquidityPoolId":null,"limit":"1000"}
-		],"tokens":[{"tokenId":"CUSDC","code":"USDC","issuer":"GISSUER","name":null,"symbol":null,"decimals":7}]}}`
+		],"tokens":[{"tokenId":"CUSDC","code":"USDC","issuer":"GISSUER","name":null,"symbol":null,"decimals":7}],"authEntries":["AAAAAQ=="]}}`
 		srv := graphqlServer(t, body)
 		defer srv.Close()
 
 		result, err := NewClient(srv.URL, nil).SimulateStateChanges(ctx, "AAAA")
 		require.NoError(t, err)
 		assert.Equal(t, uint32(123), result.LatestLedger)
+		assert.Equal(t, []string{"AAAAAQ=="}, result.AuthEntries)
 		require.Len(t, result.StateChanges, 3)
 
 		fee, ok := result.StateChanges[0].(*types.SimulatedBalanceChange)
@@ -68,7 +69,7 @@ func TestSimulateStateChanges(t *testing.T) {
 			err := json.NewDecoder(r.Body).Decode(&received)
 			require.NoError(t, err)
 			w.Header().Set("Content-Type", "application/json")
-			_, err = w.Write([]byte(`{"data":{"simulateStateChanges":{"latestLedger":1,"stateChanges":[],"tokens":[]}}}`))
+			_, err = w.Write([]byte(`{"data":{"simulateStateChanges":{"latestLedger":1,"stateChanges":[],"tokens":[],"authEntries":[]}}}`))
 			require.NoError(t, err)
 		}))
 		defer srv.Close()
@@ -107,7 +108,7 @@ func TestSimulateStateChanges(t *testing.T) {
 	})
 
 	t.Run("rejects an unknown state change type", func(t *testing.T) {
-		srv := graphqlServer(t, `{"simulateStateChanges":{"latestLedger":1,"stateChanges":[{"__typename":"SimulatedFutureChange"}],"tokens":[]}}`)
+		srv := graphqlServer(t, `{"simulateStateChanges":{"latestLedger":1,"stateChanges":[{"__typename":"SimulatedFutureChange"}],"tokens":[],"authEntries":[]}}`)
 		defer srv.Close()
 
 		_, err := NewClient(srv.URL, nil).SimulateStateChanges(ctx, "AAAA")

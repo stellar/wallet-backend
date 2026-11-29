@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"github.com/stellar/go-stellar-sdk/toid"
+	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/wallet-backend/internal/data"
 
@@ -463,4 +464,18 @@ func keyValueUint32(kv types.NullableJSONB, key string) (uint32, error) {
 	default:
 		return 0, fmt.Errorf("state change %s has unexpected type %T", key, raw)
 	}
+}
+
+// encodeSimulatedAuthEntries returns each authorization entry as base64 XDR.
+// The result is never nil.
+func encodeSimulatedAuthEntries(authEntries []xdr.SorobanAuthorizationEntry) ([]string, error) {
+	encoded := make([]string, len(authEntries))
+	for i, authEntry := range authEntries {
+		var err error
+		encoded[i], err = xdr.MarshalBase64(authEntry)
+		if err != nil {
+			return nil, fmt.Errorf("encoding auth entry %d: %w", i, err)
+		}
+	}
+	return encoded, nil
 }

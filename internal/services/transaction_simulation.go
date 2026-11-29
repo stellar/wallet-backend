@@ -44,6 +44,9 @@ var simulatedProtocolIDs = []string{"SEP41"}
 type SimulatedStateChanges struct {
 	LatestLedger uint32
 	StateChanges []types.StateChange
+	// AuthEntries are the authorization entries RPC simulation reported for a
+	// contract call. Nil for classic transactions.
+	AuthEntries []xdr.SorobanAuthorizationEntry
 }
 
 // TransactionSimulationService previews the state changes an unsubmitted
@@ -110,10 +113,11 @@ func (s *transactionSimulationService) SimulateStateChanges(ctx context.Context,
 	var (
 		tx           ingest.LedgerTransaction
 		latestLedger uint32
+		authEntries  []xdr.SorobanAuthorizationEntry
 		err          error
 	)
 	if isSorobanTransaction(envelope) {
-		tx, latestLedger, err = s.ledgerTransactionFromContract(transactionXDR, envelope)
+		tx, latestLedger, authEntries, err = s.ledgerTransactionFromContract(transactionXDR, envelope)
 	} else {
 		tx, latestLedger, err = s.ledgerTransactionFromClassic(envelope)
 	}
@@ -128,19 +132,21 @@ func (s *transactionSimulationService) SimulateStateChanges(ctx context.Context,
 	return &SimulatedStateChanges{
 		LatestLedger: latestLedger,
 		StateChanges: stateChanges,
+		AuthEntries:  authEntries,
 	}, nil
 }
 
 // ledgerTransactionFromContract builds the simulated ledger transaction for a
 // Soroban transaction. It asks RPC to simulate the transaction and turns that
-// result into the ledger-entry changes and events the processors expect.
-func (s *transactionSimulationService) ledgerTransactionFromContract(transactionXDR string, envelope xdr.TransactionEnvelope) (ingest.LedgerTransaction, uint32, error) {
+// result into the ledger-entry changes and events the processors expect. It
+// also returns the authorization entries the simulation reported.
+func (s *transactionSimulationService) ledgerTransactionFromContract(transactionXDR string, envelope xdr.TransactionEnvelope) (ingest.LedgerTransaction, uint32, []xdr.SorobanAuthorizationEntry, error) {
 	result, err := s.rpcService.SimulateTransaction(transactionXDR, entities.RPCResourceConfig{})
 	if err != nil {
-		return ingest.LedgerTransaction{}, 0, fmt.Errorf("simulating transaction via RPC: %w", err)
+		return ingest.LedgerTransaction{}, 0, nil, fmt.Errorf("simulating transaction via RPC: %w", err)
 	}
 	if result.Error != "" {
-		return ingest.LedgerTransaction{}, 0, fmt.Errorf("%w: %s", ErrSimulationFailed, result.Error)
+		return ingest.LedgerTransaction{}, 0, nil, fmt.Errorf("%w: %s", ErrSimulationFailed, result.Error)
 	}
 	// A non-empty RestorePreamble means the transaction reads archived entries and
 	// would fail unless they are restored first. The recorded results/changes are
@@ -148,7 +154,7 @@ func (s *transactionSimulationService) ledgerTransactionFromContract(transaction
 	// treat this as a simulation failure rather than returning a misleading preview.
 	if result.RestorePreamble.TransactionData.Resources.Footprint.ReadOnly != nil ||
 		result.RestorePreamble.TransactionData.Resources.Footprint.ReadWrite != nil {
-		return ingest.LedgerTransaction{}, 0, fmt.Errorf("%w: transaction requires restoring archived entries before it can succeed", ErrSimulationFailed)
+		return ingest.LedgerTransaction{}, 0, nil, fmt.Errorf("%w: transaction requires restoring archived entries before it can succeed", ErrSimulationFailed)
 	}
 
 	// RPC records the auth entries an unsigned InvokeHostFunction would need to
@@ -159,9 +165,13 @@ func (s *transactionSimulationService) ledgerTransactionFromContract(transaction
 
 	tx, err := buildSimulatedLedgerTransaction(envelope, result)
 	if err != nil {
-		return ingest.LedgerTransaction{}, 0, fmt.Errorf("synthesizing ledger transaction: %w", err)
+		return ingest.LedgerTransaction{}, 0, nil, fmt.Errorf("synthesizing ledger transaction: %w", err)
 	}
-	return tx, uint32(result.LatestLedger), nil
+	var authEntries []xdr.SorobanAuthorizationEntry
+	if len(result.Results) > 0 {
+		authEntries = result.Results[0].Auth
+	}
+	return tx, uint32(result.LatestLedger), authEntries, nil
 }
 
 // injectSimulatedAuth copies the auth entries RPC recorded for the (unsigned)

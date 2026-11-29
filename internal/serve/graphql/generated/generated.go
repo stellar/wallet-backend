@@ -773,6 +773,7 @@ type ComplexityRoot struct {
 	}
 
 	SimulatedStateChanges struct {
+		AuthEntries  func(childComplexity int) int
 		LatestLedger func(childComplexity int) int
 		StateChanges func(childComplexity int) int
 		Tokens       func(childComplexity int) int
@@ -4383,6 +4384,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.ComplexityRoot.SimulatedSignerUpdatedChange.SignerAddress(childComplexity), true
 
+	case "SimulatedStateChanges.authEntries":
+		if e.ComplexityRoot.SimulatedStateChanges.AuthEntries == nil {
+			break
+		}
+
+		return e.ComplexityRoot.SimulatedStateChanges.AuthEntries(childComplexity), true
 	case "SimulatedStateChanges.latestLedger":
 		if e.ComplexityRoot.SimulatedStateChanges.LatestLedger == nil {
 			break
@@ -6164,6 +6171,12 @@ type SimulatedStateChanges {
   so its display data is unavailable.
   """
   tokens:                     [SimulatedTokenMetadata!]!
+  """
+  Authorization entries RPC simulation reported for a contract call, each as
+  base64 SorobanAuthorizationEntry XDR. For a call sent without auth these are
+  the entries it would need. Empty for classic transactions.
+  """
+  authEntries:                [String!]!
 }
 
 """
@@ -20007,6 +20020,8 @@ func (ec *executionContext) fieldContext_Query_simulateStateChanges(ctx context.
 				return ec.fieldContext_SimulatedStateChanges_stateChanges(ctx, field)
 			case "tokens":
 				return ec.fieldContext_SimulatedStateChanges_tokens(ctx, field)
+			case "authEntries":
+				return ec.fieldContext_SimulatedStateChanges_authEntries(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type SimulatedStateChanges", field.Name)
 		},
@@ -24708,6 +24723,35 @@ func (ec *executionContext) fieldContext_SimulatedStateChanges_tokens(_ context.
 				return ec.fieldContext_SimulatedTokenMetadata_decimals(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type SimulatedTokenMetadata", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SimulatedStateChanges_authEntries(ctx context.Context, field graphql.CollectedField, obj *SimulatedStateChanges) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_SimulatedStateChanges_authEntries,
+		func(ctx context.Context) (any, error) {
+			return obj.AuthEntries, nil
+		},
+		nil,
+		ec.marshalNString2ᚕstringᚄ,
+		true,
+		true,
+	)
+}
+
+func (ec *executionContext) fieldContext_SimulatedStateChanges_authEntries(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SimulatedStateChanges",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
 		},
 	}
 	return fc, nil
@@ -40298,6 +40342,11 @@ func (ec *executionContext) _SimulatedStateChanges(ctx context.Context, sel ast.
 			if out.Values[i] == graphql.Null {
 				out.Invalids++
 			}
+		case "authEntries":
+			out.Values[i] = ec._SimulatedStateChanges_authEntries(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -43545,6 +43594,36 @@ func (ec *executionContext) marshalNString2string(ctx context.Context, sel ast.S
 		}
 	}
 	return res
+}
+
+func (ec *executionContext) unmarshalNString2ᚕstringᚄ(ctx context.Context, v any) ([]string, error) {
+	var vSlice []any
+	vSlice = graphql.CoerceList(v)
+	var err error
+	res := make([]string, len(vSlice))
+	for i := range vSlice {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithIndex(i))
+		res[i], err = ec.unmarshalNString2string(ctx, vSlice[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+func (ec *executionContext) marshalNString2ᚕstringᚄ(ctx context.Context, sel ast.SelectionSet, v []string) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	for i := range v {
+		ret[i] = ec.marshalNString2string(ctx, sel, v[i])
+	}
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
 }
 
 func (ec *executionContext) unmarshalNThresholdLevel2githubᚗcomᚋstellarᚋwalletᚑbackendᚋinternalᚋindexerᚋtypesᚐThresholdLevel(ctx context.Context, v any) (types.ThresholdLevel, error) {

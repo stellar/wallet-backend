@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stellar/go-stellar-sdk/toid"
+	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/wallet-backend/internal/data"
 	"github.com/stellar/wallet-backend/internal/indexer/types"
@@ -435,5 +436,36 @@ func TestConvertToSimulatedStateChange(t *testing.T) {
 		require.True(t, ok, "expected SimulatedTrustlineRemovedChange, got %T", removed)
 		require.NotNil(t, removedChange.TokenID)
 		assert.Equal(t, testSimToken, *removedChange.TokenID)
+	})
+}
+
+func TestEncodeSimulatedAuthEntries(t *testing.T) {
+	t.Run("encodes each entry as base64 XDR", func(t *testing.T) {
+		entry := xdr.SorobanAuthorizationEntry{
+			Credentials: xdr.SorobanCredentials{Type: xdr.SorobanCredentialsTypeSorobanCredentialsSourceAccount},
+			RootInvocation: xdr.SorobanAuthorizedInvocation{
+				Function: xdr.SorobanAuthorizedFunction{
+					Type: xdr.SorobanAuthorizedFunctionTypeSorobanAuthorizedFunctionTypeContractFn,
+					ContractFn: &xdr.InvokeContractArgs{
+						ContractAddress: xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeContract, ContractId: &xdr.ContractId{1}},
+						FunctionName:    "transfer",
+					},
+				},
+			},
+		}
+		encoded, err := encodeSimulatedAuthEntries([]xdr.SorobanAuthorizationEntry{entry})
+		require.NoError(t, err)
+		require.Len(t, encoded, 1)
+
+		var decoded xdr.SorobanAuthorizationEntry
+		require.NoError(t, xdr.SafeUnmarshalBase64(encoded[0], &decoded))
+		assert.Equal(t, xdr.ScSymbol("transfer"), decoded.RootInvocation.Function.ContractFn.FunctionName)
+	})
+
+	t.Run("no entries is an empty list, not nil", func(t *testing.T) {
+		encoded, err := encodeSimulatedAuthEntries(nil)
+		require.NoError(t, err)
+		assert.NotNil(t, encoded)
+		assert.Empty(t, encoded)
 	})
 }

@@ -108,8 +108,9 @@ func Test_SimulatedStateChanges_UnmarshalJSON(t *testing.T) {
 
 	t.Run("decodes state changes and tokens", func(t *testing.T) {
 		var got SimulatedStateChanges
-		require.NoError(t, json.Unmarshal([]byte(`{"latestLedger": 7, "stateChanges": [`+node+`], "tokens": [`+token+`]}`), &got))
+		require.NoError(t, json.Unmarshal([]byte(`{"latestLedger": 7, "stateChanges": [`+node+`], "tokens": [`+token+`], "authEntries": ["AAAAAQ=="]}`), &got))
 		assert.Equal(t, uint32(7), got.LatestLedger)
+		assert.Equal(t, []string{"AAAAAQ=="}, got.AuthEntries)
 		require.Len(t, got.StateChanges, 1)
 		assert.IsType(t, &SimulatedBalanceChange{}, got.StateChanges[0])
 		assert.Equal(t, []SimulatedTokenMetadata{{TokenID: "CUSDC", Decimals: 7}}, got.Tokens)
@@ -120,14 +121,17 @@ func Test_SimulatedStateChanges_UnmarshalJSON(t *testing.T) {
 			LatestLedger: 7,
 			StateChanges: []SimulatedStateChangeNode{},
 			Tokens:       []SimulatedTokenMetadata{{TokenID: "CUSDC", Decimals: 7}},
+			AuthEntries:  []string{"AAAAAQ=="},
 		})
 		require.NoError(t, err)
-		assert.JSONEq(t, `{"latestLedger": 7, "stateChanges": [], "tokens": [`+token+`]}`, string(b))
+		assert.JSONEq(t, `{"latestLedger": 7, "stateChanges": [], "tokens": [`+token+`], "authEntries": ["AAAAAQ=="]}`, string(b))
 	})
 
 	t.Run("empty lists decode to empty slices", func(t *testing.T) {
 		var got SimulatedStateChanges
-		require.NoError(t, json.Unmarshal([]byte(`{"latestLedger": 7, "stateChanges": [], "tokens": []}`), &got))
+		require.NoError(t, json.Unmarshal([]byte(`{"latestLedger": 7, "stateChanges": [], "tokens": [], "authEntries": []}`), &got))
+		assert.NotNil(t, got.AuthEntries)
+		assert.Empty(t, got.AuthEntries)
 		assert.NotNil(t, got.StateChanges)
 		assert.Empty(t, got.StateChanges)
 		assert.NotNil(t, got.Tokens)
@@ -143,6 +147,9 @@ func Test_SimulatedStateChanges_UnmarshalJSON(t *testing.T) {
 		{"missing tokens", `{"stateChanges": []}`, "missing required tokens field"},
 		{"null tokens", `{"stateChanges": [], "tokens": null}`, "missing required tokens field"},
 		{"null token element", `{"stateChanges": [], "tokens": [` + token + `, null]}`, "simulated token at index 1 is null"},
+		{"missing authEntries", `{"stateChanges": [], "tokens": []}`, "missing required authEntries field"},
+		{"null authEntries", `{"stateChanges": [], "tokens": [], "authEntries": null}`, "missing required authEntries field"},
+		{"null auth entry element", `{"stateChanges": [], "tokens": [], "authEntries": ["AAAAAQ==", null]}`, "simulated auth entry at index 1 is null"},
 	}
 	for _, tc := range malformed {
 		t.Run(tc.name+" is rejected", func(t *testing.T) {
