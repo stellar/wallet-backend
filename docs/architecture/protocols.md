@@ -230,18 +230,19 @@ The current-state wipe holds the cursor row lock that every live ledger transact
 
 ## SEP-41
 
-**Match.** A WASM is SEP-41 when its spec has every function below with the exact argument names and types.
+**Match.** A WASM is SEP-41 when its spec has every function below with these argument types, in this order, and these output types. Argument names are not compared, because Soroban invocations pass arguments by position. Other functions in the spec are ignored.
 
-| Function | Inputs |
-| --- | --- |
-| `balance` | `id: Address` |
-| `allowance` | `from: Address, spender: Address` |
-| `decimals`, `name`, `symbol` | none |
-| `approve` | `from: Address, spender: Address, amount: i128, expiration_ledger: u32` |
-| `transfer` | `from: Address, to: Address, amount: i128`, or `to_muxed: MuxedAddress` in place of `to` |
-| `transfer_from` | `spender: Address, from: Address, to: Address, amount: i128` |
-| `burn` | `from: Address, amount: i128` |
-| `burn_from` | `spender: Address, from: Address, amount: i128` |
+| Function | Argument types | Output types |
+| --- | --- | --- |
+| `balance` | `Address` | `i128` |
+| `allowance` | `Address, Address` | `i128` |
+| `decimals` | none | `u32` |
+| `name`, `symbol` | none | `String` |
+| `approve` | `Address, Address, i128, u32` | none |
+| `transfer` | `Address, Address, i128`, or `MuxedAddress` as the second argument | none |
+| `transfer_from` | `Address, Address, Address, i128` | none |
+| `burn` | `Address, i128` | none |
+| `burn_from` | `Address, Address, i128` | none |
 
 Stellar Asset Contracts run no WASM, so they never classify as SEP-41. Their balances live in separate tables.
 
