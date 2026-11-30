@@ -1,7 +1,7 @@
 // Package wasmspec matches a contract's WASM interface (its parsed
 // xdr.ScSpecEntry list) against a table of required function signatures. It
 // is used by per-protocol validators (e.g. SEP-41, Blend) that identify a
-// contract by exact function-signature matching rather than by wasm hash.
+// contract by function-signature matching rather than by wasm hash.
 package wasmspec
 
 import (
@@ -9,15 +9,17 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
-// InputSpec defines the expected name and type of a single function
-// parameter.
+// InputSpec defines the expected type of a single function parameter and,
+// optionally, its name. An empty Name accepts any parameter name: Soroban
+// invocations pass arguments by position, so a name belongs to one
+// implementation, not to the interface.
 type InputSpec struct {
 	Name     string
 	TypeName string
 }
 
-// FunctionSpec defines the expected signature for a contract function: exact
-// input parameter names/types (ordered) and exact output types (ordered).
+// FunctionSpec defines the expected signature for a contract function:
+// ordered input parameters (see InputSpec) and ordered output types.
 type FunctionSpec struct {
 	Name            string
 	ExpectedInputs  []InputSpec
@@ -61,10 +63,10 @@ func TypeName(scType xdr.ScSpecType) string {
 }
 
 // Match reports whether contractSpec implements every function listed in
-// required with an exact-match signature. A contract satisfies a
-// FunctionSpec when it declares a function of the same name whose ordered
-// input names/types and ordered output types are identical to one of the
-// FunctionSpecs sharing that name (multiple FunctionSpecs may share a name to
+// required. A contract satisfies a FunctionSpec when it declares a function
+// of the same name whose ordered inputs and ordered output types match one of
+// the FunctionSpecs sharing that name. An input matches on its type, and on
+// its name only when the InputSpec sets one (multiple FunctionSpecs may share a name to
 // express accepted variants). Extra functions in contractSpec that are not
 // listed in required are ignored.
 func Match(contractSpec []xdr.ScSpecEntry, required []FunctionSpec) bool {
@@ -114,7 +116,8 @@ func Match(contractSpec []xdr.ScSpecEntry, required []FunctionSpec) bool {
 
 // validateFunctionInputsAndOutputs checks if a function's signature matches
 // the expected specification. It compares ordered input/output slices with
-// exact arity and exact position-by-position matches.
+// exact arity, position by position. Input names are compared only where the
+// expected InputSpec sets one.
 func validateFunctionInputsAndOutputs(
 	inputs []InputSpec,
 	outputs []string,
@@ -125,8 +128,11 @@ func validateFunctionInputsAndOutputs(
 		return false
 	}
 
-	for i := range expectedInputs {
-		if inputs[i] != expectedInputs[i] {
+	for i, expected := range expectedInputs {
+		if inputs[i].TypeName != expected.TypeName {
+			return false
+		}
+		if expected.Name != "" && inputs[i].Name != expected.Name {
 			return false
 		}
 	}
