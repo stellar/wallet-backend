@@ -12,3 +12,7 @@ hidden_contracts:
     protocol: SEP41
     reason: Comet v1.0.0 LP pool (CPAL). Mints LP shares without emitting an event, so SEP-41 event arithmetic drives its balances negative. Needs a processor that reads contract storage before it can be shown (#610).
     added: 2026-10-07
+  - contract_id: CASYAKK3SHDN6S2E6IUOBVRXT3KKPVQCVQO4GNBDTVE6XZQQMW4UMIHE
+    protocol: SEP41
+    reason: Comet v1.1.0 LP pool (CPAL). Same token interface as the v1.0.0 pool above. Its balances have not been checked against contract storage, so it stays hidden until they are (#610).
+    added: 2026-11-30
