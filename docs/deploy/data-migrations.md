@@ -32,6 +32,7 @@ The data migrations this release knows:
 | Name | Rewrites | Until it reaches a row |
 | --- | --- | --- |
 | `2026-11-10-transactions-memo` | `memo_type` and `memo` on `transactions`. See [Transaction memos](upgrading.md#transaction-memos) | `Transaction.memoType` and `Transaction.memo` are `null`, and a memo filter does not match the transaction |
+| `2026-12-01-operations-successful` | `successful` on `operations`: `false` on every operation of a failed transaction. See [Operations of failed transactions](upgrading.md#operations-of-failed-transactions) | `Operation.successful` is `true` on an operation of a failed transaction whose own result code is `op_success` |
 
 ## Which command fixes which data
 
@@ -152,7 +153,7 @@ WHERE proc_name = 'transaction_hashes_maintenance'
    OR (proc_name = 'policy_compression' AND hypertable_name = 'transactions');
 ```
 
-`hypertable_name` is the table the migration writes. `2026-11-10-transactions-memo` writes `transactions`. This advice follows from the timeline of one observed slowdown. It was not tested in a second run.
+`hypertable_name` is the table the migration writes. `2026-11-10-transactions-memo` writes `transactions`, and `2026-12-01-operations-successful` writes `operations`. This advice follows from the timeline of one observed slowdown. It was not tested in a second run.
 
 ### Workers
 
@@ -264,6 +265,7 @@ LIMIT 20;
 | `internal/datamigrations/runner.go` | Lock, source check, shared walk, retries, recompression |
 | `internal/datamigrations/migration.go` | `Migration` interface and the list of known migrations |
 | `internal/datamigrations/transactions_memo.go` | `2026-11-10-transactions-memo` |
+| `internal/datamigrations/operations_successful.go` | `2026-12-01-operations-successful` |
 | `internal/data/data_migrations.go` | `data_migrations` reads and writes |
 | `internal/services/ingest_live.go` | Records each migration's boundary on start |
 | `internal/metrics/data_migration.go` | Data migration metrics |
