@@ -964,3 +964,70 @@ func TestOperationModel_MinimalProjectionHydratesLedgerCreatedAt(t *testing.T) {
 	require.Len(t, batched, 1)
 	assert.True(t, now.Equal(batched[0].Operation.LedgerCreatedAt), "BatchGetByToID with minimal projection must hydrate ledger_created_at")
 }
+
+func Test_OperationModel_BatchMarkUnsuccessful(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	ctx := context.Background()
+	pool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
+	require.NoError(t, err)
+	defer pool.Close()
+	m := &OperationModel{DB: pool, Metrics: metrics.NewMetrics(prometheus.NewRegistry()).DB}
+
+	day1 := time.Date(2026, time.March, 1, 12, 0, 0, 0, time.UTC)
+	day2 := day1.Add(24 * time.Hour)
+	// Operations 1 and 2 of a failed transaction stored as successful, on two days, and
+	// operation 1 of a successful transaction.
+	wrong1 := toid.New(10, 1, 1).ToInt64()
+	wrong2 := toid.New(20, 1, 2).ToInt64()
+	right := toid.New(20, 2, 1).ToInt64()
+	for _, op := range []struct {
+		id       int64
+		ledger   int32
+		closedAt time.Time
+	}{{wrong1, 10, day1}, {wrong2, 20, day2}, {right, 20, day2}} {
+		_, err = pool.Exec(ctx, `INSERT INTO operations (id, operation_type, operation_xdr, result_code, successful, ledger_number, ledger_created_at)
+			VALUES ($1, 'PAYMENT', '\x00', 'op_success', true, $2, $3)`, op.id, op.ledger, op.closedAt)
+		require.NoError(t, err)
+	}
+
+	refs := []OperationRef{{ID: wrong1, LedgerCreatedAt: day1}, {ID: wrong2, LedgerCreatedAt: day2}}
+	mark := func() {
+		require.NoError(t, db.RunInTransaction(ctx, pool, func(dbTx pgx.Tx) error {
+			return m.BatchMarkUnsuccessful(ctx, dbTx, refs)
+		}))
+	}
+	// xmins returns each row's xmin, which changes whenever the row is written.
+	xmins := func() map[int64]string {
+		rows, err := pool.Query(ctx, `SELECT id, xmin::text FROM operations`)
+		require.NoError(t, err)
+		got := map[int64]string{}
+		for rows.Next() {
+			var id int64
+			var xmin string
+			require.NoError(t, rows.Scan(&id, &xmin))
+			got[id] = xmin
+		}
+		require.NoError(t, rows.Err())
+		return got
+	}
+	successful := func(id int64) bool {
+		var ok bool
+		require.NoError(t, pool.QueryRow(ctx, `SELECT successful FROM operations WHERE id = $1`, id).Scan(&ok))
+		return ok
+	}
+
+	before := xmins()
+	mark()
+	assert.False(t, successful(wrong1))
+	assert.False(t, successful(wrong2))
+	assert.True(t, successful(right), "a row not listed is left as it is")
+	afterFirst := xmins()
+	assert.Equal(t, before[right], afterFirst[right], "a row not listed is not written")
+
+	mark()
+	assert.Equal(t, afterFirst, xmins(), "a second call writes nothing")
+	assert.NoError(t, db.RunInTransaction(ctx, pool, func(dbTx pgx.Tx) error {
+		return m.BatchMarkUnsuccessful(ctx, dbTx, nil)
+	}), "empty input")
+}
