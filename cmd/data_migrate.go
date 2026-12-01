@@ -80,11 +80,12 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 	cfgOpts = append(cfgOpts, utils.DatastoreOptions(&datastore)...)
 
 	cmd := &cobra.Command{
-		Use:   "run <name>",
-		Short: "Run a data migration to completion",
-		Long: "Rewrites the named migration's rows for every ledger below its boundary, newest first, while ingestion and the API keep running. " +
-			"Resumes from the recorded cursor after an interruption. Only one data migration runs at a time.",
-		Args: cobra.ExactArgs(1),
+		Use:   "run <name> [<name>...]",
+		Short: "Run one or more data migrations to completion",
+		Long: "Rewrites the named migrations' rows for every ledger below their boundaries, newest first, while ingestion and the API keep running. " +
+			"Several names share one walk, so each ledger is read once for all of them. " +
+			"Resumes from the recorded cursors after an interruption. Only one run goes at a time.",
+		Args: cobra.MinimumNArgs(1),
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
 			if err := cfgOpts.RequireE(); err != nil {
 				return fmt.Errorf("requiring values of config options: %w", err)
@@ -100,13 +101,14 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 			if err := validateDataMigrateWorkers(workers); err != nil {
 				return err
 			}
-			name := args[0]
-			if _, ok := datamigrations.Find(name); !ok {
-				names := make([]string, 0, len(datamigrations.All))
-				for _, m := range datamigrations.All {
-					names = append(names, m.Name())
+			for _, name := range args {
+				if _, ok := datamigrations.Find(name); !ok {
+					names := make([]string, 0, len(datamigrations.All))
+					for _, m := range datamigrations.All {
+						names = append(names, m.Name())
+					}
+					return fmt.Errorf("unknown data migration %q, known: %s", name, strings.Join(names, ", "))
 				}
-				return fmt.Errorf("unknown data migration %q, known: %s", name, strings.Join(names, ", "))
 			}
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
@@ -160,8 +162,8 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 				Metrics: m.DataMigration,
 				Workers: workers,
 			}
-			if err := runner.Run(ctx, name); err != nil {
-				return fmt.Errorf("running data migration %s: %w", name, err)
+			if err := runner.Run(ctx, args...); err != nil {
+				return fmt.Errorf("running data migration %s: %w", strings.Join(args, ", "), err)
 			}
 			return nil
 		},
