@@ -86,8 +86,9 @@ func TestIntegrationTests(t *testing.T) {
 		})
 	})
 
-	// Clear every stored memo; `data-migrate run 2026-11-10-transactions-memo` must restore them.
-	// Runs after DataValidationTestSuite has checked the live-ingested memos.
+	// Clear every stored memo and mark a failed transaction's operations successful; one
+	// `data-migrate run` of 2026-11-10-transactions-memo and 2026-12-01-operations-successful
+	// must fix both. Runs after DataValidationTestSuite has checked the live-ingested memos.
 	t.Run("MemoMigrationTestSuite", func(t *testing.T) {
 		suite.Run(t, &MemoMigrationTestSuite{testEnv: testEnv})
 	})
