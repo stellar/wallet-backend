@@ -83,6 +83,75 @@ func Test_ConvertOperation(t *testing.T) {
 	assert.Equal(t, wantDataOp, gotDataOp)
 }
 
+// An operation took effect only when its transaction succeeded: core rolls a failed
+// transaction back whole and still reports op_success for the operations that did not
+// fail themselves.
+func Test_ConvertOperation_SuccessfulNeedsASuccessfulTransaction(t *testing.T) {
+	payment := xdr.Operation{Body: xdr.OperationBody{
+		Type: xdr.OperationTypePayment,
+		PaymentOp: &xdr.PaymentOp{
+			Destination: xdr.MustMuxedAddress("GCQIH6MRLCJREVE76LVTKKEZXRIT6KSX7KU65HPDDBYFKFYHIYSJE57R"),
+			Asset:       xdr.Asset{Type: xdr.AssetTypeAssetTypeNative},
+			Amount:      1,
+		},
+	}}
+	paymentResult := func(code xdr.PaymentResultCode) xdr.OperationResult {
+		return xdr.OperationResult{Code: xdr.OperationResultCodeOpInner, Tr: &xdr.OperationResultTr{
+			Type: xdr.OperationTypePayment, PaymentResult: &xdr.PaymentResult{Code: code},
+		}}
+	}
+	underfunded, success := paymentResult(xdr.PaymentResultCodePaymentUnderfunded), paymentResult(xdr.PaymentResultCodePaymentSuccess)
+
+	testCases := []struct {
+		name           string
+		result         xdr.TransactionResultResult
+		wantCodes      []string
+		wantSuccessful []bool
+	}{
+		{
+			name:           "failed transaction",
+			result:         xdr.TransactionResultResult{Code: xdr.TransactionResultCodeTxFailed, Results: &[]xdr.OperationResult{underfunded, success}},
+			wantCodes:      []string{OpUnderfunded, OpSuccess},
+			wantSuccessful: []bool{false, false},
+		},
+		{
+			name: "failed fee bump inner transaction",
+			result: xdr.TransactionResultResult{Code: xdr.TransactionResultCodeTxFeeBumpInnerFailed, InnerResultPair: &xdr.InnerTransactionResultPair{
+				Result: xdr.InnerTransactionResult{Result: xdr.InnerTransactionResultResult{
+					Code: xdr.TransactionResultCodeTxFailed, Results: &[]xdr.OperationResult{underfunded, success},
+				}},
+			}},
+			wantCodes:      []string{OpUnderfunded, OpSuccess},
+			wantSuccessful: []bool{false, false},
+		},
+		{
+			name:           "successful transaction",
+			result:         xdr.TransactionResultResult{Code: xdr.TransactionResultCodeTxSuccess, Results: &[]xdr.OperationResult{success, success}},
+			wantCodes:      []string{OpSuccess, OpSuccess},
+			wantSuccessful: []bool{true, true},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := ingest.LedgerTransaction{
+				Index:  1,
+				Result: xdr.TransactionResultPair{Result: xdr.TransactionResult{Result: tc.result}},
+				Ledger: xdr.LedgerCloseMeta{V: 1, V1: &xdr.LedgerCloseMetaV1{LedgerHeader: xdr.LedgerHeaderHistoryEntry{Header: xdr.LedgerHeader{LedgerSeq: 12345}}}},
+			}
+			opResults, ok := tx.Result.OperationResults()
+			require.True(t, ok)
+
+			for i := range tc.wantCodes {
+				got, err := ConvertOperation(&tx, &payment, int64(i+1), uint32(i), opResults)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantCodes[i], got.ResultCode, "operation %d", i)
+				assert.Equal(t, tc.wantSuccessful[i], got.Successful, "operation %d", i)
+			}
+		})
+	}
+}
+
 func Test_isClaimableBalance(t *testing.T) {
 	tests := []struct {
 		name     string

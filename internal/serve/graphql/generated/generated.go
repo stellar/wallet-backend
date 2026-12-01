@@ -4938,7 +4938,7 @@ type Operation {
   operationXdr:    String! @goField(forceResolver: true)
   """Operation result code in snake case (for example op_success, op_underfunded, op_bad_auth)."""
   resultCode:      String!
-  """Whether the operation succeeded."""
+  """Whether the operation took effect: its transaction succeeded and its own result code is op_success. Every operation of a failed transaction is false; resultCode holds the code reported for the operation itself."""
   successful:      Boolean!
   """Sequence number of the ledger that included this operation."""
   ledgerNumber:    UInt32!

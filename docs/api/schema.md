@@ -784,7 +784,7 @@ One operation within a Stellar transaction.
 | `type` | [OperationType](#operationtype)! | The operation's type. |
 | `operationXdr` | `String`! | The operation body, base64-encoded XDR. |
 | `resultCode` | `String`! | Operation result code in snake case (for example op_success, op_underfunded, op_bad_auth). |
-| `successful` | `Boolean`! | Whether the operation succeeded. |
+| `successful` | `Boolean`! | Whether the operation took effect: its transaction succeeded and its own result code is op_success. Every operation of a failed transaction is false; resultCode holds the code reported for the operation itself. |
 | `ledgerNumber` | [UInt32](#uint32)! | Sequence number of the ledger that included this operation. |
 | `ledgerCreatedAt` | [Time](#time)! | Close time of the ledger that included this operation. |
 | `ingestedAt` | [Time](#time)! | When the indexer persisted this operation. |

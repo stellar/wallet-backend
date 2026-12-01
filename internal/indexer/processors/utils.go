@@ -262,11 +262,13 @@ func ConvertOperation(
 	}
 
 	return &types.Operation{
-		ID:              opID,
-		OperationType:   types.OperationTypeFromXDR(op.Body.Type),
-		OperationXDR:    types.XDRBytea(xdrBytes),
-		ResultCode:      resultCode,
-		Successful:      successful,
+		ID:            opID,
+		OperationType: types.OperationTypeFromXDR(op.Body.Type),
+		OperationXDR:  types.XDRBytea(xdrBytes),
+		ResultCode:    resultCode,
+		// A failed transaction is rolled back whole, and core still reports op_success
+		// for its operations that did not fail themselves.
+		Successful:      successful && transaction.Result.Successful(),
 		LedgerCreatedAt: transaction.Ledger.ClosedAt(),
 		LedgerNumber:    transaction.Ledger.LedgerSequence(),
 	}, nil
