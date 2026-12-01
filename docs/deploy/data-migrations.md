@@ -70,11 +70,13 @@ A data migration rewrites each ledger from that ledger alone. Data that depends 
 
    Verify: the process exits with status 0 and `data-migrate status` shows `done`.
 
+   When more than one migration is `pending`, name them all in one run. See [Several migrations in one run](#several-migrations-in-one-run).
+
 Live ingestion and the API keep running through all four steps. Rows the walk has not reached yet keep their old values. Running step 4 before step 3 fails with `data migration is not recorded yet: start the upgraded ingester first, then run it again`.
 
 ## data-migrate run
 
-Rewrites one named migration for every ledger below its boundary. Pass exactly one name. `--data-migration-workers` is the only tuning option.
+Rewrites the named migrations for every ledger below their boundaries. Pass one or more names: `data-migrate run <name> [<name>...]`. `--data-migration-workers` is the only tuning option.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
@@ -90,13 +92,14 @@ A run goes through these steps:
 
 | Step | Behavior |
 | --- | --- |
-| Lock | Takes an advisory lock shared by all data migrations. Only one data migration runs at a time per database. A second `run`, of any name, exits at once with `another data migration is running` |
-| Done check | A migration with status `done` logs `data migration <NAME> is already done` and exits with status 0 |
+| Name check | An unknown name, or a name given twice, exits with an error before anything starts |
+| Lock | Takes an advisory lock shared by all data migrations. Only one `data-migrate run` runs at a time per database, whatever names it is given. A second `run`, of any names, exits at once with `another data migration is running` |
+| Done check | A named migration with status `done` logs `data migration <NAME> is already done` and is skipped. When every named migration is `done`, the run exits with status 0 |
 | Source check | Reads `oldest_ingest_ledger` from the ledger source before it writes anything. If the source cannot serve it, the run exits. See [Troubleshooting](#troubleshooting) |
-| Walk | Newest first, from the cursor down to `oldest_ingest_ledger`, in slices of 10,000 ledgers for each worker. The workers split a slice between them and rewrite their ledger ranges at the same time. Each worker opens its own ledger source, reads the next 1,000-ledger batch while it writes one, and writes each batch in its own transaction. After each slice it reads `oldest_ingest_ledger` again, so retention or a backfill that moves it during the run is followed |
-| Commit | The cursor moves once every worker of the slice has committed, so a stopped run does at most one slice again |
+| Walk | Newest first, from the highest cursor among the named migrations down to `oldest_ingest_ledger`, in slices of 10,000 ledgers for each worker. The workers split a slice between them and rewrite their ledger ranges at the same time. Each worker opens its own ledger source, reads the next 1,000-ledger batch while it writes one, and writes each batch in its own transaction. After each slice it reads `oldest_ingest_ledger` again, so retention or a backfill that moves it during the run is followed |
+| Commit | The cursors move once every worker of the slice has committed, so a stopped run does at most one slice again |
 | Compressed chunks | Rows in compressed chunks are updated in place. A background task takes each compressed chunk once the walk has passed it, one at a time, while the walk goes on. It compresses the chunk again only if the walk wrote to it. It rebuilds that chunk's indexes after the next chunk is compressed, and the last chunk's 30 s later. A compressed chunk the walk did not write to is left as it is: one above the boundary, one below `oldest_ingest_ledger`, or one an earlier run already compressed again. Expect extra disk I/O and some temporary extra disk use while it runs |
-| Finish | Sets the status to `done` |
+| Finish | Sets the status of every named migration to `done` |
 
 Live ingestion writes only ledgers from the boundary on, and the walk writes only ledgers below it. The two never write the same rows.
 
@@ -107,6 +110,23 @@ data migration <NAME>: rewriting ledgers [<OLDEST>, <HIGH>] newest-first, <N> co
 data migration <NAME>: ledgers [<LO>, <HI>] done in <DURATION>
 data migration <NAME>: done down to ledger <OLDEST>
 ```
+
+With several names, `<NAME>` is the list of names, separated by commas.
+
+### Several migrations in one run
+
+A deployment with more than one migration `pending` can walk its history once instead of once per migration:
+
+```bash
+wallet-backend data-migrate run <name> <name>
+```
+
+| Behavior | Detail |
+| --- | --- |
+| One read per ledger | Each ledger is read from the ledger source once and handed to every named migration |
+| Own row and cursor | Each migration keeps its own row and cursor in `data_migrations` |
+| Different cursors | The walk starts at the highest cursor. A ledger is rewritten for a migration only while it is below that migration's cursor, so a migration that an earlier run took part of the way joins the walk when it reaches its cursor |
+| One transaction per batch | Each batch is written for all the migrations in one transaction. If one migration's write fails, the batch is rolled back for all of them and no cursor moves |
 
 ## Protecting live ingestion
 
@@ -205,9 +225,9 @@ Without metrics, follow the log or run `data-migrate status`.
 
 ## Resuming and failures
 
-Each slice is tried 3 times, 10 seconds apart. Each failed attempt logs `data migration <NAME>: ledgers [<LO>, <HI>], attempt <N> of 3: <ERROR>`. After the third failure the run stores the error in `last_error` and exits with a non-zero status. The status stays `in_progress`. Any other error that stops a run, such as a failed source check or a failed recompression, is stored the same way. A run that cannot take the lock, or finds the migration not recorded yet, exits without storing an error.
+Each slice is tried 3 times, 10 seconds apart. Each failed attempt logs `data migration <NAME>: ledgers [<LO>, <HI>], attempt <N> of 3: <ERROR>`. After the third failure the run stores the error in `last_error` of every migration it was walking and exits with a non-zero status. The status stays `in_progress`. Any other error that stops a run, such as a failed source check or a failed recompression, is stored the same way. A run that cannot take the lock, or finds the migration not recorded yet, exits without storing an error.
 
-To resume, fix the cause and run the same command again. The run starts from the cursor. A run stopped by SIGTERM or a crash resumes the same way and redoes at most one slice. Rewriting a ledger twice gives the same rows.
+To resume, fix the cause and run the same command again. The run starts from the highest cursor among the named migrations. When one migration of a several-name run keeps failing, run the others alone, each by its own name, until the cause is fixed. A run stopped by SIGTERM or a crash resumes the same way and redoes at most one slice. Rewriting a ledger twice gives the same rows.
 
 `done` is final. Running a `done` migration again does nothing. When a later release fixes the same data again, it ships a migration with a new name.
 
@@ -218,6 +238,7 @@ To resume, fix the cause and run the same command again. The run starts from the
 | `data migration is not recorded yet: start the upgraded ingester first, then run it again` | The live ingester has not started on the release binary | Start it, check `data-migrate status` shows `pending`, then run again |
 | `another data migration is running` | Another `data-migrate run` holds the lock | Wait for it, or stop it and run again |
 | `unknown data migration "<NAME>", known: <NAMES>` | A typo, or a binary older than the migration | Use a name from `data-migrate status` |
+| `data migration "<NAME>" is named twice` | The same name appears twice on the command line | Pass each name once |
 | `the ledger backend cannot serve the oldest ingested ledger <N> (history older than the RPC retention window needs --ledger-backend-type=datastore)` | The ledger is outside the RPC retention window | Run with `LEDGER_BACKEND_TYPE=datastore` and `DATASTORE_BUCKET_PATH` set |
 | `ledgers [<LO>, <HI>] failed 3 times: <ERROR>` | `<ERROR>` names the cause, often the ledger source | Fix the cause and run again |
 | `interrupted at ledgers [<LO>, <HI>]` | The process got SIGTERM or an interrupt | Run again |
@@ -240,7 +261,7 @@ LIMIT 20;
 | Path | Role |
 | --- | --- |
 | `cmd/data_migrate.go` | `data-migrate run` and `data-migrate status` options and output |
-| `internal/datamigrations/runner.go` | Lock, source check, walk, retries, recompression |
+| `internal/datamigrations/runner.go` | Lock, source check, shared walk, retries, recompression |
 | `internal/datamigrations/migration.go` | `Migration` interface and the list of known migrations |
 | `internal/datamigrations/transactions_memo.go` | `2026-11-10-transactions-memo` |
 | `internal/data/data_migrations.go` | `data_migrations` reads and writes |

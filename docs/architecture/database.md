@@ -131,7 +131,7 @@ When retention is on, a `reconcile_oldest_cursor` job runs every hour and moves 
 | Commit | The cursor moves, with `LEAST`, once every worker of a slice has committed. An interrupted run redoes at most one slice, and `Apply` is idempotent |
 | Failure | A slice is tried 3 times, 10 s apart. Then the run stores `last_error` and exits, and the next run resumes from the cursor. Any other failure after the row is loaded is stored the same way, unless the run was cancelled |
 
-The run holds an advisory lock shared by all data migrations, so only one runs at a time. Live ingestion writes only ledgers from the boundary on and the walk writes only ledgers below it, so the two need no coordination. Nothing outside `data-migrate` reads `status`.
+The run holds an advisory lock shared by all data migrations, so only one `data-migrate run` runs at a time, however many migrations it names. Live ingestion writes only ledgers from the boundary on and the walk writes only ledgers below it, so the two need no coordination. Nothing outside `data-migrate` reads `status`.
 
 ## Writes
 
