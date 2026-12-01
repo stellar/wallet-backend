@@ -150,10 +150,10 @@ Pause these jobs for the length of the run:
 SELECT alter_job(job_id, scheduled => false)
 FROM timescaledb_information.jobs
 WHERE proc_name = 'transaction_hashes_maintenance'
-   OR (proc_name = 'policy_compression' AND hypertable_name = 'transactions');
+   OR (proc_name = 'policy_compression' AND hypertable_name IN ('transactions', 'operations'));
 ```
 
-`hypertable_name` is the table the migration writes. `2026-11-10-transactions-memo` writes `transactions`, and `2026-12-01-operations-successful` writes `operations`. This advice follows from the timeline of one observed slowdown. It was not tested in a second run.
+`hypertable_name` lists the tables the run writes: `2026-11-10-transactions-memo` writes `transactions`, and `2026-12-01-operations-successful` writes `operations`. Keep only the tables of the migrations you run. This advice follows from the timeline of one observed slowdown. It was not tested in a second run.
 
 ### Workers
 
@@ -246,13 +246,14 @@ To resume, fix the cause and run the same command again. The run starts from the
 | `--rpc-url is required when --ledger-backend-type=rpc` | `RPC_URL` is not set | Set it, or use the `datastore` backend |
 | `data migration: reindexing chunk <CHUNK>: rebuilding indexes: <ERROR>; its indexes keep their grown size`, or no message | The index rebuild after recompression lost its 5 s lock wait, or overlapped an older open snapshot, or the run stopped after it compressed the chunk again but before the rebuild. A later run does not rebuild that chunk. Each leaves the chunk's indexes large. Only the lock case is logged | Find the chunks with the query below and run `REINDEX TABLE <CHUNK>` on each. It briefly blocks queries on that chunk |
 
-A chunk whose index size is far above the others is one to rebuild. On a test run on a mainnet-sized database, 4 of 1,001 chunks were left at 145 to 216 MB each.
+A chunk whose index size is far above the others of its table is one to rebuild. Keep only the tables of the migrations that ran. On a test run on a mainnet-sized database, 4 of 1,001 chunks were left at 145 to 216 MB each.
 
 ```sql
-SELECT format('%I.%I', chunk_schema, chunk_name) AS chunk,
+SELECT hypertable_name,
+       format('%I.%I', chunk_schema, chunk_name) AS chunk,
        pg_size_pretty(pg_indexes_size(format('%I.%I', chunk_schema, chunk_name)::regclass)) AS index_size
 FROM timescaledb_information.chunks
-WHERE hypertable_name = 'transactions' AND is_compressed
+WHERE hypertable_name IN ('transactions', 'operations') AND is_compressed
 ORDER BY pg_indexes_size(format('%I.%I', chunk_schema, chunk_name)::regclass) DESC
 LIMIT 20;
 ```
