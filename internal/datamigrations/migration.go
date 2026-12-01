@@ -52,6 +52,7 @@ type Migration interface {
 // order the migrations were added.
 var All = []Migration{
 	transactionsMemo{},
+	operationsSuccessful{},
 }
 
 // Find returns the migration with the given name.
