@@ -436,7 +436,7 @@ func TestRunner_DoesNotRun(t *testing.T) {
 				require.NoError(t, err)
 				return func() {}
 			},
-			wantErr: errNotRecorded.Error(),
+			wantErr: memoMigration + ": " + errNotRecorded.Error(),
 		},
 	}
 

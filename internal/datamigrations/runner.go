@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,6 +30,16 @@ var (
 	reindexWait = 30 * time.Second
 )
 
+// writeSettings are set on every transaction a migration's Apply writes in.
+var writeSettings = []string{
+	// A batch decompresses more rows than TimescaleDB allows one transaction by default.
+	"SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0",
+	// A connection caches its statements, and from a statement's sixth execution
+	// PostgreSQL may run it with a generic plan. A generic plan has no values to exclude
+	// chunks with, so it targets every chunk of the hypertable.
+	"SET LOCAL plan_cache_mode = force_custom_plan",
+}
+
 // ConnsBesidesWorkers is how many pool connections a run holds at once besides one writer
 // per worker: the advisory-lock session, held for the whole run, and the recompressor. The
 // cursor and oldest-ledger reads run between slices, while no worker writes.
@@ -45,7 +57,7 @@ func lockID() int {
 	return int(h.Sum64())
 }
 
-// Runner walks one migration over the ledgers below its boundary.
+// Runner walks one or more migrations over the ledgers below their boundaries.
 //
 // The walk is newest-first in slices, so recent history is rewritten first. A slice is
 // split between the workers, each rewriting its own ledger range. A worker reads its range
@@ -69,14 +81,22 @@ type Runner struct {
 	Workers int
 }
 
-// Run walks the named migration to completion. It returns nil when the migration is done
-// (including when it already was) and an error otherwise; the next Run resumes from the
-// recorded cursor. Once it holds the lock and the migration's row is not done, it records
-// any error it returns as the row's last error, unless ctx was cancelled.
-func (r *Runner) Run(ctx context.Context, name string) error {
-	migration, ok := Find(name)
-	if !ok {
-		return fmt.Errorf("unknown data migration %q", name)
+// Run walks the named migrations to completion in one walk, so each ledger is read once
+// for all of them. A migration that is already done is skipped. It returns nil when every
+// named migration is done and an error otherwise; the next Run resumes from the recorded
+// cursors. Once it holds the lock, it records any error it returns as the last error of
+// every migration it was walking, unless ctx was cancelled.
+func (r *Runner) Run(ctx context.Context, names ...string) error {
+	migrations := make([]Migration, 0, len(names))
+	for _, name := range names {
+		migration, ok := Find(name)
+		if !ok {
+			return fmt.Errorf("unknown data migration %q", name)
+		}
+		if slices.ContainsFunc(migrations, func(m Migration) bool { return m.Name() == name }) {
+			return fmt.Errorf("data migration %q is named twice", name)
+		}
+		migrations = append(migrations, migration)
 	}
 
 	// One data migration at a time, whatever its name. The lock lives as long as this
@@ -100,23 +120,33 @@ func (r *Runner) Run(ctx context.Context, name string) error {
 		return errors.New("another data migration is running")
 	}
 
-	row, err := r.Models.DataMigrations.Get(ctx, name)
-	if err != nil {
-		return fmt.Errorf("loading the migration's row: %w", err)
+	var targets []*target
+	for _, migration := range migrations {
+		name := migration.Name()
+		row, getErr := r.Models.DataMigrations.Get(ctx, name)
+		if getErr != nil {
+			return fmt.Errorf("loading the row of %s: %w", name, getErr)
+		}
+		if row == nil {
+			return fmt.Errorf("%s: %w", name, errNotRecorded)
+		}
+		if row.Status == data.DataMigrationDone {
+			log.Ctx(ctx).Infof("data migration %s is already done", name)
+			continue
+		}
+		targets = append(targets, &target{Migration: migration, cursor: row.CursorLedger})
 	}
-	if row == nil {
-		return errNotRecorded
-	}
-	if row.Status == data.DataMigrationDone {
-		log.Ctx(ctx).Infof("data migration %s is already done", name)
+	if len(targets) == 0 {
 		return nil
 	}
 
-	if err = r.walk(ctx, migration, row.CursorLedger); err != nil {
+	if err = r.walk(ctx, targets); err != nil {
 		// A cancelled run (SIGTERM) did not fail: the next run resumes.
 		if ctx.Err() == nil {
-			if setErr := r.Models.DataMigrations.SetError(ctx, name, err.Error()); setErr != nil {
-				log.Ctx(ctx).Errorf("%v", setErr)
+			for _, t := range targets {
+				if setErr := r.Models.DataMigrations.SetError(ctx, t.Name(), err.Error()); setErr != nil {
+					log.Ctx(ctx).Errorf("%v", setErr)
+				}
 			}
 		}
 		return err
@@ -124,10 +154,38 @@ func (r *Runner) Run(ctx context.Context, name string) error {
 	return nil
 }
 
-// walk rewrites the ledgers from cursor down to the oldest ingested ledger, recompresses
-// the chunks it wrote, and marks the migration done.
-func (r *Runner) walk(ctx context.Context, migration Migration, cursor uint32) error {
-	name := migration.Name()
+// target is one migration of a run and the cursor it has reached. A ledger is rewritten
+// for a target only while it is below the target's cursor, so migrations that start a run
+// at different cursors share one walk: each joins when the walk reaches its cursor.
+type target struct {
+	Migration
+	cursor uint32
+}
+
+// targetNames is the targets' names for log lines and errors.
+func targetNames(targets []*target) string {
+	names := make([]string, len(targets))
+	for i, t := range targets {
+		names[i] = t.Name()
+	}
+	return strings.Join(names, ", ")
+}
+
+// walk rewrites the ledgers from the highest cursor down to the oldest ingested ledger,
+// recompresses the chunks it wrote, and marks every target done.
+func (r *Runner) walk(ctx context.Context, targets []*target) error {
+	name := targetNames(targets)
+	var cursor uint32
+	var tables []string
+	for _, t := range targets {
+		cursor = max(cursor, t.cursor)
+		for _, table := range t.Tables() {
+			if !slices.Contains(tables, table) {
+				tables = append(tables, table)
+			}
+		}
+	}
+
 	floor, err := r.Models.IngestStore.Get(ctx, data.OldestLedgerCursorName)
 	if err != nil {
 		return fmt.Errorf("reading oldest ingested ledger: %w", err)
@@ -139,15 +197,17 @@ func (r *Runner) walk(ctx context.Context, migration Migration, cursor uint32) e
 			return fmt.Errorf("the ledger backend cannot serve the oldest ingested ledger %d (history older than the RPC retention window needs --ledger-backend-type=datastore): %w", floor, err)
 		}
 	}
-	if err = r.Models.DataMigrations.Start(ctx, name); err != nil {
-		return fmt.Errorf("marking the run in progress: %w", err)
+	for _, t := range targets {
+		if err = r.Models.DataMigrations.Start(ctx, t.Name()); err != nil {
+			return fmt.Errorf("marking the run in progress: %w", err)
+		}
+		r.Metrics.Cursor.WithLabelValues(t.Name()).Set(float64(t.cursor))
 	}
-	r.Metrics.Cursor.WithLabelValues(name).Set(float64(cursor))
 
 	// Chunks compressed before the walk; each is handed to the recompressor once the walk
 	// has passed its start, and recompressed if the walk wrote to it. The live chunk is
 	// never compressed, so it is never in this list.
-	compressed, err := data.ListCompressedChunks(ctx, r.Models.DB, migration.Tables())
+	compressed, err := data.ListCompressedChunks(ctx, r.Models.DB, tables)
 	if err != nil {
 		return fmt.Errorf("listing chunks to recompress: %w", err)
 	}
@@ -167,11 +227,10 @@ func (r *Runner) walk(ctx context.Context, migration Migration, cursor uint32) e
 		}
 
 		start := time.Now()
-		loClosedAt, err := r.runSlice(ctx, migration, lo, hi)
+		loClosedAt, err := r.runSlice(ctx, targets, lo, hi)
 		if err != nil {
 			return err
 		}
-		r.Metrics.Cursor.WithLabelValues(name).Set(float64(lo))
 		log.Ctx(ctx).Infof("data migration %s: ledgers [%d, %d] done in %s", name, lo, hi, time.Since(start).Round(time.Millisecond))
 
 		for len(compressed) > 0 && !compressed[0].RangeStart.Before(loClosedAt) {
@@ -199,8 +258,10 @@ func (r *Runner) walk(ctx context.Context, migration Migration, cursor uint32) e
 	if err := recompress.finish(); err != nil {
 		return fmt.Errorf("recompressing the remaining chunks: %w", err)
 	}
-	if err := r.Models.DataMigrations.MarkDone(ctx, name); err != nil {
-		return fmt.Errorf("recording completion: %w", err)
+	for _, t := range targets {
+		if err := r.Models.DataMigrations.MarkDone(ctx, t.Name()); err != nil {
+			return fmt.Errorf("recording completion: %w", err)
+		}
 	}
 	log.Ctx(ctx).Infof("data migration %s: done down to ledger %d", name, cursor)
 	return nil
@@ -312,21 +373,23 @@ func (r *Runner) workers() int {
 	return max(r.Workers, 1)
 }
 
-// runSlice rewrites ledgers [lo, hi] and moves the cursor to lo, trying up to
+// runSlice rewrites ledgers [lo, hi] and moves the cursors to lo, trying up to
 // sliceAttempts times. It returns lo's close time, the lowest ledger_created_at written.
-func (r *Runner) runSlice(ctx context.Context, migration Migration, lo, hi uint32) (time.Time, error) {
-	name := migration.Name()
+func (r *Runner) runSlice(ctx context.Context, targets []*target, lo, hi uint32) (time.Time, error) {
+	name := targetNames(targets)
 	var err error
 	for attempt := 1; attempt <= sliceAttempts; attempt++ {
 		var loClosedAt time.Time
-		loClosedAt, err = r.rewriteSlice(ctx, migration, lo, hi)
+		loClosedAt, err = r.rewriteSlice(ctx, targets, lo, hi)
 		if err == nil {
 			return loClosedAt, nil
 		}
 		if ctx.Err() != nil {
 			return time.Time{}, fmt.Errorf("data migration %s interrupted at ledgers [%d, %d]: %w", name, lo, hi, ctx.Err())
 		}
-		r.Metrics.ErrorsTotal.WithLabelValues(name).Inc()
+		for _, t := range targets {
+			r.Metrics.ErrorsTotal.WithLabelValues(t.Name()).Inc()
+		}
 		log.Ctx(ctx).Errorf("data migration %s: ledgers [%d, %d], attempt %d of %d: %v", name, lo, hi, attempt, sliceAttempts, err)
 		if attempt < sliceAttempts {
 			select {
@@ -340,14 +403,27 @@ func (r *Runner) runSlice(ctx context.Context, migration Migration, lo, hi uint3
 }
 
 // rewriteSlice splits ledgers [lo, hi] into one contiguous range per worker, rewrites the
-// ranges at the same time, and moves the cursor to lo once every worker has committed. A
-// worker that fails stops the others; the cursor stays, so the next attempt redoes the whole slice. It
+// ranges at the same time, and moves the cursors to lo once every worker has committed. A
+// worker that fails stops the others; the cursors stay, so the next attempt redoes the whole slice. It
 // returns lo's close time.
-func (r *Runner) rewriteSlice(ctx context.Context, migration Migration, lo, hi uint32) (time.Time, error) {
-	apply := func(rows []any) error {
+//
+// A batch is written for every target in one transaction, so a target whose write fails
+// rolls the batch back for all of them.
+func (r *Runner) rewriteSlice(ctx context.Context, targets []*target, lo, hi uint32) (time.Time, error) {
+	apply := func(rows [][]any) error {
 		return db.RunInTransaction(ctx, r.Models.DB, func(dbTx pgx.Tx) error {
-			if err := migration.Apply(ctx, r.Deps, dbTx, rows); err != nil {
-				return fmt.Errorf("applying rows: %w", err)
+			for _, setting := range writeSettings {
+				if _, err := dbTx.Exec(ctx, setting); err != nil {
+					return fmt.Errorf("%s: %w", setting, err)
+				}
+			}
+			for i, t := range targets {
+				if len(rows[i]) == 0 {
+					continue
+				}
+				if err := t.Apply(ctx, r.Deps, dbTx, rows[i]); err != nil {
+					return fmt.Errorf("applying %s rows: %w", t.Name(), err)
+				}
 			}
 			return nil
 		})
@@ -364,7 +440,7 @@ func (r *Runner) rewriteSlice(ctx context.Context, migration Migration, lo, hi u
 	for rangeLo := lo; rangeLo <= hi; rangeLo += perWorker {
 		from, to := rangeLo, min(rangeLo+perWorker-1, hi)
 		group.Go(func() error {
-			closedAt, err := r.readLedgers(groupCtx, migration, from, to, apply)
+			closedAt, err := r.readLedgers(groupCtx, targets, from, to, apply)
 			if from == lo {
 				loClosedAt = closedAt
 			}
@@ -375,8 +451,16 @@ func (r *Runner) rewriteSlice(ctx context.Context, migration Migration, lo, hi u
 		return time.Time{}, err //nolint:wrapcheck // readLedgers names the worker's range
 	}
 
-	if err := r.Models.DataMigrations.Advance(ctx, migration.Name(), lo); err != nil {
-		return time.Time{}, fmt.Errorf("moving the cursor: %w", err)
+	// A target whose cursor is at or below lo took no part in this slice.
+	for _, t := range targets {
+		if t.cursor <= lo {
+			continue
+		}
+		if err := r.Models.DataMigrations.Advance(ctx, t.Name(), lo); err != nil {
+			return time.Time{}, fmt.Errorf("moving the cursor: %w", err)
+		}
+		t.cursor = lo
+		r.Metrics.Cursor.WithLabelValues(t.Name()).Set(float64(lo))
 	}
 	return loClosedAt, nil
 }
@@ -398,13 +482,15 @@ func (r *Runner) checkSource(ctx context.Context, seq uint32) error {
 }
 
 // readLedgers reads ledgers [lo, hi] through a fresh bounded backend and hands the
-// extracted rows to flush every flushLedgers ledgers. It returns lo's close time.
+// extracted rows, one list per target, to flush every flushLedgers ledgers. A ledger is
+// extracted for a target only when it is below the target's cursor. It returns lo's close
+// time.
 //
 // Reading and writing overlap: while flush writes one batch, the next is read and
 // extracted. flush calls never overlap each other, so the database still sees one
 // writer. At most three batches are in memory: one being written, one waiting, one
 // being read.
-func (r *Runner) readLedgers(ctx context.Context, migration Migration, lo, hi uint32, flush func(rows []any) error) (time.Time, error) {
+func (r *Runner) readLedgers(ctx context.Context, targets []*target, lo, hi uint32, flush func(rows [][]any) error) (time.Time, error) {
 	backend, err := r.BackendFactory(ctx)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("creating ledger backend: %w", err)
@@ -415,7 +501,7 @@ func (r *Runner) readLedgers(ctx context.Context, migration Migration, lo, hi ui
 	}
 
 	type batch struct {
-		rows     []any
+		rows     [][]any // indexed like targets
 		from, to uint32
 	}
 	batches := make(chan batch, 1)
@@ -424,7 +510,7 @@ func (r *Runner) readLedgers(ctx context.Context, migration Migration, lo, hi ui
 	var loClosedAt time.Time
 	group.Go(func() error {
 		defer close(batches)
-		var rows []any
+		rows := make([][]any, len(targets))
 		flushFrom := lo
 		for seq := lo; seq <= hi; seq++ {
 			meta, err := backend.GetLedger(groupCtx, seq)
@@ -434,11 +520,16 @@ func (r *Runner) readLedgers(ctx context.Context, migration Migration, lo, hi ui
 			if seq == lo {
 				loClosedAt = meta.ClosedAt()
 			}
-			extracted, err := migration.Extract(groupCtx, r.Deps, meta)
-			if err != nil {
-				return fmt.Errorf("extracting ledger %d: %w", seq, err)
+			for i, t := range targets {
+				if seq >= t.cursor {
+					continue
+				}
+				extracted, err := t.Extract(groupCtx, r.Deps, meta)
+				if err != nil {
+					return fmt.Errorf("extracting ledger %d for %s: %w", seq, t.Name(), err)
+				}
+				rows[i] = append(rows[i], extracted...)
 			}
-			rows = append(rows, extracted...)
 
 			if seq == hi || seq-flushFrom+1 >= flushLedgers {
 				select {
@@ -446,7 +537,7 @@ func (r *Runner) readLedgers(ctx context.Context, migration Migration, lo, hi ui
 				case <-groupCtx.Done():
 					return groupCtx.Err()
 				}
-				rows = nil
+				rows = make([][]any, len(targets))
 				flushFrom = seq + 1
 			}
 		}

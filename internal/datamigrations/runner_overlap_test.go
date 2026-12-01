@@ -52,7 +52,7 @@ func TestRunner_ReadsTheNextBatchWhileOneIsWritten(t *testing.T) {
 		writing atomic.Int32
 		sizes   []int
 	)
-	flush := func(rows []any) error {
+	flush := func(rows [][]any) error {
 		if writing.Add(1) != 1 {
 			return errors.New("two batches written at once")
 		}
@@ -64,11 +64,11 @@ func TestRunner_ReadsTheNextBatchWhileOneIsWritten(t *testing.T) {
 				return errors.New("the next batch was not read during the write")
 			}
 		}
-		sizes = append(sizes, len(rows))
+		sizes = append(sizes, len(rows[0]))
 		return nil
 	}
 
-	loClosedAt, err := runner.readLedgers(ctx, migration, 1, 6, flush)
+	loClosedAt, err := runner.readLedgers(ctx, []*target{{Migration: migration, cursor: 7}}, 1, 6, flush)
 	require.NoError(t, err)
 	assert.Equal(t, closedAt.Add(time.Minute), loClosedAt)
 	assert.Equal(t, []int{2, 2, 2}, sizes, "one transaction per ledger, two ledgers per batch, in order")

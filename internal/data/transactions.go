@@ -385,11 +385,10 @@ type TransactionMemo struct {
 }
 
 // BatchUpdateMemo sets memo_type/memo on existing rows by to_id. The rows may live in
-// compressed chunks: TimescaleDB decompresses only the batches the UPDATE touches, and
-// the per-transaction decompression limit (100k tuples by default) is lifted on the
-// transaction because one call rewrites up to a thousand ledgers. The partition-column
-// bounds prune chunks whether compressed or not, which needs a plan built from their
-// values, so the transaction also rules out a cached generic plan.
+// compressed chunks: TimescaleDB decompresses only the batches the UPDATE touches. The
+// partition-column bounds prune chunks whether compressed or not, which needs a plan
+// built from their values. The data migration runner sets up dbTx for both: it lifts the
+// per-transaction decompression limit and rules out a cached generic plan.
 func (m *TransactionModel) BatchUpdateMemo(ctx context.Context, dbTx pgx.Tx, rows []TransactionMemo) error {
 	if len(rows) == 0 {
 		return nil
@@ -415,15 +414,6 @@ func (m *TransactionModel) BatchUpdateMemo(ctx context.Context, dbTx pgx.Tx, row
 	`
 	start := time.Now()
 	err := func() error {
-		if _, execErr := dbTx.Exec(ctx, "SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0"); execErr != nil {
-			return fmt.Errorf("lifting the DML decompression limit: %w", execErr)
-		}
-		// The connection caches this statement, and from its sixth execution PostgreSQL
-		// may run a cached statement with a generic plan. A generic plan has no values
-		// to exclude chunks with, so it targets every chunk of the hypertable.
-		if _, execErr := dbTx.Exec(ctx, "SET LOCAL plan_cache_mode = force_custom_plan"); execErr != nil {
-			return fmt.Errorf("requiring a plan built from the values: %w", execErr)
-		}
 		if _, execErr := dbTx.Exec(ctx, query, toIDs, memoTypes, memos, from, to); execErr != nil {
 			return fmt.Errorf("updating memos: %w", execErr)
 		}
