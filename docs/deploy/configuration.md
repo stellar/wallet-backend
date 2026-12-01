@@ -185,7 +185,7 @@ Builds protocol data from ledgers. `protocol-migrate history` fills protocol his
 
 Rewrites history rows ingested before a release changed them. See [data migrations](data-migrations.md).
 
-`data-migrate run <name>` takes `--database-url`, `--log-level`, and `--network-passphrase` from the shared options, and every `--datastore-*` option from [Ledger source](#ledger-source) with the same env vars and defaults. It takes exactly one migration name.
+`data-migrate run <name> [<name>...]` takes `--database-url`, `--log-level`, and `--network-passphrase` from the shared options, and every `--datastore-*` option from [Ledger source](#ledger-source) with the same env vars and defaults. It takes one or more migration names.
 
 | Flag | Env var | Default | Required | Description |
 | --- | --- | --- | --- | --- |

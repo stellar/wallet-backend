@@ -42,11 +42,13 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 
    Put it on the table's model in `internal/data/`. It runs inside the transaction it is given and may touch compressed chunks. `BatchUpdateMemo` in `internal/data/transactions.go` shows the three things it needs:
 
-   | Need | How `BatchUpdateMemo` does it |
+   | Need | How it is met |
    | --- | --- |
-   | Prune chunks | Bounds the `UPDATE` by `ledger_created_at`, the partition column, as well as by `to_id` |
-   | Write through compressed chunks | Runs `SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0`, because one call covers up to 1,000 ledgers and can pass the default limit |
-   | Keep pruning on a reused statement | Runs `SET LOCAL plan_cache_mode = force_custom_plan`. A cached generic plan has no bound values to exclude chunks with, so it targets every chunk |
+   | Prune chunks | `BatchUpdateMemo` bounds the `UPDATE` by `ledger_created_at`, the partition column, as well as by `to_id` |
+   | Write through compressed chunks | The runner sets `SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0` on the transaction, because one batch covers up to 1,000 ledgers and can pass the default limit |
+   | Keep pruning on a reused statement | The runner sets `SET LOCAL plan_cache_mode = force_custom_plan` on the transaction. A cached generic plan has no bound values to exclude chunks with, so it targets every chunk |
+
+   The method must not set either setting itself, and must not commit or roll back the transaction.
 
    ```go
    const query = `
@@ -67,7 +69,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
    | `Name` | the name in `data_migrations` and on the command line | `YYYY-MM-DD-<what-it-rewrites>`, lower-case and hyphenated, dated the day you add the migration. Permanent once released |
    | `Tables` | the hypertables `Apply` writes | The runner lists their compressed chunks before the walk, compresses again each one the walk wrote to, and rebuilds its indexes. A table left out keeps its written chunks partly decompressed |
    | `Extract` | the rows to write for one ledger, as `[]any` | Pure: reads only the ledger and `Deps`. No database access. Runs concurrently across workers |
-   | `Apply` | error | Writes the rows `Extract` returned for one batch of up to 1,000 consecutive ledgers, inside `dbTx`, which commits after it. Called once per batch per worker, concurrently across workers on different ledger ranges. Idempotent |
+   | `Apply` | error | Writes the rows `Extract` returned for one batch of up to 1,000 consecutive ledgers, inside `dbTx`, which the runner commits after every named migration's `Apply` has run. Called once per batch per worker, concurrently across workers on different ledger ranges. Idempotent |
 
    `Deps` carries `Models`, `NetworkPassphrase`, and `Pool`, a worker pool for per-ledger CPU work such as transaction hashing.
 
@@ -129,7 +131,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 
    | Kind | Where `2026-11-10-transactions-memo`'s live | Covers |
    | --- | --- | --- |
-   | Runner tests | `internal/datamigrations/runner_test.go`, `runner_failure_test.go`, `runner_overlap_test.go` | Walk order, workers, recompression, resume from the cursor, a failing slice that records `last_error` and then resumes, cancellation, index rebuilds, and the cases that do not run |
+   | Runner tests | `internal/datamigrations/runner_test.go`, `runner_failure_test.go`, `runner_overlap_test.go`, `runner_shared_test.go` | Walk order, workers, recompression, resume from the cursor, a failing slice that records `last_error` and then resumes, cancellation, index rebuilds, several migrations in one walk, and the cases that do not run |
    | Integration | `internal/integrationtests/memo_migration_test.go` | Clears memos on a real database, runs `data-migrate run`, and checks every row |
 
    For a new migration, check at least:
@@ -159,6 +161,8 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 | The name is permanent | `done` is final. A later fix to the same data is a migration with a new name, so deployments that finished the first one run the fix too |
 | The name starts with the day the migration is added | `YYYY-MM-DD-<what-it-rewrites>`. Names sort in the order the migrations were added, in `All`, in `data-migrate status`, and in the `data_migrations` table |
 | `Apply` writes only the rows of the ledgers it is given | The runner gives it only ledgers below the boundary. The live ingester writes every ledger from the boundary on, and the two never coordinate |
+| `Apply` shares its transaction and its walk | `data-migrate run` can name several migrations. They share one walk, and each batch is written for all of them in one `dbTx`. `Apply` touches only its own rows, never commits or rolls back `dbTx`, and does not assume it is the only writer in it. A failing `Apply` rolls the batch back for every migration in the run |
+| `Apply` leaves the transaction settings to the runner | The runner sets the decompression limit and `plan_cache_mode` on `dbTx` before any `Apply` runs |
 | No tuning knobs | Slice size per worker, flush size, and retries are constants in `runner.go`. `--data-migration-workers` is the only tuning option, and operators run every migration the same way |
 
 ## Changing the set of rows
@@ -197,7 +201,7 @@ Files touched for `2026-11-10-transactions-memo`:
 | Path | Role |
 | --- | --- |
 | `internal/datamigrations/migration.go` | `Migration`, `Deps`, `All`, `Find` |
-| `internal/datamigrations/runner.go` | Lock, walk, slices, retries, recompression |
+| `internal/datamigrations/runner.go` | Lock, shared walk, transaction settings, slices, retries, recompression |
 | `internal/data/data_migrations.go` | `data_migrations` rows and the chunk helpers |
 | `internal/db/migrations/2026-11-10.1-data-migrations.sql` | `data_migrations` table |
 | `internal/services/ingest_live.go` | Records each migration on start |
