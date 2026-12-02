@@ -270,10 +270,10 @@ func (f *runnerFixture) row(t *testing.T, ctx context.Context) *data.DataMigrati
 
 func withRunnerSizes(t *testing.T, slice, flush uint32) {
 	t.Helper()
-	prevSlice, prevFlush, prevWait, prevReindexWait := sliceLedgers, flushLedgers, retryWait, reindexWait
-	sliceLedgers, flushLedgers, retryWait, reindexWait = slice, flush, 10*time.Millisecond, 0
+	prevSlice, prevFlush, prevWait, prevReindexWait := sliceLedgers, flushLedgers, retryWait, ReindexWait
+	sliceLedgers, flushLedgers, retryWait, ReindexWait = slice, flush, 10*time.Millisecond, 0
 	t.Cleanup(func() {
-		sliceLedgers, flushLedgers, retryWait, reindexWait = prevSlice, prevFlush, prevWait, prevReindexWait
+		sliceLedgers, flushLedgers, retryWait, ReindexWait = prevSlice, prevFlush, prevWait, prevReindexWait
 	})
 }
 
@@ -415,7 +415,7 @@ func TestRunner_DoesNotRun(t *testing.T) {
 					conn.Release()
 				}
 			},
-			wantErr:    "another data migration is running",
+			wantErr:    ErrLocked.Error(),
 			wantStatus: data.DataMigrationPending,
 		},
 		{

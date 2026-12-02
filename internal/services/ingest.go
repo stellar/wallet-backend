@@ -16,6 +16,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/wallet-backend/internal/data"
+	"github.com/stellar/wallet-backend/internal/datamigrations"
 	"github.com/stellar/wallet-backend/internal/indexer"
 	"github.com/stellar/wallet-backend/internal/indexer/types"
 	"github.com/stellar/wallet-backend/internal/metrics"
@@ -141,6 +142,10 @@ type ingestService struct {
 	// (the zero value for every protocol) mean "not yet initialized",
 	// matching the pre-startLiveIngestion state.
 	protocolCursors *protocolCursorSnapshot
+	// backfillHistories are the history data migrations of the protocols whose history
+	// is turned on. A backfill sets it before its batches start and writes their rows
+	// for the ledgers it ingests.
+	backfillHistories []datamigrations.Migration
 }
 
 // BackfillWorkerCount resolves the configured backfill worker count: 0 or less means one per
@@ -212,7 +217,7 @@ func NewIngestService(cfg IngestServiceConfig) (*ingestService, error) {
 		livePersistMaxBatchSize:   livePersistMaxBatchSize,
 		protocolProcessors:        ppMap,
 		protocolCursors: &protocolCursorSnapshot{
-			historyExists:      make(map[string]bool, len(ppMap)),
+			historyBoundary:    make(map[string]uint32, len(ppMap)),
 			currentStateExists: make(map[string]bool, len(ppMap)),
 		},
 	}, nil
