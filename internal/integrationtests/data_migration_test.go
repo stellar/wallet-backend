@@ -84,33 +84,17 @@ func (s *DataMigrationTestSuite) TestProtocolSetupThenCurrentStateMigration() {
 	s.Require().NoError(err)
 	s.Require().Greater(startLedger, uint32(0), "oldest_ledger_cursor should be set by live ingestion")
 
-	// Phase 2: protocol-setup classifies the SEP-41 WASM via bytecode analysis.
-	// The container persists as "wallet-backend-protocol-setup" for `docker logs`.
-	exitCode, logs, err := s.testEnv.Containers.RunWalletBackendCommand(ctx,
-		"wallet-backend-protocol-setup", "protocol-setup --protocol-id "+sep41ProtocolID, nil)
-	s.Require().NoError(err)
-	s.Require().Zerof(exitCode, "protocol-setup should exit 0 (see `docker logs wallet-backend-protocol-setup`); logs:\n%s", logs)
-
-	classifiedContracts, err := models.ProtocolContracts.GetByProtocolID(ctx, pool, sep41ProtocolID)
-	s.Require().NoError(err)
-	s.Require().NotEmpty(classifiedContracts, "protocol-setup should classify at least one SEP-41 contract")
-
-	protocols, err := models.Protocols.GetByIDs(ctx, []string{sep41ProtocolID})
-	s.Require().NoError(err)
-	s.Require().Len(protocols, 1)
-	s.Assert().Equal(data.StatusSuccess, protocols[0].ClassificationStatus, "classification status should be success")
-
-	// protocol-setup must not create protocol cursors — only the migration does.
 	s.Assert().False(s.ingestStoreKeyExists(ctx, pool, "protocol_SEP41_current_state_cursor"),
-		"protocol-setup should not initialize the current-state cursor")
+		"the current-state cursor should not exist before the migration runs")
 
-	// Phase 3: protocol-migrate current-state builds SEP-41 balances from start ledger to
+	// Phase 2: data-migrate run sep41-current-state turns SEP-41 on. It first classifies
+	// the SEP-41 WASM via bytecode analysis, then builds SEP-41 balances from start ledger to
 	// the tip, coalescing with --window-size 10, using the production datastore backend
 	// (optimizedStorageBackend reading from the in-test object store) — the same path
 	// live migrations use. A host-side exporter streams standalone ledgers into it and
 	// keeps following the tip, so the unbounded datastore backend never starves; the
 	// migration converges and hands off to live ingestion at the tip exactly as it would
-	// with the RPC backend. The migrate container persists as "wallet-backend-protocol-migrate"
+	// with the RPC backend. The container persists as "wallet-backend-data-migrate-current-state"
 	// for `docker logs`.
 	rpcURL, err := s.testEnv.Containers.RPCContainer.GetConnectionString(ctx)
 	s.Require().NoError(err)
@@ -121,12 +105,21 @@ func (s *DataMigrationTestSuite) TestProtocolSetupThenCurrentStateMigration() {
 
 	// Datastore config (bucket, endpoint, schema, buffer/worker tuning) arrives via env from
 	// DatastoreEnv() below — see internal/integrationtests/infrastructure/ledger_exporter.go.
-	cmd := fmt.Sprintf("protocol-migrate current-state --protocol-id %s "+
+	cmd := fmt.Sprintf("data-migrate run sep41-current-state "+
 		"--ledger-backend-type datastore "+
-		"--start-ledger %d --window-size 10", sep41ProtocolID, startLedger)
-	exitCode, logs, err = s.testEnv.Containers.RunWalletBackendCommand(ctx, "wallet-backend-protocol-migrate", cmd, s.testEnv.Containers.DatastoreEnv())
+		"--start-ledger %d --window-size 10", startLedger)
+	exitCode, logs, err := s.testEnv.Containers.RunWalletBackendCommand(ctx, "wallet-backend-data-migrate-current-state", cmd, s.testEnv.Containers.DatastoreEnv())
 	s.Require().NoError(err)
-	s.Require().Zerof(exitCode, "protocol-migrate current-state should exit 0 (see `docker logs wallet-backend-protocol-migrate`); logs:\n%s", logs)
+	s.Require().Zerof(exitCode, "data-migrate run sep41-current-state should exit 0 (see `docker logs wallet-backend-data-migrate-current-state`); logs:\n%s", logs)
+
+	classifiedContracts, err := models.ProtocolContracts.GetByProtocolID(ctx, pool, sep41ProtocolID)
+	s.Require().NoError(err)
+	s.Require().NotEmpty(classifiedContracts, "the run should classify at least one SEP-41 contract")
+
+	protocols, err := models.Protocols.GetByIDs(ctx, []string{sep41ProtocolID})
+	s.Require().NoError(err)
+	s.Require().Len(protocols, 1)
+	s.Assert().Equal(data.StatusSuccess, protocols[0].ClassificationStatus, "classification status should be success")
 
 	// Phase 4: assert the migrated current state, replaying the full custom-SEP-41
 	// event sequence from setup + use cases. The mint and the partial transfer land
