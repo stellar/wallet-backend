@@ -115,7 +115,7 @@ func Test_syncProtocolHistoryBoundaries_KeepsASetBoundary(t *testing.T) {
 	assert.Equal(t, uint32(50), row.BoundaryLedger)
 }
 
-// At startup a protocol whose history the protocol-migrate command wrote gets its data
+// At startup a protocol whose history an earlier release wrote gets its data
 // migration row from protocols.history_migration_status.
 func Test_syncProtocolHistoryBoundaries_CarriesOverTheOldStatus(t *testing.T) {
 	testCases := []struct {
