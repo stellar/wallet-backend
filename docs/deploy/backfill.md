@@ -19,7 +19,7 @@ Live ingestion starts at the checkpoint ledger it bootstrapped from. To serve ol
    SELECT key, value FROM ingest_store WHERE key IN ('oldest_ingest_ledger', 'latest_ingest_ledger');
    ```
 
-2. Run a backfill alongside the live ingester. It takes no lock. `END_LEDGER` must be at or below `latest_ingest_ledger`.
+2. Run a backfill alongside the live ingester. `END_LEDGER` must be at or below `latest_ingest_ledger`. A backfill takes the lock that runs of dated and protocol history [data migrations](data-migrations.md#the-lock) take, so it does not run while one of them runs, and two backfills do not run at the same time. The second one exits with `another data migration or a backfill is running`.
 
    ```bash
    INGESTION_MODE=backfill \
@@ -31,7 +31,7 @@ Live ingestion starts at the checkpoint ledger it bootstrapped from. To serve ol
      wallet-backend ingest
    ```
 
-   Use the datastore source for any range outside the RPC's retention window. Give the backfill its own `INGEST_SERVER_PORT` when it shares a host with the live ingester. Backfill only fills gaps: ledgers already in the database are skipped. It leaves retention and compression policies to the live ingester.
+   Use the datastore source for any range outside the RPC's retention window. Give the backfill its own `INGEST_SERVER_PORT` when it shares a host with the live ingester. Backfill only fills gaps: ledgers already in the database are skipped. It leaves retention and compression policies to the live ingester. It writes the history rows of every protocol whose history is turned on, for the ledgers it ingests.
 
    Tuning lives in [backfill tuning](configuration.md#backfill-tuning). `BACKFILL_WORKERS` defaults to one per CPU, up to the smallest of the shared totals. To cut memory use, lower `DATASTORE_BUFFER_SIZE` or `BACKFILL_DB_INSERT_BATCH_SIZE`. Memory follows those totals, not the worker count.
 

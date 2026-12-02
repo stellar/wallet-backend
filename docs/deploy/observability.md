@@ -16,7 +16,7 @@ For operators wiring wallet-backend into Prometheus, dashboards and log shipping
   - [Worker pools](#worker-pools)
   - [RPC](#rpc)
   - [Ingestion](#ingestion)
-  - [Protocol migration](#protocol-migration)
+  - [Current-state migration](#current-state-migration)
   - [Data migration](#data-migration)
 - [Suggested alerts](#suggested-alerts)
 - [Logs](#logs)
@@ -36,7 +36,6 @@ None of these endpoints take authentication, so keep them off the public network
 | `ingest` | `/health` | `INGEST_SERVER_PORT` (default 8002) | none | Same health check as `serve` |
 | `ingest` | `/ingest-metrics` | `INGEST_SERVER_PORT` (default 8002) | none | Prometheus registry of the ingest process |
 | `ingest` | `/debug/pprof/` | `ADMIN_PORT` (default 0, off) | none | Go pprof |
-| `protocol-migrate` | `/metrics` | `--metrics-port` flag, no env var (default 0, off) | none | Prometheus registry of the migration run, for the life of the run |
 | `data-migrate run` | `/metrics` | `--metrics-port` flag, no env var (default 0, off) | none | Prometheus registry of the data migration run, for the life of the run |
 
 Each process has its own registry. Every registry carries all the `wallet_*` families below, but a family only gets samples in the process that does that work. For example, `wallet_http_*` and `wallet_graphql_*` fill only on `serve`, and `wallet_ingestion_*` fills only on `ingest`.
@@ -78,7 +77,7 @@ The API's `/health` fails when ingest lags. Use it to route traffic (a readiness
 
 ## Metrics
 
-Every registry also carries the standard Go runtime (`go_*`) and process (`process_*`) collectors, so heap, GC and goroutine counts are visible for `serve`, `ingest` and `protocol-migrate`.
+Every registry also carries the standard Go runtime (`go_*`) and process (`process_*`) collectors, so heap, GC and goroutine counts are visible for `serve`, `ingest` and `data-migrate run`.
 
 ### HTTP
 
@@ -201,27 +200,27 @@ Recorded on `ingest`. The lag gauge updates once per second in live mode only.
 | `wallet_ingestion_state_change_processing_duration_seconds` | histogram | `processor` | Time per state-change processor, for example `EffectsProcessor` or `TokenTransferProcessor` |
 | `wallet_ingestion_state_changes_total` | counter | `type`, `category` | State changes written. `type` holds the state-change reason |
 | `wallet_ingestion_protocol_state_processing_duration_seconds` | histogram | `protocol_id`, `phase` | Protocol state time per phase: `process_ledger`, `persist_history`, `persist_current_state` |
-| `wallet_ingestion_wasm_classification_failures_total` | counter | `protocol_id`, `reason` | WASM classification errors. `protocol_id` is the validator tried, or `unknown`. `reason` is `spec_extraction_error` or `validate_error`. Re-run `protocol-setup` to recover |
+| `wallet_ingestion_wasm_classification_failures_total` | counter | `protocol_id`, `reason` | WASM classification errors. `protocol_id` is the validator tried, or `unknown`. `reason` is `spec_extraction_error` or `validate_error`. Stored WASMs are classified again only by a `data-migrate run` for a protocol whose `classification_status` is not `success` |
 | `wallet_ingestion_external_ref_contracts_total` | counter | none | Contract instances whose executable is a CAP-0085 external reference with no WASM hash. These stay unclassified |
 
-### Protocol migration
+### Current-state migration
 
-Recorded by `protocol-migrate history` and `protocol-migrate current-state`. Loop series have no `protocol_id`, because each ledger is fetched once for all protocols.
+Recorded by `data-migrate run` with `<protocol>-current-state` names. Loop series have no `protocol_id`, because each ledger is fetched once for all protocols. A protocol's history migration reports the [data migration](#data-migration) metrics instead.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `wallet_migration_current_ledger` | gauge | none | Latest ledger the loop processed |
-| `wallet_migration_ledgers_total` | counter | none | Ledgers processed. Its rate is ledgers per second |
-| `wallet_migration_phase_duration_seconds` | histogram | `phase` | Time per stage: `fetch`, `extract`, `extract_contract_data`, `process`, `frontier_gate`, `flush`. Buckets reach 30 s for large window flushes |
-| `wallet_migration_target_tip` | gauge | none | Chain tip from RPC `getHealth`, the target for progress. `0` when no RPC tip is available |
-| `wallet_migration_cursor` | gauge | `protocol_id` | Committed cursor per protocol |
-| `wallet_migration_start_ledger` | gauge | `protocol_id` | Cursor when the run started. `cursor` minus `start_ledger` is ledgers migrated |
-| `wallet_migration_handoffs_total` | counter | `protocol_id` | Times the migration lost the cursor race to live ingest and handed off |
-| `wallet_migration_status` | gauge | `protocol_id` | `0` in progress, `1` success, `2` failed |
+| `wallet_data_migration_current_state_current_ledger` | gauge | none | Latest ledger the loop processed |
+| `wallet_data_migration_current_state_ledgers_total` | counter | none | Ledgers processed. Its rate is ledgers per second |
+| `wallet_data_migration_current_state_phase_duration_seconds` | histogram | `phase` | Time per stage: `fetch`, `extract`, `extract_contract_data`, `process`, `frontier_gate`, `flush`. Buckets reach 30 s for large window flushes |
+| `wallet_data_migration_current_state_target_tip` | gauge | none | Chain tip from RPC `getHealth`, the target for progress. `0` when no RPC tip is available |
+| `wallet_data_migration_current_state_cursor` | gauge | `protocol_id` | Committed cursor per protocol |
+| `wallet_data_migration_current_state_start_ledger` | gauge | `protocol_id` | Cursor when the run started. `cursor` minus `start_ledger` is ledgers migrated |
+| `wallet_data_migration_current_state_handoffs_total` | counter | `protocol_id` | Times the migration lost the cursor race to live ingest and handed off |
+| `wallet_data_migration_current_state_status` | gauge | `protocol_id` | `0` in progress, `1` success, `2` failed |
 
 ### Data migration
 
-Recorded by `data-migrate run`. See [data migrations](data-migrations.md).
+Recorded by `data-migrate run` for dated migrations and protocols' history. `name` is the migration name, for example `sep41-history`. See [data migrations](data-migrations.md).
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
