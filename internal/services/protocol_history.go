@@ -21,6 +21,12 @@ func ProtocolHistoryMigrationName(protocolID string) string {
 	return strings.ToLower(protocolID) + "-history"
 }
 
+// ProtocolCurrentStateMigrationName is the name `data-migrate run` builds a protocol's
+// current state under, for example sep41-current-state.
+func ProtocolCurrentStateMigrationName(protocolID string) string {
+	return strings.ToLower(protocolID) + "-current-state"
+}
+
 // protocolHistory is the data migration that writes one protocol's state_changes rows
 // for the ledgers below its boundary. Live ingestion writes them from the boundary on.
 //
@@ -100,7 +106,7 @@ func (m *protocolHistory) Prepare(ctx context.Context, deps datamigrations.Deps)
 		return fmt.Errorf("protocol %s is not registered: run the schema migrations first", m.protocolID)
 	}
 	if protocols[0].ClassificationStatus != data.StatusSuccess {
-		return fmt.Errorf("the contracts of protocol %s are not classified (status %s): run protocol-setup first", m.protocolID, protocols[0].ClassificationStatus)
+		return fmt.Errorf("the contracts of protocol %s are not classified (status %s): run this migration with --rpc-url set so its contracts can be classified", m.protocolID, protocols[0].ClassificationStatus)
 	}
 	return nil
 }
