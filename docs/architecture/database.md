@@ -118,7 +118,7 @@ When retention is on, a `reconcile_oldest_cursor` job runs every hour and moves 
 | Column | Meaning |
 |---|---|
 | `status` | `pending`, `in_progress`, or `done` |
-| `boundary_ledger` | First ledger the live ingester writes in the new form. For a dated migration the live ingester sets it to `latest_ingest_ledger + 1` the first time it starts with a binary that knows the migration, and checkpoint bootstrap inserts the row as `done`. A protocol's history migration has `0` until a `data-migrate run` asks for it; the live ingester then sets the next ledger it writes, at startup or within 100 ledgers |
+| `boundary_ledger` | First ledger the live ingester writes in the new form. For a dated migration the live ingester sets it to `latest_ingest_ledger + 1` the first time it starts with a binary that knows the migration, and checkpoint bootstrap inserts the row as `done`. A protocol's history migration has `0` until a `data-migrate run` asks for it; the live ingester then sets the next ledger it writes, at startup or after its next batch |
 | `cursor_ledger` | Lowest ledger rewritten so far. Starts at `boundary_ledger` and only moves down |
 | `started_at`, `finished_at` | When the first run started and when the status became `done` |
 | `last_error` | Why the last run failed. A cancelled run does not set it. Cleared when a run starts |

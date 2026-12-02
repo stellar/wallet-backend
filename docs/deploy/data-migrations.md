@@ -118,7 +118,7 @@ Before either migration starts, the first run for a protocol classifies the prot
 ### Protocol history
 
 1. The run records a request for the migration. `data-migrate status` shows it as `waiting for the live ingester`. The run takes the lock only after the boundary is set, so a backfill or another run can go while it waits.
-2. The live ingester gives the migration its boundary: the next ledger it writes. It looks for requests when it starts and every 100 ledgers. The run checks for the boundary every 5 seconds and logs `data migration <NAME>: waiting for the live ingester to set its boundary ledger (it checks at startup and every 100 ledgers)` while it waits.
+2. The live ingester gives the migration its boundary: the next ledger it writes. It looks for requests when it starts and after each batch of ledgers it writes, so the wait is one batch, usually one ledger. A run that names several history migrations records all their requests first and waits once. The run checks for the boundary every second and logs `data migration <NAME>: waiting for the live ingester to set its boundary ledger (it does so when it starts and after each batch of ledgers it writes)` while it waits.
 3. From the boundary on, the live ingester writes the protocol's history rows itself.
 4. The run writes the ledgers below the boundary, newest first, down to `oldest_ingest_ledger`. It goes through the same steps as a dated migration: lock, source check, workers, retries and recompression. For each batch it deletes the protocol's rows for those ledgers and inserts the rows it extracted, in one transaction.
 
@@ -130,7 +130,7 @@ Once a protocol's history has a boundary, a backfill writes that protocol's hist
 
 Current-state values are running totals, so a current-state run starts from a ledger and goes forward:
 
-1. The run takes a lock for each protocol it builds, marks the protocol `in_progress`, and creates the protocol's cursor at `--start-ledger - 1`. The live ingester sees the cursor within 100 ledgers and logs `protocol <ID> current-state cursor initialized; production enabled`.
+1. The run takes a lock for each protocol it builds, marks the protocol `in_progress`, and creates the protocol's cursor at `--start-ledger - 1`. The live ingester sees the cursor after the next batch of ledgers it writes and logs `protocol <ID> current-state cursor initialized; production enabled`.
 2. It reads each ledger once for all the protocols it was given, and commits every `--window-size` ledgers.
 3. Near the tip it waits for live ingestion and logs `migration gated on live ingestion's classification frontier`. With the live ingester stopped, it waits here and does not finish.
 4. When the live ingester takes over the cursor, the run logs `Protocol <ID>: CAS failed at window [<A>,<B>], handoff to live ingestion detected`, then `current state migration completed successfully for protocols: [<ID>]`, and marks the protocol `done`.

@@ -42,6 +42,42 @@ func (*onRequestFake) Apply(ctx context.Context, _ Deps, dbTx pgx.Tx, rows []any
 	return err
 }
 
+// secondOnRequest is another migration turned on by running it.
+type secondOnRequest struct{ onRequestFake }
+
+const secondOnRequestMigration = "zz-second-on-request"
+
+func (*secondOnRequest) Name() string { return secondOnRequestMigration }
+
+// A run records the request of every migration it was given before it waits for any
+// boundary, so the live ingester sets them all at its next look.
+func TestRunner_OnRequest_RequestsAllBeforeWaiting(t *testing.T) {
+	ctx := context.Background()
+	withRunnerSizes(t, 4, 4)
+	f := newRunnerFixture(t, ctx)
+	withOnRequest(t, &onRequestFake{})
+	onRequest = append(onRequest, &secondOnRequest{})
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- f.runner.Run(runCtx, onRequestMigration, secondOnRequestMigration) }()
+
+	// No boundary is ever set here, so the second row can only appear if the run
+	// requested it while still waiting for the first.
+	require.Eventually(t, func() bool {
+		second, err := f.models.DataMigrations.Get(ctx, secondOnRequestMigration)
+		return err == nil && second != nil
+	}, 5*time.Second, 10*time.Millisecond)
+	first, err := f.models.DataMigrations.Get(ctx, onRequestMigration)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	assert.Zero(t, first.BoundaryLedger)
+
+	cancel()
+	require.ErrorIs(t, <-errCh, context.Canceled)
+}
+
 // withOnRequest registers the fake as a migration turned on by running it, and makes a
 // run look for its boundary every few milliseconds.
 func withOnRequest(t *testing.T, fake *onRequestFake) {

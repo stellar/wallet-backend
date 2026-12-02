@@ -151,23 +151,23 @@ func Test_syncProtocolHistoryBoundaries_CarriesOverTheOldStatus(t *testing.T) {
 	}
 }
 
-// The check every 100 ledgers runs after the whole batch is persisted, so the boundary is
-// the ledger after the batch's last ledger, not after the ledger that triggered it.
+// A requested history migration gets its boundary after any batch, whatever its ledger
+// numbers, and the boundary is the ledger after the batch's last ledger.
 func Test_recordBatchPersisted_BoundaryFollowsTheBatch(t *testing.T) {
 	ctx, svc, models, _, _ := newHistoryBoundaryService(t)
 	require.NoError(t, models.DataMigrations.Request(ctx, testprotoHistory))
 
 	batch := []processedLedger{
-		{seq: 199, buffer: indexer.NewIndexerBuffer()},
-		{seq: 200, buffer: indexer.NewIndexerBuffer()},
-		{seq: 201, buffer: indexer.NewIndexerBuffer()},
+		{seq: 141, buffer: indexer.NewIndexerBuffer()},
+		{seq: 142, buffer: indexer.NewIndexerBuffer()},
+		{seq: 143, buffer: indexer.NewIndexerBuffer()},
 	}
 	freeBuffers := make(chan *indexer.IndexerBuffer, len(batch))
 	var latest atomic.Uint32
 	require.NoError(t, svc.recordBatchPersisted(ctx, batch, 0, 0, freeBuffers, &latest))
 
-	assert.Equal(t, uint32(202), svc.protocolCursors.historyBoundary["testproto"])
+	assert.Equal(t, uint32(144), svc.protocolCursors.historyBoundary["testproto"])
 	row, err := models.DataMigrations.Get(ctx, testprotoHistory)
 	require.NoError(t, err)
-	assert.Equal(t, uint32(202), row.BoundaryLedger)
+	assert.Equal(t, uint32(144), row.BoundaryLedger)
 }

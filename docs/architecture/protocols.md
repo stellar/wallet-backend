@@ -102,7 +102,7 @@ For each protocol and each ledger `N`, live ingestion:
 3. Skips the protocol when it writes neither. That happens while a current-state migration still owns the cursor, or while the protocol is not turned on.
 4. Otherwise resets the processor, calls `ProcessLedger`, then calls `PersistHistory` if it writes history and `PersistCurrentState` if the current-state CAS won.
 
-Live ingestion learns history boundaries at startup and every 100 ledgers: a history migration that a run asked for gets the next ledger as its boundary. It only tries a CAS on a current-state cursor row that exists. It reads which rows exist at startup and checks the missing ones again every 100 ledgers. A protocol that is not turned on costs nothing per ledger. A cursor row that disappears after it existed is treated as an incident. The batch fails with a permanent error rather than skipping the protocol.
+Live ingestion learns history boundaries at startup and after every batch it persists: a history migration that a run asked for gets the next ledger as its boundary. It only tries a CAS on a current-state cursor row that exists. It reads which rows exist at startup and checks the missing ones again after every batch. A protocol that is not turned on costs one small lookup per batch for its history and one for its current state. A cursor row that disappears after it existed is treated as an incident. The batch fails with a permanent error rather than skipping the protocol.
 
 The processor sees the protocol's contracts that emitted events in the ledger, plus contracts classified in the same ledger. A processor that returns true from `RequiresContractData` also gets the ledger's ContractData changes and the protocol's full contract list.
 
@@ -147,7 +147,7 @@ Order of operations:
 ### History
 
 1. **Request.** The run inserts the migration's row in `data_migrations` with no boundary ledger.
-2. **Boundary.** The live ingester looks for requested history migrations at startup and every 100 ledgers. It sets the boundary to the next ledger it writes, and from that ledger on writes the protocol's history rows in the same transactions as the rest of the ledger.
+2. **Boundary.** The live ingester looks for requested history migrations at startup and after every batch it persists. It sets the boundary to the next ledger it writes, and from that ledger on writes the protocol's history rows in the same transactions as the rest of the ledger.
 3. **Rewrite.** The run waits for the boundary, then goes through the data migration runner: below the boundary, newest first, in slices split between workers, under the lock it shares with dated migrations and backfill. For each batch it deletes the protocol's rows for those ledgers, inside the protocol's `state_change_id` range, and inserts the rows it extracted, in one transaction. A second run over the same ledgers leaves the same rows.
 4. **Done.** At `oldest_ingest_ledger` the migration is `done`.
 
@@ -158,7 +158,7 @@ The run reads the protocol's contracts once, at the first ledger with contract e
 1. **Validate.** Every protocol must have a registered processor, exist in `protocols` and have `classification_status = success`. A protocol whose current-state status is already `success` is skipped.
 2. **Lock.** The run takes a PostgreSQL advisory lock per protocol, with `pg_try_advisory_lock` on one dedicated connection. If the lock is held, the run exits with an error.
 3. **Mark.** The status becomes `in_progress`.
-4. **Initialize the cursor.** A missing cursor row is created at the start ledger minus one. Live ingestion sees the row within 100 ledgers.
+4. **Initialize the cursor.** A missing cursor row is created at the start ledger minus one. Live ingestion sees the row after the next batch it persists.
 5. **Fold.** Each ledger is fetched once and handed to every protocol in the run. Contract membership is reread at the start of every window, so contracts that live ingestion classifies during the run are included.
 6. **Commit a window.** One transaction does a CAS on the cursor, from the window's start minus one to its end, and persists the folded rows. The transaction uses `synchronous_commit = off`, since a lost commit is replayed from the cursor.
 7. **Hand off.** A failed CAS means live ingestion has taken the cursor. The window is discarded and that protocol is done.

@@ -146,7 +146,7 @@ If the context ends during an attempt or a wait, the ladder returns the cancella
 
 Ledgers already handed to process or persist when the pipeline stops are dropped. The cursor rests on the last batch that fully committed, and a restart resumes from `latest_ingest_ledger + 1`.
 
-Every 100 ledgers, persist rereads `oldest_ingest_ledger` for the metric and gives a boundary ledger to each protocol history migration that a `data-migrate run` asked for, and checks for current-state cursors that a `data-migrate run` created since startup. A failed read there is logged and retried at the next interval.
+After every batch, persist gives a boundary ledger to each protocol history migration that a `data-migrate run` asked for, and checks for current-state cursors that a `data-migrate run` created since startup. Both lookups are made only for protocols that are not turned on yet, and a failed read is logged and retried after the next batch. Every 100 ledgers, persist rereads `oldest_ingest_ledger` for the metric.
 
 ### Shutdown
 
@@ -222,7 +222,7 @@ Cursors live in the `ingest_store` table as key and text value pairs.
 
 A missing key reads as 0.
 
-For each protocol's current-state cursor, the live ingester swaps the value from ledger `N-1` to `N` inside the coordinating transaction, and writes that protocol's current state only when the swap succeeds. A cursor that holds another value is behind the tip or owned by a current-state run, and the ledger's current state is skipped for that protocol. The migration folds that ledger later. A cursor that did not exist at startup is skipped with no database call, and the ingester checks again every 100 ledgers, so a protocol starts without a restart once its cursor row appears. A cursor row that existed and then vanished is a permanent error.
+For each protocol's current-state cursor, the live ingester swaps the value from ledger `N-1` to `N` inside the coordinating transaction, and writes that protocol's current state only when the swap succeeds. A cursor that holds another value is behind the tip or owned by a current-state run, and the ledger's current state is skipped for that protocol. The migration folds that ledger later. A cursor that did not exist at startup is skipped with no database call, and the ingester checks again after every batch, so a protocol starts without a restart once its cursor row appears. A cursor row that existed and then vanished is a permanent error.
 
 A protocol's history has no cursor. Its history migration has a boundary ledger in `data_migrations`, and the live ingester writes the protocol's history rows for every ledger from that boundary on. See [Protocol data migrations](../deploy/protocols.md) and [Protocols](protocols.md).
 

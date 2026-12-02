@@ -41,12 +41,8 @@ var writeSettings = []string{
 	"SET LOCAL plan_cache_mode = force_custom_plan",
 }
 
-// BoundaryCheckLedgers is how often, in ledgers, the live ingester looks for requested
-// migrations to give a boundary ledger to. It also looks when it starts.
-const BoundaryCheckLedgers = 100
-
 // boundaryPoll is how often a run looks for the boundary ledger it is waiting for.
-var boundaryPoll = 5 * time.Second
+var boundaryPoll = time.Second
 
 // ConnsBesidesWorkers is how many pool connections a run holds at once besides one writer
 // per worker: the advisory-lock session, held for the whole run, and the recompressor. The
@@ -153,13 +149,22 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 		migrations = append(migrations, migration)
 	}
 
+	// Every request is recorded before the run waits for any boundary, so the live
+	// ingester sets them all at its next look and the run waits once.
 	for _, migration := range migrations {
 		onRequest := IsOnRequest(migration.Name())
 		if r.Redo && !onRequest {
 			return fmt.Errorf("data migration %s cannot be redone: a correction to it is a new data migration", migration.Name())
 		}
 		if onRequest {
-			if err := r.requestBoundary(ctx, migration); err != nil {
+			if err := r.request(ctx, migration); err != nil {
+				return err
+			}
+		}
+	}
+	for _, migration := range migrations {
+		if IsOnRequest(migration.Name()) {
+			if err := r.waitForBoundary(ctx, migration.Name()); err != nil {
 				return err
 			}
 		}
@@ -202,11 +207,10 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 	return nil
 }
 
-// requestBoundary gets a migration that is turned on by running it ready to walk: it
-// checks the migration's own condition, records the request if the migration has no row,
-// and waits until the live ingester has set its boundary ledger. It runs before the lock
-// is taken, so a run that is waiting keeps no backfill and no other run out.
-func (r *Runner) requestBoundary(ctx context.Context, migration Migration) error {
+// request checks the condition of a migration that is turned on by running it and
+// records the request for it if the migration has no row. It runs before the lock is
+// taken.
+func (r *Runner) request(ctx context.Context, migration Migration) error {
 	name := migration.Name()
 	if preparer, ok := migration.(Preparer); ok {
 		if err := preparer.Prepare(ctx, r.Deps); err != nil {
@@ -216,6 +220,13 @@ func (r *Runner) requestBoundary(ctx context.Context, migration Migration) error
 	if err := r.Models.DataMigrations.Request(ctx, name); err != nil {
 		return fmt.Errorf("requesting %s: %w", name, err)
 	}
+	return nil
+}
+
+// waitForBoundary waits until the live ingester has set the boundary ledger of a
+// requested migration. It runs before the lock is taken, so a run that is waiting keeps
+// no backfill and no other run out.
+func (r *Runner) waitForBoundary(ctx context.Context, name string) error {
 	waited := false
 	for {
 		row, err := r.Models.DataMigrations.Get(ctx, name)
@@ -226,7 +237,7 @@ func (r *Runner) requestBoundary(ctx context.Context, migration Migration) error
 			return nil
 		}
 		if !waited {
-			log.Ctx(ctx).Infof("data migration %s: waiting for the live ingester to set its boundary ledger (it checks at startup and every %d ledgers)", name, BoundaryCheckLedgers)
+			log.Ctx(ctx).Infof("data migration %s: waiting for the live ingester to set its boundary ledger (it does so when it starts and after each batch of ledgers it writes)", name)
 			waited = true
 		}
 		select {
@@ -239,7 +250,7 @@ func (r *Runner) requestBoundary(ctx context.Context, migration Migration) error
 
 // loadRow returns the migration's row, ready to walk from. A dated migration must have
 // been recorded by the live ingester. A migration that is turned on by running it has its
-// row and boundary from requestBoundary; with Redo its cursor is put above the latest
+// row and boundary by the time the lock is taken; with Redo its cursor is put above the latest
 // ingested ledger first.
 func (r *Runner) loadRow(ctx context.Context, migration Migration) (*data.DataMigration, error) {
 	name := migration.Name()
