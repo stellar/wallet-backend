@@ -34,10 +34,10 @@ Ingest writes every ledger into the history hypertables and upserts balances int
 | Kind | Tables | Grows with | Written by |
 |---|---|---|---|
 | History hypertables | `transactions`, `transactions_accounts`, `operations`, `operations_accounts`, `state_changes` | ledgers retained | live ingest, backfill; `data-migrate` rewrites older rows |
-| Current state from ledger entries | `native_balances`, `trustline_balances`, `sac_balances`, `liquidity_pools`, `liquidity_pool_balances`, `trustline_assets`, `contract_tokens`, `protocol_wasms`, `protocol_contracts` | accounts and tokens on the network | checkpoint bootstrap once, then live ingest; `protocol-setup` also classifies `protocol_wasms` and writes `contract_tokens` metadata |
-| Current state from protocol events | `sep41_balances`, `sep41_allowances` | SEP-41 holders | `protocol-migrate current-state` for ledgers already ingested, then live ingest once the protocol cursor exists |
+| Current state from ledger entries | `native_balances`, `trustline_balances`, `sac_balances`, `liquidity_pools`, `liquidity_pool_balances`, `trustline_assets`, `contract_tokens`, `protocol_wasms`, `protocol_contracts` | accounts and tokens on the network | checkpoint bootstrap once, then live ingest; the first `data-migrate run` for a protocol also classifies `protocol_wasms` and writes `contract_tokens` metadata |
+| Current state from protocol events | `sep41_balances`, `sep41_allowances` | SEP-41 holders | `data-migrate run sep41-current-state` for ledgers already ingested, then live ingest once the protocol cursor exists |
 | Hash lookup hypertable | `transaction_hashes` | retained transactions, plus up to 30 days of dropped ones, about 8.5 bytes per row today, 6.14 at 10k tx/s; see [Scaling by transaction rate](data-model.md#scaling-by-transaction-rate) | live ingest, backfill |
-| Bookkeeping | `ingest_store`, `protocols`, `data_migrations`, `gorp_migrations` | constant | ingest and `protocol-migrate` (cursors), `migrate up` and `protocol-setup` (`protocols`), ingest and `data-migrate` (`data_migrations`), sql-migrate (`gorp_migrations`) |
+| Bookkeeping | `ingest_store`, `protocols`, `data_migrations`, `gorp_migrations` | constant | ingest and `data-migrate` (cursors), `migrate up` and `data-migrate` (`protocols`), ingest and `data-migrate` (`data_migrations`), sql-migrate (`gorp_migrations`) |
 
 ## Hypertable layout
 
@@ -109,17 +109,16 @@ When retention is on, a `reconcile_oldest_cursor` job runs every hour and moves 
 |---|---|
 | `latest_ingest_ledger` | Last ledger live ingest committed |
 | `oldest_ingest_ledger` | Oldest ledger present; backfill lowers it, retention raises it |
-| `protocol_<ID>_history_cursor` | Progress of a protocol history migration |
 | `protocol_<ID>_current_state_cursor` | Progress of a protocol current-state migration |
 
 ### Data migrations
 
-`data_migrations` holds one row per [data migration](../deploy/data-migrations.md), keyed on `name`. A data migration rewrites history rows that an earlier release wrote, for ledgers below its boundary.
+`data_migrations` holds one row per [data migration](../deploy/data-migrations.md), keyed on `name`. A data migration rewrites history rows for ledgers below its boundary: rows that an earlier release wrote, or a protocol's history rows.
 
 | Column | Meaning |
 |---|---|
 | `status` | `pending`, `in_progress`, or `done` |
-| `boundary_ledger` | First ledger written by a binary that knows the migration. The live ingester sets it to `latest_ingest_ledger + 1` the first time it starts with that binary. Checkpoint bootstrap inserts the row as `done` |
+| `boundary_ledger` | First ledger the live ingester writes in the new form. For a dated migration the live ingester sets it to `latest_ingest_ledger + 1` the first time it starts with a binary that knows the migration, and checkpoint bootstrap inserts the row as `done`. A protocol's history migration has `0` until a `data-migrate run` asks for it; the live ingester then sets the next ledger it writes, at startup or within 100 ledgers |
 | `cursor_ledger` | Lowest ledger rewritten so far. Starts at `boundary_ledger` and only moves down |
 | `started_at`, `finished_at` | When the first run started and when the status became `done` |
 | `last_error` | Why the last run failed. A cancelled run does not set it. Cleared when a run starts |
@@ -131,7 +130,7 @@ When retention is on, a `reconcile_oldest_cursor` job runs every hour and moves 
 | Commit | The cursor moves, with `LEAST`, once every worker of a slice has committed. An interrupted run redoes at most one slice, and `Apply` is idempotent |
 | Failure | A slice is tried 3 times, 10 s apart. Then the run stores `last_error` and exits, and the next run resumes from the cursor. Any other failure after the row is loaded is stored the same way, unless the run was cancelled |
 
-The run holds an advisory lock shared by all data migrations, so only one `data-migrate run` runs at a time, however many migrations it names. Live ingestion writes only ledgers from the boundary on and the walk writes only ledgers below it, so the two need no coordination. Nothing outside `data-migrate` reads `status`.
+The run holds an advisory lock that every run of dated and history migrations and every backfill takes, so only one of them runs at a time, however many migrations a run names. A protocol's current-state migration does not take it. Live ingestion writes only ledgers from the boundary on and the walk writes only ledgers below it, so the two need no coordination. Nothing outside `data-migrate` reads `status`.
 
 ## Writes
 

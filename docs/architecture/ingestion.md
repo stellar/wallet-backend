@@ -34,7 +34,7 @@ Both modes serve `/health` and `/ingest-metrics` on `INGEST_SERVER_PORT` (defaul
 
 ## Live mode
 
-Live mode follows the network tip, one ledger after another, and in normal operation is the only writer of balances, protocol state, and `latest_ingest_ledger`. `protocol-migrate` also writes protocol state while a migration runs.
+Live mode follows the network tip, one ledger after another, and in normal operation is the only writer of balances, protocol state, and `latest_ingest_ledger`. A `data-migrate run` of a protocol's current state also writes protocol state while it runs.
 
 ### Startup
 
@@ -111,7 +111,7 @@ Contract-event membership for protocols is looked up on the coordinating transac
 
 **The crash window.** Nothing is visible until the barrier starts. A crash between the first sibling commit and the coordinating commit can leave rows in the five bulk tables from ledgers above the committed cursor. API reads hide them, because each root history read carries a bound on the committed cursor in the same snapshot, and startup reconciliation deletes them. Current state commits with the cursor, so it never reflects a ledger above it.
 
-The cursor bound applies to the transaction-by-hash and operation-by-ID lookups and to the per-account lists of transactions, operations, and state changes. A database with no cursor row reads unbounded. The `balances` field reads all its sources in one read-only `REPEATABLE READ` transaction, so a balance page reflects one ledger. The exception is SEP-41 balances: they are written only when the SEP-41 current-state cursor swap wins, so before that cursor exists or while `protocol-migrate` is still catching it up, they reflect an older ledger than the native, trustline, SAC, and liquidity pool balances on the same page.
+The cursor bound applies to the transaction-by-hash and operation-by-ID lookups and to the per-account lists of transactions, operations, and state changes. A database with no cursor row reads unbounded. The `balances` field reads all its sources in one read-only `REPEATABLE READ` transaction, so a balance page reflects one ledger. The exception is SEP-41 balances: they are written only when the SEP-41 current-state cursor swap wins, so before that cursor exists or while a current-state run of `data-migrate` is still catching it up, they reflect an older ledger than the native, trustline, SAC, and liquidity pool balances on the same page.
 
 **Per-ledger order inside the coordinating transaction.** For each protocol whose cursor exists, the transaction swaps the cursor from `N-1` to `N`. Only a won swap lets that protocol write its rows for the ledger. Last, it advances `latest_ingest_ledger` with a guarded update that succeeds only when the stored value is `N-1`, or `N` for the first ledger after a checkpoint bootstrap. A refused update means another writer moved the cursor, which is the backstop for a lost lock the session check has not caught yet. In a batch, the cursor ends at the batch's last ledger.
 
@@ -146,7 +146,7 @@ If the context ends during an attempt or a wait, the ladder returns the cancella
 
 Ledgers already handed to process or persist when the pipeline stops are dropped. The cursor rests on the last batch that fully committed, and a restart resumes from `latest_ingest_ledger + 1`.
 
-Every 100 ledgers, persist rereads `oldest_ingest_ledger` for the metric and checks for protocol cursors that a `protocol-setup` or `protocol-migrate` run created since startup. A failed read there is logged and retried at the next interval.
+Every 100 ledgers, persist rereads `oldest_ingest_ledger` for the metric and gives a boundary ledger to each protocol history migration that a `data-migrate run` asked for, and checks for current-state cursors that a `data-migrate run` created since startup. A failed read there is logged and retried at the next interval.
 
 ### Shutdown
 
@@ -218,12 +218,13 @@ Cursors live in the `ingest_store` table as key and text value pairs.
 | --- | --- | --- |
 | `latest_ingest_ledger` | Last ledger the live ingester committed. API history reads hide rows above it. | Checkpoint bootstrap (set to the checkpoint ledger), then the live ingester's coordinating transaction on every batch. |
 | `oldest_ingest_ledger` | Lowest ledger the history tables cover. | Checkpoint bootstrap (set to the checkpoint ledger), backfill (moves it down only), and the `reconcile_oldest_cursor` job when retention is on (moves it up only). |
-| `protocol_<ID>_history_cursor` | Last ledger whose protocol history rows are written for protocol `<ID>`. | `protocol-migrate history`, then the live ingester through compare-and-swap. |
-| `protocol_<ID>_current_state_cursor` | Last ledger whose protocol current-state rows are written for protocol `<ID>`. | `protocol-migrate current-state`, then the live ingester through compare-and-swap. |
+| `protocol_<ID>_current_state_cursor` | Last ledger whose protocol current-state rows are written for protocol `<ID>`. | `data-migrate run <protocol>-current-state`, then the live ingester through compare-and-swap. |
 
 A missing key reads as 0.
 
-For each protocol cursor, the live ingester swaps the value from ledger `N-1` to `N` inside the coordinating transaction, and writes that protocol's rows only when the swap succeeds. A cursor that holds another value is behind the tip or owned by a `protocol-migrate` run, and the ledger is skipped for that protocol. The migration folds that ledger later. A cursor that did not exist at startup is skipped with no database call, and the ingester checks again every 100 ledgers, so a protocol starts without a restart once its cursor row appears. A cursor row that existed and then vanished is a permanent error. See [Protocol data migrations](../deploy/protocols.md) and [Protocols](protocols.md).
+For each protocol's current-state cursor, the live ingester swaps the value from ledger `N-1` to `N` inside the coordinating transaction, and writes that protocol's current state only when the swap succeeds. A cursor that holds another value is behind the tip or owned by a current-state run, and the ledger's current state is skipped for that protocol. The migration folds that ledger later. A cursor that did not exist at startup is skipped with no database call, and the ingester checks again every 100 ledgers, so a protocol starts without a restart once its cursor row appears. A cursor row that existed and then vanished is a permanent error.
+
+A protocol's history has no cursor. Its history migration has a boundary ledger in `data_migrations`, and the live ingester writes the protocol's history rows for every ledger from that boundary on. See [Protocol data migrations](../deploy/protocols.md) and [Protocols](protocols.md).
 
 ## Checkpoint bootstrap
 
