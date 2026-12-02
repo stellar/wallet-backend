@@ -259,7 +259,7 @@ func TestRunner_SkipsChunksTheWalkDidNotWrite(t *testing.T) {
 func TestRunner_ResumeDoesNotRebuildIndexesAgain(t *testing.T) {
 	ctx := context.Background()
 	withRunnerSizes(t, 4, 4)
-	reindexWait = time.Hour
+	ReindexWait = time.Hour
 	f := newRunnerFixture(t, ctx)
 	f.compressDay2(t, ctx)
 	day1, day2 := f.chunkName(t, ctx, f.day1), f.chunkName(t, ctx, f.day2)
@@ -291,7 +291,7 @@ func TestRunner_ResumeDoesNotRebuildIndexesAgain(t *testing.T) {
 	require.Equal(t, data.DataMigrationInProgress, f.row(t, ctx).Status)
 	day1Files, day2Files := f.indexFiles(t, ctx, f.day1), f.indexFiles(t, ctx, f.day2)
 
-	reindexWait = 0
+	ReindexWait = 0
 	require.NoError(t, f.runner.Run(ctx, memoMigration))
 	assert.Equal(t, data.DataMigrationDone, f.row(t, ctx).Status)
 	assert.Equal(t, f.want, f.memos(t, ctx))
@@ -418,7 +418,7 @@ func TestRunner_FailedIndexRebuildIsSkipped(t *testing.T) {
 func TestRunner_CancelWhileWaitingToRebuildIndexesIsNotDone(t *testing.T) {
 	ctx := context.Background()
 	withRunnerSizes(t, 4, 4)
-	reindexWait = time.Hour
+	ReindexWait = time.Hour
 	f := newRunnerFixture(t, ctx)
 
 	runCtx, cancel := context.WithCancel(ctx)

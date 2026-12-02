@@ -41,6 +41,9 @@ import (
 
 const blendProtocolID = "BLEND"
 
+// blendHistoryMigration is the data migration that writes Blend's history rows.
+const blendHistoryMigration = "blend-history"
+
 // randomContractAddress generates a random, syntactically valid but unknown
 // C-address, mirroring resolvers/setup_test.go's helper of the same name (not
 // importable from this package).
@@ -252,8 +255,9 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 
 	s.Assert().False(s.ingestStoreKeyExists(ctx, pool, utils.ProtocolCurrentStateCursorName(blendProtocolID)),
 		"current-state cursor should not exist before migration runs")
-	s.Assert().False(s.ingestStoreKeyExists(ctx, pool, utils.ProtocolHistoryCursorName(blendProtocolID)),
-		"history cursor should not exist before migration runs")
+	historyRow, err := models.DataMigrations.Get(ctx, blendHistoryMigration)
+	s.Require().NoError(err)
+	s.Assert().Nil(historyRow, "the history data migration should not be recorded before it runs")
 
 	// ------------------------------------------------------------------
 	// Phase 2: protocol-setup marks BLEND's classification status.
@@ -290,12 +294,13 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	s.Require().NoError(err)
 	s.Require().Zerof(exitCode, "protocol-migrate current-state should exit 0 (see `docker logs wallet-backend-blend-protocol-migrate-current-state`); logs:\n%s", logs)
 
-	historyCmd := fmt.Sprintf("protocol-migrate history --protocol-id %s "+
-		"--ledger-backend-type datastore --window-size 10", blendProtocolID)
+	// The run asks for the history, waits for the live ingester to set the boundary
+	// ledger (it looks every 100 ledgers), then writes the ledgers below it.
+	historyCmd := "data-migrate run " + blendHistoryMigration + " --ledger-backend-type datastore"
 	exitCode, logs, err = s.testEnv.Containers.RunWalletBackendCommand(ctx,
-		"wallet-backend-blend-protocol-migrate-history", historyCmd, s.testEnv.Containers.DatastoreEnv())
+		"wallet-backend-blend-data-migrate-history", historyCmd, s.testEnv.Containers.DatastoreEnv())
 	s.Require().NoError(err)
-	s.Require().Zerof(exitCode, "protocol-migrate history should exit 0 (see `docker logs wallet-backend-blend-protocol-migrate-history`); logs:\n%s", logs)
+	s.Require().Zerof(exitCode, "data-migrate run %s should exit 0 (see `docker logs wallet-backend-blend-data-migrate-history`); logs:\n%s", blendHistoryMigration, logs)
 
 	// ------------------------------------------------------------------
 	// Phase 4: post-assertions.
@@ -305,10 +310,13 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	s.Require().Len(protocols, 1)
 	s.Assert().Equal(data.StatusSuccess, protocols[0].ClassificationStatus, "classification status should be success")
 	s.Assert().Equal(data.StatusSuccess, protocols[0].CurrentStateMigrationStatus, "current-state migration status should be success")
-	s.Assert().Equal(data.StatusSuccess, protocols[0].HistoryMigrationStatus, "history migration status should be success")
+	historyRow, err = models.DataMigrations.Get(ctx, blendHistoryMigration)
+	s.Require().NoError(err)
+	s.Require().NotNil(historyRow)
+	s.Assert().Equal(data.DataMigrationDone, historyRow.Status, "the history data migration should be done")
+	s.Assert().Positive(historyRow.BoundaryLedger, "the live ingester should have set the history boundary ledger")
 
 	s.Assert().True(s.ingestStoreKeyExists(ctx, pool, utils.ProtocolCurrentStateCursorName(blendProtocolID)))
-	s.Assert().True(s.ingestStoreKeyExists(ctx, pool, utils.ProtocolHistoryCursorName(blendProtocolID)))
 	currentStateCursor, err := models.IngestStore.Get(ctx, utils.ProtocolCurrentStateCursorName(blendProtocolID))
 	s.Require().NoError(err)
 	s.Assert().GreaterOrEqual(currentStateCursor, stack.StartLedger, "current-state cursor should have advanced past its init value")
@@ -456,12 +464,11 @@ func (s *BlendMigrationTestSuite) runHistoryRebuild(ctx context.Context, pool *p
 	s.Require().Zero(s.countBlendCategoryReason(ctx, pool, stack.Borrower.Address(), "BLEND_DEBT", "BORROW"),
 		"the row must be gone before the rebuild runs")
 
-	rebuildCmd := fmt.Sprintf("protocol-migrate history --protocol-id %s --rebuild "+
-		"--ledger-backend-type datastore --window-size 10", blendProtocolID)
+	rebuildCmd := "data-migrate run " + blendHistoryMigration + " --redo --ledger-backend-type datastore"
 	exitCode, logs, err := s.testEnv.Containers.RunWalletBackendCommand(ctx,
-		"wallet-backend-blend-protocol-migrate-history-rebuild", rebuildCmd, s.testEnv.Containers.DatastoreEnv())
+		"wallet-backend-blend-data-migrate-history-redo", rebuildCmd, s.testEnv.Containers.DatastoreEnv())
 	s.Require().NoError(err)
-	s.Require().Zerof(exitCode, "protocol-migrate history --rebuild should exit 0 (see `docker logs wallet-backend-blend-protocol-migrate-history-rebuild`); logs:\n%s", logs)
+	s.Require().Zerof(exitCode, "data-migrate run %s --redo should exit 0 (see `docker logs wallet-backend-blend-data-migrate-history-redo`); logs:\n%s", blendHistoryMigration, logs)
 
 	// Both corruption shapes are repaired, and the table as a whole is where
 	// it started: the rebuild re-derived its range rather than duplicating or
@@ -482,16 +489,15 @@ func (s *BlendMigrationTestSuite) runHistoryRebuild(ctx context.Context, pool *p
 	s.Assert().Equal(contractTokensBefore, s.countRows(ctx, pool, "contract_tokens"),
 		"contract_tokens is classification-owned and must survive a rebuild")
 
-	// The rebuild ends the way a migration does: ownership handed back to live
-	// ingestion at the frontier, statuses at success.
-	cursorAfter, err := models.IngestStore.Get(ctx, utils.ProtocolHistoryCursorName(blendProtocolID))
+	// The redo ends as a first run does, and leaves current state alone.
+	historyRow, err := models.DataMigrations.Get(ctx, blendHistoryMigration)
 	s.Require().NoError(err)
-	s.Assert().Positive(cursorAfter, "the handoff leaves the cursor at live's frontier")
+	s.Require().NotNil(historyRow)
+	s.Assert().Equal(data.DataMigrationDone, historyRow.Status)
 
 	protocols, err := models.Protocols.GetByIDs(ctx, []string{blendProtocolID})
 	s.Require().NoError(err)
 	s.Require().Len(protocols, 1)
-	s.Assert().Equal(data.StatusSuccess, protocols[0].HistoryMigrationStatus)
 	s.Assert().Equal(data.StatusSuccess, protocols[0].CurrentStateMigrationStatus)
 }
 

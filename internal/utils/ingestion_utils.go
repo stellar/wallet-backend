@@ -90,11 +90,6 @@ func DecodeMemo(memoType int16, value []byte) (string, *string, error) {
 	}
 }
 
-// ProtocolHistoryCursorName returns the ingest_store key for a protocol's history migration cursor.
-func ProtocolHistoryCursorName(protocolID string) string {
-	return fmt.Sprintf("protocol_%s_history_cursor", protocolID)
-}
-
 // ProtocolCurrentStateCursorName returns the ingest_store key for a protocol's current state cursor.
 func ProtocolCurrentStateCursorName(protocolID string) string {
 	return fmt.Sprintf("protocol_%s_current_state_cursor", protocolID)

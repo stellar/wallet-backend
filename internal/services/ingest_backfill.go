@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/wallet-backend/internal/data"
+	"github.com/stellar/wallet-backend/internal/datamigrations"
 	"github.com/stellar/wallet-backend/internal/db"
 	"github.com/stellar/wallet-backend/internal/indexer"
 	"github.com/stellar/wallet-backend/internal/utils"
@@ -98,6 +100,25 @@ func (m *ingestService) startBackfilling(ctx context.Context, startLedger, endLe
 	if len(gaps) == 0 {
 		log.Ctx(ctx).Infof("No gaps to backfill in range [%d - %d]", startLedger, endLedger)
 		return nil
+	}
+
+	// A backfill writes rows of already-ingested ledger ranges, as a data migration run
+	// does, so the two take the same lock and never run at the same time.
+	unlock, err := datamigrations.AcquireLock(ctx, m.models.DB)
+	if err != nil {
+		return fmt.Errorf("locking out data migration runs: %w", err)
+	}
+	defer unlock()
+
+	// Protocols whose history is turned on get their history rows for the backfilled
+	// ledgers here: their history data migration does not walk these ledgers again.
+	protocolIDs := make([]string, 0, len(m.protocolProcessors))
+	for protocolID := range m.protocolProcessors {
+		protocolIDs = append(protocolIDs, protocolID)
+	}
+	sort.Strings(protocolIDs)
+	if m.backfillHistories, err = enabledProtocolHistories(ctx, m.models, protocolIDs); err != nil {
+		return fmt.Errorf("finding protocols with history turned on: %w", err)
 	}
 
 	backfillBatches := m.splitGapsIntoBatches(gaps)
@@ -313,7 +334,10 @@ func (m *ingestService) setupBatchBackend(ctx context.Context, batch BackfillBat
 
 // flushBatchBufferWithRetry persists buffered data to the database within a transaction.
 // If updateCursorTo is non-nil, it also updates the oldest cursor atomically.
-func (m *ingestService) flushBatchBufferWithRetry(ctx context.Context, buffer *indexer.IndexerBuffer, updateCursorTo *uint32) error {
+//
+// history holds, per entry of m.backfillHistories, the protocol history rows extracted
+// from the buffered ledgers. They are written in the same transaction.
+func (m *ingestService) flushBatchBufferWithRetry(ctx context.Context, buffer *indexer.IndexerBuffer, history [][]any, updateCursorTo *uint32) error {
 	var lastErr error
 	for attempt := 0; attempt < maxIngestProcessedDataRetries; attempt++ {
 		select {
@@ -330,6 +354,9 @@ func (m *ingestService) flushBatchBufferWithRetry(ctx context.Context, buffer *i
 			}
 			if err := m.insertIntoDB(ctx, dbTx, buffer); err != nil {
 				return fmt.Errorf("inserting processed data into db: %w", err)
+			}
+			if err := m.applyBackfillHistory(ctx, dbTx, history); err != nil {
+				return err
 			}
 			// Update cursor atomically with data insertion if requested
 			if updateCursorTo != nil {
@@ -369,6 +396,27 @@ func (m *ingestService) flushBatchBufferWithRetry(ctx context.Context, buffer *i
 	return lastErr
 }
 
+// backfillHistoryDeps is what a protocol history data migration needs from a backfill.
+func (m *ingestService) backfillHistoryDeps() datamigrations.Deps {
+	return datamigrations.Deps{Models: m.models, NetworkPassphrase: m.networkPassphrase}
+}
+
+// applyBackfillHistory writes the protocol history rows of the buffered ledgers on dbTx.
+func (m *ingestService) applyBackfillHistory(ctx context.Context, dbTx pgx.Tx, history [][]any) error {
+	for i, migration := range m.backfillHistories {
+		if len(history[i]) == 0 {
+			continue
+		}
+		if err := datamigrations.PrepareWriteTx(ctx, dbTx); err != nil {
+			return fmt.Errorf("preparing the transaction for protocol history: %w", err)
+		}
+		if err := migration.Apply(ctx, m.backfillHistoryDeps(), dbTx, history[i]); err != nil {
+			return fmt.Errorf("writing %s rows: %w", migration.Name(), err)
+		}
+	}
+	return nil
+}
+
 // processLedgersInBatch processes all ledgers in a batch, flushing to DB periodically.
 // The oldest-ledger cursor is updated atomically with the final data flush.
 // Returns the count of ledgers processed, the count of transactions persisted and the batch's
@@ -379,6 +427,7 @@ func (m *ingestService) processLedgersInBatch(
 	batch BackfillBatch,
 ) (int, int, time.Time, time.Time, error) {
 	batchBuffer := indexer.NewIndexerBuffer()
+	history := make([][]any, len(m.backfillHistories))
 	ledgersInBuffer := uint32(0)
 	ledgersProcessed := 0
 	transactions := 0
@@ -409,16 +458,24 @@ func (m *ingestService) processLedgersInBatch(
 		if err := m.processLedger(ctx, ledgerMeta, batchBuffer); err != nil {
 			return ledgersProcessed, transactions, startTime, endTime, fmt.Errorf("processing ledger %d: %w", ledgerSeq, err)
 		}
+		for i, migration := range m.backfillHistories {
+			rows, extractErr := migration.Extract(ctx, m.backfillHistoryDeps(), ledgerMeta)
+			if extractErr != nil {
+				return ledgersProcessed, transactions, startTime, endTime, fmt.Errorf("extracting %s rows of ledger %d: %w", migration.Name(), ledgerSeq, extractErr)
+			}
+			history[i] = append(history[i], rows...)
+		}
 		ledgersProcessed++
 		ledgersInBuffer++
 
 		// Flush buffer periodically to control memory usage (intermediate flushes, no cursor update)
 		if ledgersInBuffer >= m.backfillDBInsertBatchSize {
 			transactions += len(batchBuffer.GetTransactions())
-			if err := m.flushBatchBufferWithRetry(ctx, batchBuffer, nil); err != nil {
+			if err := m.flushBatchBufferWithRetry(ctx, batchBuffer, history, nil); err != nil {
 				return ledgersProcessed, transactions, startTime, endTime, err
 			}
 			batchBuffer.Clear()
+			history = make([][]any, len(m.backfillHistories))
 			ledgersInBuffer = 0
 		}
 
@@ -430,7 +487,7 @@ func (m *ingestService) processLedgersInBatch(
 	// Final flush with cursor update
 	if ledgersInBuffer > 0 {
 		transactions += len(batchBuffer.GetTransactions())
-		if err := m.flushBatchBufferWithRetry(ctx, batchBuffer, &batch.StartLedger); err != nil {
+		if err := m.flushBatchBufferWithRetry(ctx, batchBuffer, history, &batch.StartLedger); err != nil {
 			return ledgersProcessed, transactions, startTime, endTime, err
 		}
 	} else {
