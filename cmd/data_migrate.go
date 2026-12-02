@@ -26,8 +26,10 @@ import (
 	"github.com/stellar/wallet-backend/internal/db"
 	"github.com/stellar/wallet-backend/internal/ingest"
 	"github.com/stellar/wallet-backend/internal/metrics"
+	"github.com/stellar/wallet-backend/internal/services"
 	_ "github.com/stellar/wallet-backend/internal/services/blend" // registers the blend-history data migration via init()
 	_ "github.com/stellar/wallet-backend/internal/services/sep41" // registers the sep41-history data migration via init()
+	ingestutils "github.com/stellar/wallet-backend/internal/utils"
 )
 
 // knownDataMigrations lists every migration name the binary knows: the dated ones, then
@@ -68,6 +70,8 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 		metricsPort       int
 		redo              bool
 		workers           int
+		startLedger       uint32
+		windowSize        uint32
 	)
 
 	cfgOpts := config.ConfigOptions{
@@ -91,9 +95,11 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run <name> [<name>...]",
 		Short: "Run one or more data migrations to completion",
-		Long: "Rewrites the named migrations' rows for every ledger below their boundaries, newest first, while ingestion and the API keep running. " +
-			"Several names share one walk, so each ledger is read once for all of them. " +
-			"Resumes from the recorded cursors after an interruption. Only one run goes at a time.",
+		Long: "Runs the named migrations while ingestion and the API keep running. `data-migrate status` lists the names. " +
+			"Dated migrations and a protocol's history (<protocol>-history) rewrite the ledgers below their boundaries, newest first; several of them in one run read each ledger once, and only one such run goes at a time. " +
+			"A protocol's current state (<protocol>-current-state) is built from --start-ledger forward until live ingestion takes over; it runs in a command of its own, which can go at the same time as the other kind. " +
+			"The first run for a protocol classifies its contracts, which needs --rpc-url. " +
+			"An interrupted run resumes when it is started again.",
 		Args: cobra.MinimumNArgs(1),
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
 			if err := cfgOpts.RequireE(); err != nil {
@@ -110,14 +116,9 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 			if err := validateDataMigrateWorkers(workers); err != nil {
 				return err
 			}
-			for _, name := range args {
-				if _, ok := datamigrations.Find(name); !ok {
-					names := make([]string, 0, len(datamigrations.All))
-					for _, m := range knownDataMigrations() {
-						names = append(names, m.Name())
-					}
-					return fmt.Errorf("unknown data migration %q, known: %s", name, strings.Join(names, ", "))
-				}
+			names, err := splitMigrationNames(args)
+			if err != nil {
+				return err
 			}
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
@@ -146,6 +147,30 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 				}()
 			}
 
+			protocols := protocolRun{dbPool: dbPool, models: models, metrics: m, networkPassphrase: networkPassphrase, rpcURL: rpcURL}
+			backendConfig := ingest.Configs{
+				LedgerBackendType: ingest.LedgerBackendType(ledgerBackendType),
+				Datastore:         datastore,
+				NetworkPassphrase: networkPassphrase,
+				RPCURL:            rpcURL,
+				GetLedgersLimit:   getLedgersLimit,
+			}
+			if len(names.currentStateProtocols) > 0 {
+				return runCurrentState(ctx, currentStateRun{
+					protocolRun:   protocols,
+					protocolIDs:   names.currentStateProtocols,
+					startLedger:   startLedger,
+					windowSize:    windowSize,
+					redo:          redo,
+					ledgerBackend: backendConfig,
+				})
+			}
+			// Running a protocol's history turns the protocol on, which starts with
+			// classifying its contracts.
+			if err = ensureClassified(ctx, protocols, names.historyProtocols); err != nil {
+				return err
+			}
+
 			pool := pond.NewPool(runtime.GOMAXPROCS(0))
 			defer pool.StopAndWait()
 
@@ -156,13 +181,7 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 					Pool:              pool,
 				},
 				BackendFactory: func(ctx context.Context) (ledgerbackend.LedgerBackend, error) {
-					backend, err := ingest.NewLedgerBackend(ctx, ingest.Configs{
-						LedgerBackendType: ingest.LedgerBackendType(ledgerBackendType),
-						Datastore:         datastore,
-						NetworkPassphrase: networkPassphrase,
-						RPCURL:            rpcURL,
-						GetLedgersLimit:   getLedgersLimit,
-					})
+					backend, err := ingest.NewLedgerBackend(ctx, backendConfig)
 					if err != nil {
 						return nil, fmt.Errorf("creating ledger backend: %w", err)
 					}
@@ -183,7 +202,9 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 		log.Fatalf("Error initializing a config option: %s", err.Error())
 	}
 	cmd.Flags().IntVar(&metricsPort, "metrics-port", 0, "Port to expose Prometheus /metrics on. 0 disables (default).")
-	cmd.Flags().BoolVar(&redo, "redo", false, "Write the named migrations again for every ledger ingested so far, also when they are done. Only for migrations that are turned on by running them, such as a protocol's history.")
+	cmd.Flags().BoolVar(&redo, "redo", false, "Write the named migrations again, also when they are done. For a protocol's history: every ledger ingested so far. For a protocol's current state: delete its rows and build them again from --start-ledger. Not for dated migrations.")
+	cmd.Flags().Uint32Var(&startLedger, "start-ledger", 0, "Ledger to build a protocol's current state from. Required for <protocol>-current-state names, not used by the others.")
+	cmd.Flags().Uint32Var(&windowSize, "window-size", 100, "Ledgers a current-state run commits together (0 or 1 commits every ledger). Only for <protocol>-current-state names.")
 
 	return cmd
 }
@@ -197,7 +218,7 @@ func (c *dataMigrateCmd) statusCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show the progress of every data migration this binary knows",
+		Short: "Show every migration this binary knows, its progress and the command that runs it",
 		Args:  cobra.NoArgs,
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
 			if err := cfgOpts.RequireE(); err != nil {
@@ -235,30 +256,60 @@ func (c *dataMigrateCmd) statusCommand() *cobra.Command {
 				recorded[row.Name] = row
 			}
 
-			lines := []string{"NAME\tSTATUS\tBOUNDARY\tCURSOR\tFLOOR\tSTARTED\tFINISHED\tLAST ERROR"}
+			lines := []string{"NAME\tSTATUS\tBOUNDARY\tCURSOR\tFLOOR\tSTARTED\tFINISHED\tLAST ERROR\tTO RUN"}
 			for _, m := range knownDataMigrations() {
 				row, ok := recorded[m.Name()]
 				if !ok {
 					// A dated migration is recorded by the live ingester. One that is
 					// turned on by running it has no row until its first run.
 					status := "not recorded"
+					toRun := "restart the live ingester on this release"
 					if datamigrations.IsOnRequest(m.Name()) {
-						status = "off"
+						status, toRun = "off", "data-migrate run "+m.Name()
 					}
-					lines = append(lines, fmt.Sprintf("%s\t%s\t-\t-\t%d\t-\t-\t-", m.Name(), status, floor))
+					lines = append(lines, fmt.Sprintf("%s\t%s\t-\t-\t%d\t-\t-\t-\t%s", m.Name(), status, floor, toRun))
 					continue
 				}
 				if row.BoundaryLedger == 0 {
-					lines = append(lines, fmt.Sprintf("%s\twaiting for the live ingester\t-\t-\t%d\t-\t-\t-", m.Name(), floor))
+					lines = append(lines, fmt.Sprintf("%s\twaiting for the live ingester\t-\t-\t%d\t-\t-\t-\tdata-migrate run %s", m.Name(), floor, m.Name()))
 					continue
 				}
 				lastError := "-"
 				if row.LastError != nil {
 					lastError = *row.LastError
 				}
-				lines = append(lines, fmt.Sprintf("%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s",
+				toRun := "-"
+				if row.Status != data.DataMigrationDone {
+					toRun = "data-migrate run " + row.Name
+				}
+				lines = append(lines, fmt.Sprintf("%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s\t%s",
 					row.Name, row.Status, row.BoundaryLedger, row.CursorLedger, floor,
-					formatOptionalTime(row.StartedAt), formatOptionalTime(row.FinishedAt), lastError))
+					formatOptionalTime(row.StartedAt), formatOptionalTime(row.FinishedAt), lastError, toRun))
+			}
+
+			// A protocol's current state keeps its status in the protocols table and its
+			// cursor in ingest_store, where live ingestion takes the cursor over.
+			protocolIDs := services.GetAllProcessorIDs()
+			protocols, err := models.Protocols.GetByIDs(ctx, protocolIDs)
+			if err != nil {
+				return fmt.Errorf("reading protocols: %w", err)
+			}
+			currentState := make(map[string]string, len(protocols))
+			for _, p := range protocols {
+				currentState[p.ID] = p.CurrentStateMigrationStatus
+			}
+			for _, protocolID := range protocolIDs {
+				name := services.ProtocolCurrentStateMigrationName(protocolID)
+				status, lastError, toRun := currentStateStatus(currentState[protocolID], name)
+				cursor := "-"
+				if status != "off" {
+					value, cursorErr := models.IngestStore.Get(ctx, ingestutils.ProtocolCurrentStateCursorName(protocolID))
+					if cursorErr != nil {
+						return fmt.Errorf("reading the cursor of %s: %w", name, cursorErr)
+					}
+					cursor = fmt.Sprint(value)
+				}
+				lines = append(lines, fmt.Sprintf("%s\t%s\t-\t%s\t-\t-\t-\t%s\t%s", name, status, cursor, lastError, toRun))
 			}
 
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
