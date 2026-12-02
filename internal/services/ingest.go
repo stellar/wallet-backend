@@ -136,8 +136,8 @@ type ingestService struct {
 	protocolProcessors        map[string]ProtocolProcessor
 	protocolValidators        []ProtocolValidator
 	wasmSpecExtractor         WasmSpecExtractor
-	// protocolCursors tracks, per protocol, whether its history/current-state
-	// ingest_store cursor rows exist. See casProtocolCursor and
+	// protocolCursors tracks, per protocol, its history boundary and whether its
+	// current-state ingest_store cursor row exists. See casProtocolCursor and
 	// snapshotProtocolCursors in ingest_live.go. Always non-nil; empty maps
 	// (the zero value for every protocol) mean "not yet initialized",
 	// matching the pre-startLiveIngestion state.

@@ -54,7 +54,7 @@ func GetAllProcessorIDs() []string {
 // base must be positive and a multiple of types.StateChangeOrdinalNamespaceWidth
 // (base 0 is the main indexer's sub-namespaced region and is off-limits to
 // protocol processors), and no two processors may share a base. Both boot entry
-// points (internal/ingest and cmd/protocol_migrate) funnel through here, so a
+// points (internal/ingest and cmd/data_migrate) funnel through here, so a
 // stale or duplicated base copied into a new processor fails fast at startup
 // rather than silently colliding state_change_ids on-disk.
 func BuildProcessors(deps ProtocolDeps, protocolIDs []string) ([]ProtocolProcessor, error) {
