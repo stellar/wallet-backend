@@ -308,11 +308,6 @@ func (m *ProtocolsModelMock) UpdateClassificationStatus(ctx context.Context, dbT
 	return args.Error(0)
 }
 
-func (m *ProtocolsModelMock) UpdateHistoryMigrationStatus(ctx context.Context, dbTx pgx.Tx, protocolIDs []string, status string) error {
-	args := m.Called(ctx, dbTx, protocolIDs, status)
-	return args.Error(0)
-}
-
 func (m *ProtocolsModelMock) UpdateCurrentStateMigrationStatus(ctx context.Context, dbTx pgx.Tx, protocolIDs []string, status string) error {
 	args := m.Called(ctx, dbTx, protocolIDs, status)
 	return args.Error(0)
