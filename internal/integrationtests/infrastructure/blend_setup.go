@@ -47,7 +47,7 @@ const backstopPinnedAddress = "CARICDGXKY6NZVNAHW5UHWUTOUB4QP4RL2B6PUN4BTPQZ6LC4
 // standalone network, produced by SetupBlendStack.
 type BlendStack struct {
 	// StartLedger is the RPC latest ledger captured before the first Blend transaction was
-	// submitted, so later tests (e.g. a windowed protocol-migrate run) know where Blend history
+	// submitted, so later tests (e.g. a windowed current-state run) know where Blend history
 	// begins.
 	StartLedger uint32
 

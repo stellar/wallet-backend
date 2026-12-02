@@ -26,8 +26,8 @@ const (
 // ErrCASCursorMissing is returned by CompareAndSwap when the cursor row does
 // not exist in ingest_store. The model layer keeps this distinct from the
 // ordinary value-mismatch race so callers can decide what to do — a missing
-// row may be operationally normal (cursor not yet initialized by protocol-setup
-// / protocol-migrate) or a real incident (dropped row, bad restore). Live
+// row may be operationally normal (cursor not yet initialized by a
+// current-state run of data-migrate) or a real incident (dropped row, bad restore). Live
 // ingestion (see ingest_live.go's casProtocolCursor) only ever calls
 // CompareAndSwap for a cursor its protocolCursorSnapshot believes exists, so
 // from that caller this error always means the genuine incident case: the
