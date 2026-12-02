@@ -21,7 +21,7 @@ The tests start a private Stellar network, submit real transactions, and check w
 | --- | --- | --- |
 | 1 | `AccountBalancesAfterCheckpointTestSuite` | Balances loaded from the history archive checkpoint on first start: native, trustline, SAC, contract holders and pool shares, plus balance pagination. It expects no SEP-41 balance yet; SEP-41 balances appear after suite 3 runs the current-state migration. |
 | 2 | `BackfillTestSuite` | A backfill container fills a ledger range while live ingestion keeps running. |
-| 3 | `DataMigrationTestSuite` | `protocol-setup` classifies the SEP-41 WASM, then `protocol-migrate current-state` builds SEP-41 balances from the object-store datastore. |
+| 3 | `DataMigrationTestSuite` | `data-migrate run sep41-current-state` classifies the SEP-41 WASM, then builds SEP-41 balances from the object-store datastore. |
 | 4 | `DataValidationTestSuite` | Transactions, operations and state changes for each fixture: payments, sponsorships, custom assets, auth flags, merges, contract calls and deploys, claimable balances, liquidity pools. |
 | 5 | `AccountBalancesAfterLiveIngestionTestSuite` | Balances after live ingestion applies the fixture transactions. |
 
@@ -95,7 +95,7 @@ All containers join one Docker network and carry the label `org.testcontainers.s
 | `wallet-backend-ingest` | `wallet-backend:integration-test-<SHORT_SHA>` | Runs `migrate up`, then `ingest`. | 8003 |
 | `wallet-backend-api` | `wallet-backend:integration-test-<SHORT_SHA>` | Runs `serve`. | 8002 |
 | `wallet-backend-backfill-<N>` | `wallet-backend:integration-test-<SHORT_SHA>` | Backfill run started by `BackfillTestSuite`. | 8003 |
-| `wallet-backend-protocol-setup`, `wallet-backend-protocol-migrate` | `wallet-backend:integration-test-<SHORT_SHA>` | One-shot commands started by `DataMigrationTestSuite`. | none |
+| `wallet-backend-data-migrate-current-state` | `wallet-backend:integration-test-<SHORT_SHA>` | One-shot `data-migrate run` started by `DataMigrationTestSuite`. | none |
 
 Setup runs in this order:
 
@@ -110,7 +110,7 @@ Setup runs in this order:
 
 **Auth.** The API and ingest containers set `CLIENT_AUTH_PUBLIC_KEYS` to a keypair the harness generates, and the test client signs its requests with it. The API container sets `GRAPHQL_COMPLEXITY_LIMIT=5000`.
 
-**Datastore.** For `DataMigrationTestSuite` the harness runs an exporter that reads ledgers from RPC and writes them to the `ledgers` bucket in `object-store`, one ledger per file. `protocol-migrate` reads them back with `LEDGER_BACKEND_TYPE=datastore`.
+**Datastore.** For `DataMigrationTestSuite` the harness runs an exporter that reads ledgers from RPC and writes them to the `ledgers` bucket in `object-store`, one ledger per file. `data-migrate run` reads them back with `LEDGER_BACKEND_TYPE=datastore`.
 
 ## Test data
 
@@ -160,10 +160,10 @@ The token's name, symbol and decimals come from constructor arguments in `main_s
    docker logs -f wallet-backend-ingest
    ```
 
-3. Read logs after the run. Cleanup terminates the shared containers when `TestIntegrationTests` returns. Backfill containers and the `protocol-setup` and `protocol-migrate` containers are not terminated, so `docker logs` works on them afterwards.
+3. Read logs after the run. Cleanup terminates the shared containers when `TestIntegrationTests` returns. Backfill containers and the `data-migrate` containers are not terminated, so `docker logs` works on them afterwards.
 
    ```bash
-   docker logs wallet-backend-protocol-setup
+   docker logs wallet-backend-data-migrate-current-state
    docker logs wallet-backend-backfill-1
    ```
 

@@ -135,12 +135,12 @@ Each migration drops the single-column `ledger_created_at` index TimescaleDB cre
 | `native_balances` | `account_id` | XLM balance, minimum balance, liabilities, subentry count per account | Both |
 | `trustline_assets` | `id` (UUID v5 of `CODE:ISSUER`) | One row per classic asset. Unique on `(code, issuer)` | Both |
 | `trustline_balances` | `(account_id, asset_id)` | Classic asset balance, limit, liabilities, flags per account | Both |
-| `contract_tokens` | `id` (deterministic UUID) | Soroban token metadata: contract ID, type, code, issuer, name, symbol, decimals. Unique on `contract_id` | Both, and `protocol-setup` |
+| `contract_tokens` | `id` (deterministic UUID) | Soroban token metadata: contract ID, type, code, issuer, name, symbol, decimals. Unique on `contract_id` | Both, and the classification pass of `data-migrate run` |
 | `sac_balances` | `(account_id, contract_id)` | SAC balances held by contract addresses. Account holders keep these in `trustline_balances` | Both |
 | `liquidity_pools` | `pool_id` | Constant-product pool reserves: two assets and their amounts | Both |
 | `liquidity_pool_balances` | `(account_id, pool_id)` | Pool shares held per account | Both |
 
-"Both" means the [checkpoint bootstrap](ingestion.md#checkpoint-bootstrap) fills the table on an empty database and the live ingester keeps it current every ledger. `protocol-setup` also writes `contract_tokens` when it classifies a SEP-41 contract and stores its metadata. Backfill does not write these tables. Balance and pool rows carry `last_modified_ledger`.
+"Both" means the [checkpoint bootstrap](ingestion.md#checkpoint-bootstrap) fills the table on an empty database and the live ingester keeps it current every ledger. The first `data-migrate run` for SEP-41 also writes `contract_tokens` when it classifies a SEP-41 contract and stores its metadata. Backfill does not write these tables. Balance and pool rows carry `last_modified_ledger`.
 
 The balance and pool tables take upserts and deletes on most ledgers, so their storage settings favor in-place updates:
 
@@ -159,13 +159,13 @@ The balance and pool tables take upserts and deletes on most ledgers, so their s
 
 | Table | Primary key | Purpose | Written by |
 | --- | --- | --- | --- |
-| `protocols` | `id` | One row per registered protocol, with `classification_status`, `history_migration_status`, `current_state_migration_status` | `migrate up` and `protocol-setup` insert the row. `protocol-setup` and `protocol-migrate` set the status columns. |
-| `protocol_wasms` | `wasm_hash` | Every WASM hash seen, with the protocol it matched (`protocol_id`, NULL if none) | Checkpoint bootstrap, live ingester, `protocol-setup` |
+| `protocols` | `id` | One row per registered protocol, with `classification_status`, `history_migration_status`, `current_state_migration_status` | `migrate up` and `data-migrate run` insert the row. `data-migrate run` sets `classification_status` and `current_state_migration_status`. `history_migration_status` holds what an earlier release wrote; the live ingester reads it once to record the protocol's history migration |
+| `protocol_wasms` | `wasm_hash` | Every WASM hash seen, with the protocol it matched (`protocol_id`, NULL if none) | Checkpoint bootstrap, live ingester, `data-migrate run` |
 | `protocol_contracts` | `contract_id` | Contract-to-WASM mapping, plus an optional contract `name` | Checkpoint bootstrap, live ingester |
-| `sep41_balances` | `(account_id, contract_id)` | Balances of SEP-41 tokens that are not SACs | SEP-41 processor: `protocol-migrate current-state`, then the live ingester |
-| `sep41_allowances` | `(owner_id, spender_id, contract_id)` | Current SEP-41 allowances with amount and `expiration_ledger`. Readers hide rows whose `expiration_ledger` is below `latest_ingest_ledger` | SEP-41 processor: `protocol-migrate current-state`, then the live ingester |
+| `sep41_balances` | `(account_id, contract_id)` | Balances of SEP-41 tokens that are not SACs | SEP-41 processor: `data-migrate run sep41-current-state`, then the live ingester |
+| `sep41_allowances` | `(owner_id, spender_id, contract_id)` | Current SEP-41 allowances with amount and `expiration_ledger`. Readers hide rows whose `expiration_ledger` is below `latest_ingest_ledger` | SEP-41 processor: `data-migrate run sep41-current-state`, then the live ingester |
 
-SEP-41 history goes into `state_changes`, written by `protocol-migrate history` and then the live ingester. The live ingester writes a protocol's rows only after the protocol's cursor exists; see [Cursors](ingestion.md#cursors). `internal/db/migrations/protocols/001_sep41.sql` registers SEP-41 in `protocols`.
+SEP-41 history goes into `state_changes`, written by the live ingester from the boundary ledger of `sep41-history` on, and by `data-migrate run sep41-history` below it. The live ingester writes a protocol's current state only after the protocol's cursor exists; see [Cursors](ingestion.md#cursors). `internal/db/migrations/protocols/001_sep41.sql` registers SEP-41 in `protocols`.
 
 `sep41_balances` and `sep41_allowances` use the same storage settings as the balance tables, with `fillfactor` 90.
 
@@ -177,20 +177,19 @@ SEP-41 history goes into `state_changes`, written by `protocol-migrate history` 
 | --- | --- | --- |
 | `latest_ingest_ledger` | Last ledger the live ingester committed | Checkpoint bootstrap, live ingester |
 | `oldest_ingest_ledger` | Lowest ledger the history tables cover | Checkpoint bootstrap, backfill, `reconcile_oldest_cursor` job |
-| `protocol_<ID>_history_cursor` | Last ledger with protocol history written | `protocol-migrate history`, live ingester |
-| `protocol_<ID>_current_state_cursor` | Last ledger with protocol current state written | `protocol-migrate current-state`, live ingester |
+| `protocol_<ID>_current_state_cursor` | Last ledger with protocol current state written | `data-migrate run <protocol>-current-state`, live ingester |
 
 Other bookkeeping objects:
 
 | Object | Kind | Created by | Role |
 | --- | --- | --- | --- |
 | `gorp_migrations` | Table | `migrate up` (sql-migrate) | One row per applied migration file |
-| `data_migrations` | Table | Migration | One row per data migration, keyed on `name`: status, boundary ledger, cursor, and last error. The live ingester inserts the row; `data-migrate run` advances it. See [database](database.md#data-migrations) |
+| `data_migrations` | Table | Migration | One row per data migration, keyed on `name`: status, boundary ledger, cursor, and last error. The live ingester inserts the row of a dated migration; `data-migrate run` inserts the row of a protocol's history migration, which the live ingester gives a boundary. `data-migrate run` advances both. See [database](database.md#data-migrations) |
 | `refresh_updated_at_column` | Function | Migration | Trigger function that sets `updated_at` |
 | `contract_tokens_set_updated_at` | Trigger | Migration | Runs `refresh_updated_at_column` on every `contract_tokens` update |
 | `reconcile_oldest_cursor` | Function and TimescaleDB job | Live ingester, only when `RETENTION_PERIOD` is set | Raises `oldest_ingest_ledger` after retention drops chunks |
 
-Protocol registration files in `internal/db/migrations/protocols/` are not tracked in `gorp_migrations`. They are idempotent and run on every `migrate up` and `protocol-setup`.
+Protocol registration files in `internal/db/migrations/protocols/` are not tracked in `gorp_migrations`. They are idempotent and run on every `migrate up` and on the first `data-migrate run` for a protocol.
 
 ## Hash lookups
 
@@ -312,7 +311,7 @@ Eight recompression sessions ran for 10 minutes under inserts, lookups and chunk
 | Path | Role |
 | --- | --- |
 | `internal/db/migrations/*.sql` | Schema: tables, hypertable options, indexes, constraints |
-| `internal/db/migrations/protocols/` | Protocol registration SQL, run by `migrate up` and `protocol-setup` |
+| `internal/db/migrations/protocols/` | Protocol registration SQL, run by `migrate up` and `data-migrate run` |
 | `internal/db/migrate.go` | Runs migrations with sql-migrate |
 | `internal/ingest/timescaledb.go` | Chunk interval, retention, compression settings, `reconcile_oldest_cursor` |
 | `internal/data/transactions.go`, `operations.go`, `statechanges.go`, `accounts.go` | History table reads and `COPY` writes |

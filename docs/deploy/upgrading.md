@@ -9,6 +9,7 @@ For an operator moving a running deployment to a later wallet-backend release. A
 - [Filling `transaction_hashes` for history ingested before it existed](#filling-transaction_hashes-for-history-ingested-before-it-existed)
 - [Version skew](#version-skew)
 - [Release notes](#release-notes)
+  - [Protocol migrations run through data-migrate](#protocol-migrations-run-through-data-migrate)
   - [Operations of failed transactions](#operations-of-failed-transactions)
   - [Transaction memos](#transaction-memos)
 - [Rolling back](#rolling-back)
@@ -141,6 +142,31 @@ DROP PROCEDURE populate_transaction_hashes(BIGINT);
 ## Release notes
 
 Changes that affect the upgrade itself, newest first.
+
+### Protocol migrations run through data-migrate
+
+The release removes the `protocol-setup` and `protocol-migrate` commands. A protocol's history and current state are data migrations, run with `data-migrate run`, and the first run for a protocol classifies its contracts. Change every script and job definition that calls the removed commands. Their replacements are in [data migrations](data-migrations.md#upgrading-from-protocol-migrate-and-protocol-setup).
+
+| Earlier | This release |
+| --- | --- |
+| `protocol-setup --protocol-id <ID>` | No command. The first `data-migrate run` for the protocol classifies its contracts, with `RPC_URL` set |
+| `protocol-migrate history --protocol-id <ID>` | `data-migrate run <protocol>-history`, for example `sep41-history` |
+| `protocol-migrate current-state --protocol-id <ID> --start-ledger <LEDGER>` | `data-migrate run <protocol>-current-state --start-ledger <LEDGER>` |
+| `--rebuild` | `--redo` |
+| `wallet_migration_*` metrics | `wallet_data_migration_current_state_*`, with the same suffixes and labels. A history migration reports `wallet_data_migration_cursor` and `wallet_data_migration_errors_total` with `name="<protocol>-history"` |
+| `ingest_store` key `protocol_<ID>_history_cursor` | Not read. The history migration's progress is its row in `data_migrations` |
+
+Stop any `protocol-setup` or `protocol-migrate` process before the upgraded live ingester starts. On its first start the live ingester turns each protocol's earlier history status into a history migration:
+
+| Earlier `history_migration_status` | After the first start | Do |
+| --- | --- | --- |
+| `success` | `<protocol>-history` is `done` | Nothing |
+| `in_progress` or `failed` | `<protocol>-history` is `pending`, with the next ledger the live ingester writes as its boundary | Run `data-migrate run <protocol>-history`. It writes every ledger below the boundary again |
+| `not_started` | `<protocol>-history` is `off` | Run it when you want the protocol's history |
+
+A protocol's current state carries over as it is: its status and its cursor are kept, and `data-migrate status` shows it as `<protocol>-current-state`.
+
+A run of dated or history migrations and a backfill take one lock, so they never run at the same time. Two backfill processes never run at the same time either. A backfill also writes the history rows of every protocol whose history is turned on. See [the lock](data-migrations.md#the-lock).
 
 ### Operations of failed transactions
 
