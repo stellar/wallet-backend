@@ -464,7 +464,7 @@ Fields to know on `Operation`:
 | `id` | TOID, an `Int64` that is unique and sorts by time |
 | `type` | `OperationType` enum, for example `PAYMENT` or `INVOKE_HOST_FUNCTION` |
 | `operationXdr` | The operation body as base64 XDR |
-| `successful` | Whether the operation succeeded |
+| `successful` | Whether the operation took effect: its transaction succeeded and its own result code is `op_success`. Every operation of a failed transaction is `false` |
 | `resultCode` | Snake case, for example `op_success` or `op_underfunded` |
 
 `Int64` and `UInt32` are JSON numbers. A TOID can be larger than 2^53 - 1, so JavaScript clients should parse responses with a big-integer-safe JSON parser.
