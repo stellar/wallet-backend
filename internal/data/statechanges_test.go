@@ -1384,50 +1384,67 @@ func TestStateChangeModel_BatchCopy_KeyValueEncodeErrorIsSentinel(t *testing.T) 
 	require.NoError(t, err)
 }
 
-// TestStateChangeModel_DeleteNamespaceLedgerRange pins the history-rebuild
-// delete to the intersection of one protocol's state_change_id namespace and an
-// inclusive ledger range: rows of other protocols in the same ledgers, and rows
-// of the same protocol in neighbouring ledgers, must survive.
-func TestStateChangeModel_DeleteNamespaceLedgerRange(t *testing.T) {
+// TestStateChangeModel_DeleteProtocolRows pins the protocol history delete to one
+// protocol's state_change_id namespace, the to_id range of its ledgers and its
+// ledger_created_at range: classic rows, other protocols' rows and rows of other ledgers
+// stay.
+func TestStateChangeModel_DeleteProtocolRows(t *testing.T) {
 	dbt := dbtest.Open(t)
 	defer dbt.Close()
 	ctx := context.Background()
-	dbConnectionPool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
+	pool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
 	require.NoError(t, err)
-	defer dbConnectionPool.Close()
+	defer pool.Close()
 
-	m := &StateChangeModel{DB: dbConnectionPool, Metrics: metrics.NewMetrics(prometheus.NewRegistry()).DB}
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	m := &StateChangeModel{DB: pool, Metrics: metrics.NewMetrics(prometheus.NewRegistry()).DB}
 	address := types.AddressBytea(keypair.MustRandom().Address())
+	day := time.Date(2026, time.March, 1, 12, 0, 0, 0, time.UTC)
+	closedAt := func(ledger int32) time.Time { return day.Add(time.Duration(ledger) * time.Minute) }
 
-	// seed inserts one row in the given namespace at the given ledger, placed at
-	// the given transaction/operation index within it.
-	seed := func(base int64, ledger, txIndex, opIndex int32) {
+	type row struct {
+		base     int64
+		ledger   int32
+		txIndex  int32
+		opIndex  int32
+		closedAt time.Time
+	}
+	seed := func(r row) {
 		t.Helper()
-		toID := toid.New(ledger, txIndex, opIndex).ToInt64()
-		_, execErr := dbConnectionPool.Exec(ctx, `
+		toID := toid.New(r.ledger, r.txIndex, r.opIndex).ToInt64()
+		_, execErr := pool.Exec(ctx, `
 			INSERT INTO state_changes (to_id, operation_id, state_change_id, state_change_category,
 				state_change_reason, ledger_created_at, ledger_number, account_id)
 			VALUES ($1, $2, $3, 'BALANCE', 'CREDIT', $4, $5, $6)
-		`, toID, toID, base+1, now, ledger, address)
+		`, toID, toID, r.base+1, r.closedAt, r.ledger, address)
 		require.NoError(t, execErr)
 	}
-
-	// remaining lists the surviving rows as (namespace base, ledger).
-	remaining := func() [][2]int64 {
+	// remaining lists the surviving rows as (namespace base, ledger, close time).
+	remaining := func() []row {
 		t.Helper()
-		rows, queryErr := dbConnectionPool.Query(ctx,
-			`SELECT state_change_id - 1, ledger_number FROM state_changes ORDER BY state_change_id, to_id`)
+		rows, queryErr := pool.Query(ctx,
+			`SELECT state_change_id - 1, ledger_number, ledger_created_at FROM state_changes ORDER BY state_change_id, to_id, ledger_created_at`)
 		require.NoError(t, queryErr)
 		defer rows.Close()
-		var out [][2]int64
+		var out []row
 		for rows.Next() {
-			var base, ledger int64
-			require.NoError(t, rows.Scan(&base, &ledger))
-			out = append(out, [2]int64{base, ledger})
+			var r row
+			require.NoError(t, rows.Scan(&r.base, &r.ledger, &r.closedAt))
+			r.closedAt = r.closedAt.UTC()
+			out = append(out, r)
 		}
 		require.NoError(t, rows.Err())
 		return out
+	}
+	deleteRows := func(base int64, r ReplaceableRange) (int64, error) {
+		t.Helper()
+		tx, beginErr := pool.Begin(ctx)
+		require.NoError(t, beginErr)
+		defer tx.Rollback(ctx)
+		deleted, delErr := m.DeleteProtocolRows(ctx, tx, base, r)
+		if delErr == nil {
+			require.NoError(t, tx.Commit(ctx))
+		}
+		return deleted, delErr
 	}
 
 	const (
@@ -1435,62 +1452,35 @@ func TestStateChangeModel_DeleteNamespaceLedgerRange(t *testing.T) {
 		sep41Base   = types.StateChangeOrdinalBaseSEP41
 		blendBase   = types.StateChangeOrdinalBaseBlend
 	)
+	seed(row{base: indexerBase, ledger: 20, txIndex: 1, closedAt: closedAt(20)})
+	seed(row{base: blendBase, ledger: 20, txIndex: 1, closedAt: closedAt(20)})
+	seed(row{base: sep41Base, ledger: 19, txIndex: 1, closedAt: closedAt(19)})
+	seed(row{base: sep41Base, ledger: 20, txIndex: 1, closedAt: closedAt(20)})
+	// A late operation of ledger 21: the ledger bound covers the whole ledger.
+	seed(row{base: sep41Base, ledger: 21, txIndex: 2000, opIndex: 100, closedAt: closedAt(21)})
+	seed(row{base: sep41Base, ledger: 22, txIndex: 1, closedAt: closedAt(22)})
+	// In the ledger range but outside the time range: the time bound alone keeps it.
+	seed(row{base: sep41Base, ledger: 20, txIndex: 3, closedAt: closedAt(30)})
 
-	seed(indexerBase, 10, 1, 0)
-	seed(indexerBase, 20, 1, 0)
-	seed(indexerBase, 30, 1, 0)
-	seed(sep41Base, 10, 1, 0)
-	seed(sep41Base, 20, 1, 0)
-	// A late operation in ledger 20 — the ledger bound must cover the whole
-	// ledger, not just its first transaction.
-	seed(sep41Base, 20, 2000, 100)
-	seed(sep41Base, 30, 1, 0)
-	seed(blendBase, 20, 1, 0)
-	require.Len(t, remaining(), 8)
-
-	// A single-ledger range takes both SEP-41 rows in ledger 20 and nothing else.
-	deleted, err := m.DeleteNamespaceLedgerRange(ctx, dbConnectionPool, sep41Base, 20, 20)
+	deleted, err := deleteRows(sep41Base, ReplaceableRange{FromLedger: 20, ToLedger: 21, FromClosedAt: closedAt(20), ToClosedAt: closedAt(21)})
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), deleted)
-	assert.Equal(t, [][2]int64{
-		{indexerBase, 10},
-		{indexerBase, 20},
-		{indexerBase, 30},
-		{sep41Base, 10},
-		{sep41Base, 30},
-		{blendBase, 20},
+	assert.Equal(t, []row{
+		{base: indexerBase, ledger: 20, closedAt: closedAt(20)},
+		{base: sep41Base, ledger: 19, closedAt: closedAt(19)},
+		{base: sep41Base, ledger: 20, closedAt: closedAt(30)},
+		{base: sep41Base, ledger: 22, closedAt: closedAt(22)},
+		{base: blendBase, ledger: 20, closedAt: closedAt(20)},
 	}, remaining())
 
-	// A range spanning the surviving SEP-41 ledgers takes them, still leaving the
-	// other namespaces untouched in the very same ledgers.
-	deleted, err = m.DeleteNamespaceLedgerRange(ctx, dbConnectionPool, sep41Base, 10, 30)
-	require.NoError(t, err)
-	assert.Equal(t, int64(2), deleted)
-	assert.Equal(t, [][2]int64{
-		{indexerBase, 10},
-		{indexerBase, 20},
-		{indexerBase, 30},
-		{blendBase, 20},
-	}, remaining())
-
-	// A range disjoint from every row deletes nothing.
-	deleted, err = m.DeleteNamespaceLedgerRange(ctx, dbConnectionPool, blendBase, 1, 9)
+	// A second delete of the same range finds nothing.
+	deleted, err = deleteRows(sep41Base, ReplaceableRange{FromLedger: 20, ToLedger: 21, FromClosedAt: closedAt(20), ToClosedAt: closedAt(21)})
 	require.NoError(t, err)
 	assert.Zero(t, deleted)
-	assert.Len(t, remaining(), 4)
 
-	// Re-running a completed delete is a no-op, which is what makes a failed
-	// rebuild safe to retry.
-	deleted, err = m.DeleteNamespaceLedgerRange(ctx, dbConnectionPool, sep41Base, 10, 30)
-	require.NoError(t, err)
-	assert.Zero(t, deleted)
-	assert.Len(t, remaining(), 4)
-
-	// A ledger past the toid ledger field errors instead of wrapping negative
-	// into a to_id range that silently matches nothing.
-	_, err = m.DeleteNamespaceLedgerRange(ctx, dbConnectionPool, sep41Base, math.MaxInt32+1, math.MaxInt32+1)
+	_, err = deleteRows(sep41Base, ReplaceableRange{FromLedger: math.MaxInt32 + 1, ToLedger: math.MaxInt32 + 1})
 	require.ErrorContains(t, err, "exceeds the largest toid ledger")
-	assert.Len(t, remaining(), 4)
+	assert.Len(t, remaining(), 5)
 }
 
 // TestStateChangeModel_BatchGetByAccountAddress_IngestCursorBound pins that an account

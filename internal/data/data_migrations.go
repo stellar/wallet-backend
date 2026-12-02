@@ -51,6 +51,41 @@ func (m *DataMigrationModel) InsertIfMissing(ctx context.Context, q db.Querier, 
 	return nil
 }
 
+// Request records a migration that an operator asked for, with no boundary ledger yet.
+// The live ingester sets the boundary (see SetBoundary). An existing row is left alone.
+func (m *DataMigrationModel) Request(ctx context.Context, name string) error {
+	return m.InsertIfMissing(ctx, m.DB, name, DataMigrationPending, 0)
+}
+
+// SetBoundary gives a requested migration its boundary ledger: the first ledger whose
+// rows the live ingester writes. It reports whether it set one; a row that has a
+// boundary keeps it.
+func (m *DataMigrationModel) SetBoundary(ctx context.Context, q db.Querier, name string, boundary uint32) (bool, error) {
+	const query = `
+		UPDATE data_migrations SET boundary_ledger = $2, cursor_ledger = $2
+		WHERE name = $1 AND boundary_ledger = 0
+	`
+	tag, err := q.Exec(ctx, query, name, int64(boundary))
+	if err != nil {
+		return false, fmt.Errorf("setting the boundary of data migration %s: %w", name, err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// Restart puts a migration back to pending with its cursor at the given ledger, so the
+// next run rewrites every ledger below it again.
+func (m *DataMigrationModel) Restart(ctx context.Context, name string, cursor uint32) error {
+	const query = `
+		UPDATE data_migrations
+		SET status = 'pending', cursor_ledger = $2, started_at = NULL, finished_at = NULL, last_error = NULL
+		WHERE name = $1
+	`
+	if _, err := m.DB.Exec(ctx, query, name, int64(cursor)); err != nil {
+		return fmt.Errorf("restarting data migration %s: %w", name, err)
+	}
+	return nil
+}
+
 // Get returns the migration's row, or nil when it has not been recorded yet.
 func (m *DataMigrationModel) Get(ctx context.Context, name string) (*DataMigration, error) {
 	row, err := db.QueryOne[DataMigration](ctx, m.DB, `SELECT * FROM data_migrations WHERE name = $1`, name)

@@ -305,7 +305,7 @@ func Test_flushBatchBufferWithRetry_PermanentErrorFailsFast(t *testing.T) {
 		SignerAccountID:     utils.NullSignerKeyBytea("not-a-strkey"),
 	})
 
-	err = m.flushBatchBufferWithRetry(ctx, buffer, nil)
+	err = m.flushBatchBufferWithRetry(ctx, buffer, nil, nil)
 
 	require.Error(t, err)
 	require.ErrorIs(t, err, data.ErrRowEncoding)
