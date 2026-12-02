@@ -10,7 +10,7 @@ SEP-41 is the reference implementation. Every code block below is trimmed from i
 
    The ID is an upper-case string stored in `protocols.id`. Classification is first-match-wins in lexicographic ID order. If your protocol's interface overlaps another protocol's, the alphabetically earlier ID claims the WASM.
 
-   Create `internal/db/migrations/protocols/<NNN>_<protocol>.sql`. The files run in alphabetical order inside one transaction on every `migrate up` and every `protocol-setup`, with no tracking table, so the statement must be idempotent:
+   Create `internal/db/migrations/protocols/<NNN>_<protocol>.sql`. The files run in alphabetical order inside one transaction on every `migrate up` and on the first `data-migrate run` for a protocol, with no tracking table, so the statement must be idempotent:
 
    ```sql
    INSERT INTO protocols (id) VALUES ('SEP41') ON CONFLICT (id) DO NOTHING;
@@ -227,15 +227,14 @@ SEP-41 is the reference implementation. Every code block below is trimmed from i
    | File | Why |
    | --- | --- |
    | `internal/ingest/ingest.go` | Live ingestion classifies and processes the protocol. |
-   | `cmd/protocol_setup.go` | `protocol-setup` classifies stored WASMs. |
-   | `cmd/protocol_migrate.go` | `protocol-migrate` backfills history and current state. |
+   | `cmd/data_migrate.go` | `data-migrate` classifies stored WASMs and runs the protocol's history and current-state migrations. Registering the processor also registers `<protocol>-history`. |
    | `internal/services/processor_registry_ext_test.go` | CI checks the ordinal base. |
 
    ```go
    _ "github.com/stellar/wallet-backend/internal/services/sep41" // registers SEP-41 validator + processor via init()
    ```
 
-   Verify: `go test ./internal/services -run TestBuildProcessorsAllRegistered` passes, and `go run . protocol-setup --protocol-id <PROTOCOL_ID> --rpc-url <RPC_URL> --database-url <DATABASE_URL>` logs `Protocol setup completed successfully for protocols: [<PROTOCOL_ID>]`.
+   Verify: `go test ./internal/services -run TestBuildProcessorsAllRegistered` passes, and `go run . data-migrate status --database-url <DATABASE_URL>` lists `<protocol>-history` and `<protocol>-current-state`.
 
 7. **Expose the data through GraphQL, if clients need it.**
 
@@ -265,7 +264,7 @@ SEP-41 is the reference implementation. Every code block below is trimmed from i
    | --- | --- | --- |
    | Validator and processor unit tests | `internal/services/sep41/*_test.go` | Table-driven, `testify` `require` and `assert`. |
    | Data-model tests | `internal/data/sep41/*_test.go` | Use `dbtest.Open(t)` for an isolated TimescaleDB with migrations applied. |
-   | Integration | `internal/integrationtests/data_migration_test.go` | Runs `protocol-setup` then `protocol-migrate current-state` in containers and checks balances. |
+   | Integration | `internal/integrationtests/data_migration_test.go` | Runs `data-migrate run sep41-current-state` in a container, which classifies the WASM and builds balances, and checks them. |
 
    For the integration suite, deploy a contract of your protocol in `internal/integrationtests/infrastructure/main_setup.go` and add a test method next to `TestProtocolSetupThenCurrentStateMigration`. See [Integration tests](integration-tests.md).
 
@@ -275,7 +274,7 @@ SEP-41 is the reference implementation. Every code block below is trimmed from i
 
 9. **Backfill history for an existing deployment.**
 
-   Live ingestion produces the protocol's rows only after its migration cursors exist. Ledgers already ingested need `protocol-setup` and both `protocol-migrate` runs. Follow [Protocols](../deploy/protocols.md).
+   Live ingestion produces the protocol's rows only after the protocol is turned on. Ledgers already ingested need `data-migrate run <protocol>-history` and `data-migrate run <protocol>-current-state`. Follow [Protocols](../deploy/protocols.md).
 
 ## Checklist
 
@@ -299,8 +298,7 @@ Files touched for SEP-41:
 | `internal/data/sep41/mocks.go` | Hand-written mocks of the model interfaces. |
 | `internal/data/models.go` | Adds `SEP41` to `data.Models`. |
 | `internal/ingest/ingest.go` | Blank import for live ingestion. |
-| `cmd/protocol_setup.go` | Blank import for `protocol-setup`. |
-| `cmd/protocol_migrate.go` | Blank import for `protocol-migrate`. |
+| `cmd/data_migrate.go` | Blank import for `data-migrate`. |
 | `internal/services/processor_registry_ext_test.go` | Blank import for the base check. |
 | `internal/serve/graphql/schema/balances.graphqls` | `SEP41Balance`, `SEP41Allowance`. |
 | `internal/serve/graphql/schema/account.graphqls` | `Account.sep41Allowances`. |
@@ -321,7 +319,7 @@ Files touched for SEP-41:
 | `internal/services/validator_registry.go` | `RegisterValidator` and the validator registry. |
 | `internal/services/processor_registry.go` | `RegisterProcessor`, `BuildProcessors` and base validation. |
 | `internal/services/protocol_validation_dispatch.go` | Spec extraction, first-match-wins ordering, Prefetch then Apply. |
-| `internal/services/protocol_setup.go` | `protocol-setup` service and its protocol-row check. |
+| `internal/services/protocol_setup.go` | Classification of stored WASMs, run by the first `data-migrate run` for a protocol, and its protocol-row check. |
 | `internal/db/migrations/protocols/main.go` | Runs the registration SQL files in one transaction. |
 | `cmd/migrate.go` | `migrate up` applies schema migrations, then registration SQL. |
 | `internal/indexer/types/types.go` | Ordinal namespace width and bases, state change categories. |
