@@ -42,7 +42,6 @@ func (c *protocolMigrateCmd) Command() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(c.historyCommand())
 	cmd.AddCommand(c.currentStateCommand())
 
 	return cmd
@@ -248,68 +247,6 @@ func runMigration(
 	}()
 
 	return createAndRun(ctx, dbPool, ledgerBackend, models, processors, m.Migration, tipProvider)
-}
-
-func (c *protocolMigrateCmd) historyCommand() *cobra.Command {
-	var rebuild bool
-
-	return buildMigrationCommand(
-		"history",
-		"Backfill protocol history state from oldest to latest ingested ledger",
-		"Processes historical ledgers from oldest_ingest_ledger to the tip, producing protocol state changes and converging with live ingestion via CAS-gated cursors. "+
-			"Takes the protocol's advisory lock, so only one history migration or rebuild can run per protocol at a time. "+
-			"--rebuild re-runs an already-migrated protocol from scratch and is destructive: it deletes the protocol's history rows before folding.",
-		func(cmd *cobra.Command, opts *migrationCommandOpts) {
-			cmd.Flags().BoolVar(&rebuild, "rebuild", false, "Delete the protocol's history rows and rebuild them from the oldest retained ledger. Destructive: the protocol's history serves empty/partial data until the rebuild reaches the live frontier.")
-		},
-		nil,
-		func(opts *migrationCommandOpts) error {
-			if rebuild {
-				return runMigration("history rebuild", opts, func(ctx context.Context, dbPool *pgxpool.Pool, ledgerBackend ledgerbackend.LedgerBackend, models *data.Models, processors []services.ProtocolProcessor, migrationMetrics *metrics.MigrationMetrics, tipProvider func() (uint32, error)) error {
-					service, err := services.NewProtocolHistoryRebuildService(services.ProtocolMigrateHistoryConfig{
-						DB:                     dbPool,
-						LedgerBackend:          ledgerBackend,
-						ProtocolsModel:         models.Protocols,
-						ProtocolContractsModel: models.ProtocolContracts,
-						IngestStore:            models.IngestStore,
-						NetworkPassphrase:      opts.networkPassphrase,
-						Processors:             processors,
-						WindowSize:             opts.windowSize,
-						Metrics:                migrationMetrics,
-						TipProvider:            tipProvider,
-					}, models.StateChanges)
-					if err != nil {
-						return fmt.Errorf("creating protocol history rebuild service: %w", err)
-					}
-					if err := service.Run(ctx, opts.protocolIDs); err != nil {
-						return fmt.Errorf("running protocol history rebuild: %w", err)
-					}
-					return nil
-				})
-			}
-			return runMigration("history", opts, func(ctx context.Context, dbPool *pgxpool.Pool, ledgerBackend ledgerbackend.LedgerBackend, models *data.Models, processors []services.ProtocolProcessor, migrationMetrics *metrics.MigrationMetrics, tipProvider func() (uint32, error)) error {
-				service, err := services.NewProtocolMigrateHistoryService(services.ProtocolMigrateHistoryConfig{
-					DB:                     dbPool,
-					LedgerBackend:          ledgerBackend,
-					ProtocolsModel:         models.Protocols,
-					ProtocolContractsModel: models.ProtocolContracts,
-					IngestStore:            models.IngestStore,
-					NetworkPassphrase:      opts.networkPassphrase,
-					Processors:             processors,
-					WindowSize:             opts.windowSize,
-					Metrics:                migrationMetrics,
-					TipProvider:            tipProvider,
-				})
-				if err != nil {
-					return fmt.Errorf("creating protocol migrate history service: %w", err)
-				}
-				if err := service.Run(ctx, opts.protocolIDs); err != nil {
-					return fmt.Errorf("running protocol migrate history: %w", err)
-				}
-				return nil
-			})
-		},
-	)
 }
 
 func (c *protocolMigrateCmd) currentStateCommand() *cobra.Command {
