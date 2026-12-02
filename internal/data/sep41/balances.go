@@ -1,6 +1,6 @@
 // Package sep41 provides data access for SEP-41 token balances and allowances.
 // SAC balances are tracked separately in internal/data (sac_balances); this package
-// covers pure SEP-41 (non-SAC) token contracts classified by the protocol-setup pipeline.
+// covers pure SEP-41 (non-SAC) token contracts classified as SEP-41.
 package sep41
 
 import (
