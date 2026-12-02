@@ -328,7 +328,7 @@ func createRPCContainer(ctx context.Context, testNetwork *testcontainers.DockerN
 }
 
 // createObjectStoreContainer starts a SeaweedFS S3-compatible object store that backs the
-// datastore ledger backend exercised by the protocol-migrate test. The host process
+// datastore ledger backend exercised by the data-migrate tests. The host process
 // exports ledgers into it (see ledger_exporter.go) and the migrate container reads them
 // back through the production optimizedStorageBackend.
 //

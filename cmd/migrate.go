@@ -59,7 +59,7 @@ func (c *migrateCmd) Command() *cobra.Command {
 func (c *migrateCmd) RunMigrateUp(ctx context.Context, databaseURL string) error {
 	// migrate up applies all pending schema migrations, then registers protocols so live
 	// ingestion can classify new-protocol WASMs immediately on restart, without waiting for
-	// protocol-setup. Protocol SQL is idempotent (ON CONFLICT DO NOTHING).
+	// a data-migrate run. Protocol SQL is idempotent (ON CONFLICT DO NOTHING).
 	if err := executeMigrations(ctx, databaseURL, migrate.Up, 0); err != nil {
 		return fmt.Errorf("executing migrate up: %w", err)
 	}

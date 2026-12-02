@@ -13,7 +13,7 @@ import (
 // in cmd/ or internal/ingest/.
 //
 // RPCService is allowed to be nil for command paths that do not have RPC
-// configured (e.g. the datastore-backed protocol-migrate run). Factories that
+// configured (e.g. a datastore-backed data-migrate run). Factories that
 // need RPC must check for nil and degrade or error accordingly.
 type ProtocolDeps struct {
 	NetworkPassphrase       string

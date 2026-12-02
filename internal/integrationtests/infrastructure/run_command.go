@@ -14,14 +14,14 @@ import (
 
 // commandContainerExitTimeout bounds how long we wait for a one-shot
 // wallet-backend command container to finish. The longest of these commands is
-// protocol-migrate current-state, whose wall-clock is dominated by waiting for
+// data-migrate run sep41-current-state, whose wall-clock is dominated by waiting for
 // the host-side exporter to publish ledgers it has not reached yet rather than
 // by our own processing, so it needs headroom well above its observed runtime
 // (~112s on CI) to survive a loaded runner.
 const commandContainerExitTimeout = 4 * time.Minute
 
 // RunWalletBackendCommand runs a one-shot wallet-backend subcommand (e.g.
-// "protocol-setup --protocol-id SEP41") in its own named container against the
+// "data-migrate run sep41-current-state --start-ledger 100") in its own named container against the
 // shared network, waits for it to exit, and returns the exit code and combined
 // logs. It mirrors the ingest container's image and environment so the command
 // sees the same DB and RPC as live ingestion.
