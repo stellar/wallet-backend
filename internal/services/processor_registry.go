@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/stellar/wallet-backend/internal/datamigrations"
 	"github.com/stellar/wallet-backend/internal/indexer/types"
 )
 
@@ -26,6 +27,7 @@ var processorRegistry = map[string]func(ProtocolDeps) ProtocolProcessor{}
 // from per-protocol package init() functions.
 func RegisterProcessor(protocolID string, factory func(ProtocolDeps) ProtocolProcessor) {
 	processorRegistry[protocolID] = factory
+	datamigrations.RegisterOnRequest(&protocolHistory{protocolID: protocolID, factory: factory})
 }
 
 // GetProcessor returns the processor factory for a protocol ID, if registered.

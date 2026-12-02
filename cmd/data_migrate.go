@@ -26,7 +26,15 @@ import (
 	"github.com/stellar/wallet-backend/internal/db"
 	"github.com/stellar/wallet-backend/internal/ingest"
 	"github.com/stellar/wallet-backend/internal/metrics"
+	_ "github.com/stellar/wallet-backend/internal/services/blend" // registers the blend-history data migration via init()
+	_ "github.com/stellar/wallet-backend/internal/services/sep41" // registers the sep41-history data migration via init()
 )
+
+// knownDataMigrations lists every migration name the binary knows: the dated ones, then
+// the ones that are turned on by running them.
+func knownDataMigrations() []datamigrations.Migration {
+	return append(append([]datamigrations.Migration{}, datamigrations.All...), datamigrations.OnRequest()...)
+}
 
 type dataMigrateCmd struct{}
 
@@ -58,6 +66,7 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 		getLedgersLimit   int
 		datastore         ingest.DatastoreConfig
 		metricsPort       int
+		redo              bool
 		workers           int
 	)
 
@@ -104,7 +113,7 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 			for _, name := range args {
 				if _, ok := datamigrations.Find(name); !ok {
 					names := make([]string, 0, len(datamigrations.All))
-					for _, m := range datamigrations.All {
+					for _, m := range knownDataMigrations() {
 						names = append(names, m.Name())
 					}
 					return fmt.Errorf("unknown data migration %q, known: %s", name, strings.Join(names, ", "))
@@ -161,6 +170,7 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 				},
 				Metrics: m.DataMigration,
 				Workers: workers,
+				Redo:    redo,
 			}
 			if err := runner.Run(ctx, args...); err != nil {
 				return fmt.Errorf("running data migration %s: %w", strings.Join(args, ", "), err)
@@ -173,6 +183,7 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 		log.Fatalf("Error initializing a config option: %s", err.Error())
 	}
 	cmd.Flags().IntVar(&metricsPort, "metrics-port", 0, "Port to expose Prometheus /metrics on. 0 disables (default).")
+	cmd.Flags().BoolVar(&redo, "redo", false, "Write the named migrations again for every ledger ingested so far, also when they are done. Only for migrations that are turned on by running them, such as a protocol's history.")
 
 	return cmd
 }
@@ -225,10 +236,20 @@ func (c *dataMigrateCmd) statusCommand() *cobra.Command {
 			}
 
 			lines := []string{"NAME\tSTATUS\tBOUNDARY\tCURSOR\tFLOOR\tSTARTED\tFINISHED\tLAST ERROR"}
-			for _, m := range datamigrations.All {
+			for _, m := range knownDataMigrations() {
 				row, ok := recorded[m.Name()]
 				if !ok {
-					lines = append(lines, fmt.Sprintf("%s\tnot recorded\t-\t-\t%d\t-\t-\t-", m.Name(), floor))
+					// A dated migration is recorded by the live ingester. One that is
+					// turned on by running it has no row until its first run.
+					status := "not recorded"
+					if datamigrations.IsOnRequest(m.Name()) {
+						status = "off"
+					}
+					lines = append(lines, fmt.Sprintf("%s\t%s\t-\t-\t%d\t-\t-\t-", m.Name(), status, floor))
+					continue
+				}
+				if row.BoundaryLedger == 0 {
+					lines = append(lines, fmt.Sprintf("%s\twaiting for the live ingester\t-\t-\t%d\t-\t-\t-", m.Name(), floor))
 					continue
 				}
 				lastError := "-"

@@ -1069,7 +1069,7 @@ func Test_ingestService_flushBatchBufferWithRetry(t *testing.T) {
 			buffer := tc.setupBuffer()
 
 			// Call flushBatchBuffer
-			err = svc.flushBatchBufferWithRetry(ctx, buffer, tc.updateCursorTo)
+			err = svc.flushBatchBufferWithRetry(ctx, buffer, nil, tc.updateCursorTo)
 			require.NoError(t, err)
 
 			// Verify the cursor value
@@ -2087,18 +2087,13 @@ func (p *testProtocolProcessor) PersistCurrentState(ctx context.Context, dbTx pg
 	return p.ingestStore.Update(ctx, dbTx, fmt.Sprintf("test_%s_current_state_written", p.id), p.processedLedger)
 }
 
-// setupProtocolCursors inserts protocol cursors into ingest_store.
+// setupProtocolCursors inserts the protocol's current-state cursor into ingest_store.
 // Call AFTER setupDBCursors (which wipes the table).
-func setupProtocolCursors(t *testing.T, ctx context.Context, pool *pgxpool.Pool, historyCursor, currentStateCursor uint32) {
+func setupProtocolCursors(t *testing.T, ctx context.Context, pool *pgxpool.Pool, currentStateCursor uint32) {
 	t.Helper()
-	const protocolID = "testproto"
 	_, err := pool.Exec(ctx,
 		`INSERT INTO ingest_store (key, value) VALUES ($1, $2)`,
-		utils.ProtocolHistoryCursorName(protocolID), strconv.FormatUint(uint64(historyCursor), 10))
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx,
-		`INSERT INTO ingest_store (key, value) VALUES ($1, $2)`,
-		utils.ProtocolCurrentStateCursorName(protocolID), strconv.FormatUint(uint64(currentStateCursor), 10))
+		utils.ProtocolCurrentStateCursorName("testproto"), strconv.FormatUint(uint64(currentStateCursor), 10))
 	require.NoError(t, err)
 }
 
@@ -2153,215 +2148,63 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 		return ctx, svc, models, pool
 	}
 
-	t.Run("A: CAS win — cursors at ledger-1", func(t *testing.T) {
-		processor := &testProtocolProcessor{id: "testproto"}
-		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
-
-		// Set ingestStore after models are created, and simulate ProcessLedger
-		processor.ingestStore = models.IngestStore
-		processor.processedLedger = 100
-		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
-		require.NoError(t, svc.snapshotProtocolCursors(ctx))
-
-		buffer := indexer.NewIndexerBuffer()
-		err := svc.persistLedgerData(ctx, oneLedger(100, buffer), nil)
+	// sentinel reads a value testProtocolProcessor writes; 0 means it was never written.
+	sentinel := func(t *testing.T, ctx context.Context, models *data.Models, key string) uint32 {
+		t.Helper()
+		v, err := models.IngestStore.Get(ctx, key)
 		require.NoError(t, err)
+		return v
+	}
 
-		// Both protocol cursors should advance to 100
-		histCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_history_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), histCursor)
+	// History is written when the protocol's history boundary is set and the ledger is at
+	// or above it, whatever the current-state cursor says. The current-state side is gated
+	// by its cursor's compare-and-swap.
+	testCases := []struct {
+		name string
+		// currentStateCursor is the cursor row's value; 0 leaves the row absent.
+		currentStateCursor uint32
+		historyBoundary    uint32
+		wantCurrentState   uint32 // the cursor after ledger 100
+		wantHistory        bool
+		wantCurrentWrite   bool
+	}{
+		{name: "A: current-state CAS wins, ledger at the history boundary", currentStateCursor: 99, historyBoundary: 100, wantCurrentState: 100, wantHistory: true, wantCurrentWrite: true},
+		{name: "B: current-state CAS loses, ledger below the history boundary", currentStateCursor: 100, historyBoundary: 101, wantCurrentState: 100},
+		{name: "C: current-state cursor behind, ledger above the history boundary", currentStateCursor: 98, historyBoundary: 99, wantCurrentState: 98, wantHistory: true},
+		{name: "D: no current-state cursor, history off", wantCurrentState: 0},
+		{name: "D2: no current-state cursor, history on", historyBoundary: 100, wantCurrentState: 0, wantHistory: true},
+		{name: "D3: current-state cursor, history off", currentStateCursor: 99, wantCurrentState: 100, wantCurrentWrite: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			processor := &testProtocolProcessor{id: "testproto"}
+			ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
+			processor.ingestStore = models.IngestStore
+			processor.processedLedger = 100
+			setupDBCursors(t, ctx, pool, 99, 99)
+			if tc.currentStateCursor != 0 {
+				setupProtocolCursors(t, ctx, pool, tc.currentStateCursor)
+			}
+			require.NoError(t, svc.snapshotProtocolCursors(ctx))
+			svc.protocolCursors.historyBoundary["testproto"] = tc.historyBoundary
 
-		csCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_current_state_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), csCursor)
+			require.NoError(t, svc.persistLedgerData(ctx, oneLedger(100, indexer.NewIndexerBuffer()), nil))
 
-		// Sentinel values prove PersistHistory/PersistCurrentState were called
-		histSentinel, err := models.IngestStore.Get(ctx, "test_testproto_history_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), histSentinel)
+			// The main cursor advances whatever the protocol does.
+			assert.Equal(t, uint32(100), sentinel(t, ctx, models, data.LatestLedgerCursorName))
+			assert.Equal(t, tc.wantCurrentState, sentinel(t, ctx, models, "protocol_testproto_current_state_cursor"))
 
-		csSentinel, err := models.IngestStore.Get(ctx, "test_testproto_current_state_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), csSentinel)
-	})
-
-	t.Run("B: CAS lose — cursors already at ledger", func(t *testing.T) {
-		processor := &testProtocolProcessor{id: "testproto"}
-		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
-		processor.ingestStore = models.IngestStore
-		processor.processedLedger = 100
-		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 100, 100)
-		require.NoError(t, svc.snapshotProtocolCursors(ctx))
-
-		buffer := indexer.NewIndexerBuffer()
-		err := svc.persistLedgerData(ctx, oneLedger(100, buffer), nil)
-		require.NoError(t, err)
-
-		// Cursors should stay at 100 (CAS expected 99 but found 100)
-		histCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_history_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), histCursor)
-
-		csCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_current_state_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), csCursor)
-
-		// No sentinels — persist methods were NOT called
-		histSentinel, err := models.IngestStore.Get(ctx, "test_testproto_history_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), histSentinel)
-
-		csSentinel, err := models.IngestStore.Get(ctx, "test_testproto_current_state_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), csSentinel)
-	})
-
-	t.Run("C: cursor behind — migration hasn't caught up", func(t *testing.T) {
-		processor := &testProtocolProcessor{id: "testproto"}
-		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
-		processor.ingestStore = models.IngestStore
-		processor.processedLedger = 100
-		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 98, 98)
-		require.NoError(t, svc.snapshotProtocolCursors(ctx))
-
-		buffer := indexer.NewIndexerBuffer()
-		err := svc.persistLedgerData(ctx, oneLedger(100, buffer), nil)
-		require.NoError(t, err)
-
-		// Cursors should stay at 98 (behind, so entire block is skipped)
-		histCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_history_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(98), histCursor)
-
-		csCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_current_state_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(98), csCursor)
-
-		// No sentinels
-		histSentinel, err := models.IngestStore.Get(ctx, "test_testproto_history_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), histSentinel)
-
-		csSentinel, err := models.IngestStore.Get(ctx, "test_testproto_current_state_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), csSentinel)
-	})
-
-	t.Run("D: missing cursor row at CAS time — soft skip, main cursor advances", func(t *testing.T) {
-		// A protocol whose cursor rows don't exist (protocol-setup / protocol-migrate
-		// hasn't run yet, or an incident dropped the row) must not kill live ingest:
-		// CompareAndSwap returns ErrCASCursorMissing, which casProtocolCursor folds
-		// into a soft skip (Debugf + the data-layer cursor_missing metric). The main
-		// cursor still advances.
-		processor := &testProtocolProcessor{id: "testproto"}
-		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
-		processor.ingestStore = models.IngestStore
-		processor.processedLedger = 100
-		setupDBCursors(t, ctx, pool, 99, 99)
-		// No protocol cursors inserted.
-
-		buffer := indexer.NewIndexerBuffer()
-		err := svc.persistLedgerData(ctx, oneLedger(100, buffer), nil)
-		require.NoError(t, err)
-
-		// Main cursor advances; protocol persist methods were not called and
-		// protocol cursor rows remain absent.
-		mainCursor, err := models.IngestStore.Get(ctx, data.LatestLedgerCursorName)
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), mainCursor)
-
-		histCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_history_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), histCursor)
-
-		histSentinel, err := models.IngestStore.Get(ctx, "test_testproto_history_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), histSentinel)
-
-		csSentinel, err := models.IngestStore.Get(ctx, "test_testproto_current_state_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), csSentinel)
-	})
-
-	t.Run("D2: only history cursor exists — only history CAS runs", func(t *testing.T) {
-		processor := &testProtocolProcessor{id: "testproto"}
-		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
-		processor.ingestStore = models.IngestStore
-		processor.processedLedger = 100
-
-		setupDBCursors(t, ctx, pool, 99, 99)
-		// Insert ONLY the history cursor; the current-state row stays absent, so its
-		// CAS returns ErrCASCursorMissing (soft skip) and only the history CAS can win.
-		_, err := pool.Exec(ctx,
-			`INSERT INTO ingest_store (key, value) VALUES ($1, $2)`,
-			utils.ProtocolHistoryCursorName("testproto"), "99")
-		require.NoError(t, err)
-		require.NoError(t, svc.snapshotProtocolCursors(ctx))
-
-		err = svc.persistLedgerData(ctx, oneLedger(100, indexer.NewIndexerBuffer()), nil)
-		require.NoError(t, err)
-
-		// History CAS succeeded.
-		histCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_history_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), histCursor)
-
-		histSentinel, err := models.IngestStore.Get(ctx, "test_testproto_history_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), histSentinel)
-
-		// Current-state CAS was skipped: row still absent, persist not called.
-		csCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_current_state_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), csCursor)
-
-		csSentinel, err := models.IngestStore.Get(ctx, "test_testproto_current_state_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), csSentinel)
-
-		assert.Equal(t, 0, processor.persistCurrentStateCalls)
-	})
-
-	t.Run("D3: only current-state cursor exists — only current-state CAS runs", func(t *testing.T) {
-		processor := &testProtocolProcessor{id: "testproto"}
-		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
-		processor.ingestStore = models.IngestStore
-		processor.processedLedger = 100
-
-		setupDBCursors(t, ctx, pool, 99, 99)
-		// Insert ONLY the current-state cursor; the history row stays absent, so its
-		// CAS returns ErrCASCursorMissing (soft skip) and only the current-state CAS wins.
-		_, err := pool.Exec(ctx,
-			`INSERT INTO ingest_store (key, value) VALUES ($1, $2)`,
-			utils.ProtocolCurrentStateCursorName("testproto"), "99")
-		require.NoError(t, err)
-		require.NoError(t, svc.snapshotProtocolCursors(ctx))
-
-		err = svc.persistLedgerData(ctx, oneLedger(100, indexer.NewIndexerBuffer()), nil)
-		require.NoError(t, err)
-
-		// Current-state CAS succeeded.
-		csCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_current_state_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), csCursor)
-
-		csSentinel, err := models.IngestStore.Get(ctx, "test_testproto_current_state_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), csSentinel)
-
-		// History CAS was skipped: row still absent, persist not called.
-		histCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_history_cursor")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), histCursor)
-
-		histSentinel, err := models.IngestStore.Get(ctx, "test_testproto_history_written")
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), histSentinel)
-	})
+			wantHistory, wantCurrent := uint32(0), uint32(0)
+			if tc.wantHistory {
+				wantHistory = 100
+			}
+			if tc.wantCurrentWrite {
+				wantCurrent = 100
+			}
+			assert.Equal(t, wantHistory, sentinel(t, ctx, models, "test_testproto_history_written"))
+			assert.Equal(t, wantCurrent, sentinel(t, ctx, models, "test_testproto_current_state_written"))
+		})
+	}
 
 	t.Run("E: no processors — main cursor advances, no protocol work", func(t *testing.T) {
 		ctx, svc, models, pool := setupTest(t, nil) // nil ProtocolProcessors
@@ -2383,7 +2226,7 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
 		processor.ingestStore = models.IngestStore
 		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
+		setupProtocolCursors(t, ctx, pool, 99)
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
 
 		// First ledger succeeds and advances the current-state cursor to 100.
@@ -2427,11 +2270,12 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 		processor.ingestStore = models.IngestStore
 		processor.processedLedger = 100
 		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
-		require.NoError(t, svc.snapshotProtocolCursors(ctx)) // snapshot sees both cursors existing
+		setupProtocolCursors(t, ctx, pool, 99)
+		require.NoError(t, svc.snapshotProtocolCursors(ctx)) // snapshot sees the cursor existing
+		svc.protocolCursors.historyBoundary["testproto"] = 100
 
-		// Simulate the incident: the history cursor row vanishes after the snapshot.
-		_, delErr := pool.Exec(ctx, `DELETE FROM ingest_store WHERE key = $1`, utils.ProtocolHistoryCursorName("testproto"))
+		// Simulate the incident: the current-state cursor row vanishes after the snapshot.
+		_, delErr := pool.Exec(ctx, `DELETE FROM ingest_store WHERE key = $1`, utils.ProtocolCurrentStateCursorName("testproto"))
 		require.NoError(t, delErr)
 
 		buffer := indexer.NewIndexerBuffer()
@@ -2440,15 +2284,9 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 		assert.ErrorIs(t, err, data.ErrCASCursorMissing)
 
 		// The transaction rolled back entirely: even the main cursor, which no
-		// snapshot gates, stayed at its pre-ledger value.
-		mainCursor, getErr := models.IngestStore.Get(ctx, data.LatestLedgerCursorName)
-		require.NoError(t, getErr)
-		assert.Equal(t, uint32(99), mainCursor)
-
-		// The still-existing current-state cursor is untouched (whole tx rolled back).
-		csCursor, getErr := models.IngestStore.Get(ctx, "protocol_testproto_current_state_cursor")
-		require.NoError(t, getErr)
-		assert.Equal(t, uint32(99), csCursor)
+		// snapshot gates, stayed at its pre-ledger value, and no history was written.
+		assert.Equal(t, uint32(99), sentinel(t, ctx, models, data.LatestLedgerCursorName))
+		assert.Equal(t, uint32(0), sentinel(t, ctx, models, "test_testproto_history_written"))
 	})
 
 	t.Run("L: reprobeProtocolCursors promotes a cursor initialized after the snapshot", func(t *testing.T) {
@@ -2456,15 +2294,13 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
 		processor.ingestStore = models.IngestStore
 		setupDBCursors(t, ctx, pool, 99, 99)
-		// No protocol cursors at snapshot time: both start out known-missing.
+		// No protocol cursor at snapshot time: it starts out known-missing.
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
-		assert.False(t, svc.protocolCursors.historyExists["testproto"])
 		assert.False(t, svc.protocolCursors.currentStateExists["testproto"])
 
-		// A protocol-setup/migrate run initializes both cursors afterward, without a restart.
-		setupProtocolCursors(t, ctx, pool, 99, 99)
+		// A protocol-setup run initializes the cursor afterward, without a restart.
+		setupProtocolCursors(t, ctx, pool, 99)
 		svc.reprobeProtocolCursors(ctx)
-		assert.True(t, svc.protocolCursors.historyExists["testproto"])
 		assert.True(t, svc.protocolCursors.currentStateExists["testproto"])
 
 		// Production is now enabled: a ledger processed after the re-probe actually CASes.
@@ -2473,9 +2309,7 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 		err := svc.persistLedgerData(ctx, oneLedger(100, buffer), nil)
 		require.NoError(t, err)
 
-		histCursor, getErr := models.IngestStore.Get(ctx, "protocol_testproto_history_cursor")
-		require.NoError(t, getErr)
-		assert.Equal(t, uint32(100), histCursor)
+		assert.Equal(t, uint32(100), sentinel(t, ctx, models, "protocol_testproto_current_state_cursor"))
 	})
 
 	t.Run("H: RequiresContractData true — processor receives non-nil ContractDataChanges", func(t *testing.T) {
@@ -2491,8 +2325,9 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 
 		ctx, svc, _, pool := setupTest(t, []ProtocolProcessor{processor})
 		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
+		setupProtocolCursors(t, ctx, pool, 99)
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
+		svc.protocolCursors.historyBoundary["testproto"] = 100
 
 		buffer := indexer.NewIndexerBuffer()
 		err := svc.persistLedgerData(ctx, oneLedger(100, buffer), nil)
@@ -2512,8 +2347,9 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 
 		ctx, svc, _, pool := setupTest(t, []ProtocolProcessor{processor})
 		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
+		setupProtocolCursors(t, ctx, pool, 99)
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
+		svc.protocolCursors.historyBoundary["testproto"] = 100
 
 		buffer := indexer.NewIndexerBuffer()
 		err := svc.persistLedgerData(ctx, oneLedger(100, buffer), nil)
@@ -2559,14 +2395,16 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 
 		ctx, svc, _, pool := setupTest(t, []ProtocolProcessor{requiring, eventOnly})
 		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
+		setupProtocolCursors(t, ctx, pool, 99)
 		// setupProtocolCursors seeds "testproto" only; otherproto needs its own
-		// cursors for the CAS swap to succeed.
+		// cursor for the CAS swap to succeed.
 		_, err := pool.Exec(ctx,
-			`INSERT INTO ingest_store (key, value) VALUES ($1, '99'), ($2, '99')`,
-			utils.ProtocolHistoryCursorName("otherproto"), utils.ProtocolCurrentStateCursorName("otherproto"))
+			`INSERT INTO ingest_store (key, value) VALUES ($1, '99')`,
+			utils.ProtocolCurrentStateCursorName("otherproto"))
 		require.NoError(t, err)
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
+		svc.protocolCursors.historyBoundary["testproto"] = 100
+		svc.protocolCursors.historyBoundary["otherproto"] = 100
 
 		_, err = pool.Exec(ctx, `INSERT INTO protocols (id) VALUES ('testproto'), ('otherproto') ON CONFLICT (id) DO NOTHING`)
 		require.NoError(t, err)
@@ -2586,7 +2424,7 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 		processor.ingestStore = models.IngestStore
 		processor.processedLedger = 100
 		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
+		setupProtocolCursors(t, ctx, pool, 99)
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
 
 		// Inject a failing contract-id lookup over the otherwise-real models.
@@ -2606,10 +2444,10 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 		err := svc.persistLedgerData(ctx, oneLedger(100, buffer), nil)
 		require.ErrorContains(t, err, "resolving protocol contracts for ledger 100")
 
-		// The transaction rolled back: the protocol history cursor stayed at 99.
-		histCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_history_cursor")
+		// The transaction rolled back: the current-state cursor stayed at 99.
+		csCursor, err := models.IngestStore.Get(ctx, "protocol_testproto_current_state_cursor")
 		require.NoError(t, err)
-		assert.Equal(t, uint32(99), histCursor)
+		assert.Equal(t, uint32(99), csCursor)
 	})
 }
 
@@ -2894,7 +2732,7 @@ func Test_persistLedgerData_ClassificationPlan(t *testing.T) {
 		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
 		processor.ingestStore = models.IngestStore
 		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
+		setupProtocolCursors(t, ctx, pool, 99)
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
 
 		// protocol_wasms.protocol_id is an FK into protocols.
@@ -2951,7 +2789,7 @@ func Test_persistLedgerData_ClassificationPlan(t *testing.T) {
 		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
 		processor.ingestStore = models.IngestStore
 		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
+		setupProtocolCursors(t, ctx, pool, 99)
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
 
 		// protocol_wasms.protocol_id is an FK into protocols.
@@ -3012,7 +2850,7 @@ func Test_persistLedgerData_ClassificationPlan(t *testing.T) {
 		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
 		processor.ingestStore = models.IngestStore
 		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
+		setupProtocolCursors(t, ctx, pool, 99)
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
 
 		_, err := pool.Exec(ctx, `INSERT INTO protocols (id) VALUES ('testproto')`)
@@ -3416,7 +3254,7 @@ func Test_persistLedgerData_Batch(t *testing.T) {
 		ctx, svc, pool := setupTest(t, processor)
 		processor.ingestStore = svc.models.IngestStore
 		setupDBCursors(t, ctx, pool, 99, 99)
-		setupProtocolCursors(t, ctx, pool, 99, 99)
+		setupProtocolCursors(t, ctx, pool, 99)
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
 
 		// protocol_wasms.protocol_id is an FK into protocols.
