@@ -58,7 +58,7 @@ func (s *protocolCurrentStateRebuildService) Run(ctx context.Context, protocolID
 		return fmt.Errorf("validating protocols for current-state rebuild: %w", err)
 	}
 
-	locks, lockErr := acquireMigrateLocks(ctx, s.engine.db, lockScopeCurrentState, protocolIDs)
+	locks, lockErr := acquireMigrateLocks(ctx, s.engine.db, protocolIDs)
 	if lockErr != nil {
 		return fmt.Errorf("locking protocols for current-state rebuild: %w", lockErr)
 	}

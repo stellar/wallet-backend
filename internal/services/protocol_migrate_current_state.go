@@ -97,7 +97,7 @@ func NewProtocolMigrateCurrentStateService(cfg ProtocolMigrateCurrentStateConfig
 // Run performs current-state migration for the given protocol IDs, holding
 // each protocol's current-state advisory lock for the duration.
 func (s *protocolMigrateCurrentStateService) Run(ctx context.Context, protocolIDs []string) error {
-	locks, err := acquireMigrateLocks(ctx, s.engine.db, lockScopeCurrentState, dedupePreservingOrder(protocolIDs))
+	locks, err := acquireMigrateLocks(ctx, s.engine.db, dedupePreservingOrder(protocolIDs))
 	if err != nil {
 		return fmt.Errorf("locking protocols for current-state migration: %w", err)
 	}

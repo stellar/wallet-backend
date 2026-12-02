@@ -48,11 +48,11 @@ type protocolTracker struct {
 	pending uint32
 }
 
-// migrationStrategy holds the injection points that differ between
-// history and current-state migration. Plain struct with function fields
-// rather than an interface, to avoid over-abstraction.
+// migrationStrategy holds the injection points the current-state migration
+// gives the engine. Plain struct with function fields rather than an
+// interface, to avoid over-abstraction.
 type migrationStrategy struct {
-	// Label is a human-readable name for log/error messages (e.g., "history", "current state").
+	// Label is a human-readable name for log/error messages (e.g., "current state").
 	Label string
 
 	// Mode selects which staged sets processors build for this strategy.

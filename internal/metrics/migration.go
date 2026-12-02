@@ -9,8 +9,8 @@ const (
 	MigrationStatusFailed     float64 = 2
 )
 
-// MigrationMetrics holds Prometheus collectors for protocol-migrate runs
-// (current-state and history). Loop-level metrics carry no protocol_id label
+// MigrationMetrics holds Prometheus collectors for protocol-migrate
+// current-state runs. Loop-level metrics carry no protocol_id label
 // because each ledger is fetched once and shared across all protocols;
 // per-protocol metrics carry a protocol_id label.
 type MigrationMetrics struct {
