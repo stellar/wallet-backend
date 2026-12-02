@@ -21,7 +21,7 @@ Figures come from the same pubnet and testnet deployments measured in [Sizing](#
 
 | Component | Pubnet minimum | Pubnet recommended | Testnet | What drives it |
 | --- | --- | --- | --- | --- |
-| Live ingester (one per network) | 2 CPU, 12 GiB RAM | 4 CPU, 16 GiB RAM | 1 CPU, 4 GiB RAM | The first start loads the ledger-entry balances (native, trustline, liquidity pool, SAC) from the history archive checkpoint; SEP-41 balances come from `protocol-migrate current-state`. The load it peaked at 1.8 cores and 9.4 GiB on pubnet, 0.8 cores and 1.9 GiB on testnet. Steady state is 0.1 cores and 0.4 GiB |
+| Live ingester (one per network) | 2 CPU, 12 GiB RAM | 4 CPU, 16 GiB RAM | 1 CPU, 4 GiB RAM | The first start loads the ledger-entry balances (native, trustline, liquidity pool, SAC) from the history archive checkpoint; SEP-41 balances come from `data-migrate run sep41-current-state`. The load it peaked at 1.8 cores and 9.4 GiB on pubnet, 0.8 cores and 1.9 GiB on testnet. Steady state is 0.1 cores and 0.4 GiB |
 | Backfill (optional, runs alongside) | 2 CPU, 4 GiB RAM | as many CPUs as you want speed, up to the worker limit; 6 GiB RAM at the default settings | same | CPU-bound; `BACKFILL_WORKERS` defaults to one per CPU. Memory follows the `DATASTORE_BUFFER_SIZE` and `BACKFILL_DB_INSERT_BATCH_SIZE` totals, not the worker count |
 | API (per instance) | 0.5 CPU, 512 MiB RAM | 1 CPU, 1 GiB RAM, two or more instances | same | Stateless; near zero at low traffic (20 MiB resident). Scale out for throughput, not up |
 | PostgreSQL + TimescaleDB | 4 CPU, 16 GiB RAM, SSD | 8 CPU, 32 GiB RAM, SSD | 2 CPU, 4 GiB RAM, SSD | Working set of about 20 GiB on pubnet (shared buffers and the current-state tables), 1.5 GiB on testnet; CPU peaks under 1 core |
@@ -76,7 +76,7 @@ Scrape `/ingest-metrics` on the ingest port (default 8002) and `/api-metrics` on
 |---|---|
 | `latest_ingest_ledger` | Last ledger committed by live ingest. Live mode resumes at this plus one. |
 | `oldest_ingest_ledger` | Oldest ledger present. Backfill moves it down; retention moves it up through the reconcile job. |
-| `protocol_<ID>_history_cursor`, `protocol_<ID>_current_state_cursor` | Progress of protocol migrations. |
+| `protocol_<ID>_current_state_cursor` | Last ledger of a protocol's current state. A current-state migration moves it until live ingest takes it over. |
 
 A batch of ledgers (one by default) is written by a set of transactions whose cursor commit is strictly last. A SIGTERM before that commit rolls the batch back and the next start re-ingests it; a crash between the commits leaves only bulk rows above the cursor, which the next start deletes. Stopping and starting ingest is safe at any point.
 

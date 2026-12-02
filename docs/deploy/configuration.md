@@ -14,8 +14,6 @@ For operators and developers who run `wallet-backend`. Lists every flag and envi
   - [TimescaleDB policies](#timescaledb-policies)
   - [Blend price snapshots](#blend-price-snapshots)
 - [migrate](#migrate)
-- [protocol-setup](#protocol-setup)
-- [protocol-migrate](#protocol-migrate)
 - [data-migrate](#data-migrate)
 - [version](#version)
 - [Validation rules](#validation-rules)
@@ -47,16 +45,16 @@ Required options reject an empty value. A required option with a default passes 
 
 Which commands take each shared option:
 
-| Option | `serve` | `ingest` | `migrate` | `protocol-setup` | `protocol-migrate` |
+| Option | `serve` | `ingest` | `migrate` | `data-migrate run` | `data-migrate status` |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | `--database-url` | yes | yes | yes | yes | yes |
-| `--log-level` | yes | yes | | yes | yes |
-| `--network-passphrase` | yes | yes | | yes | yes |
-| `--rpc-url` | yes | yes | | yes | own version |
+| `--log-level` | yes | yes | | yes | |
+| `--network-passphrase` | yes | yes | | yes | |
+| `--rpc-url` | yes | yes | | own version | |
 | `--admin-port` | yes | yes | | | |
 | `--db-*` pool options | yes | yes | | | |
 
-`protocol-migrate` has its own `--rpc-url` with a different default and rule. See [protocol-migrate](#protocol-migrate).
+`data-migrate run` has its own `--rpc-url` with no default and a different rule. See [data-migrate](#data-migrate).
 
 ## serve
 
@@ -158,42 +156,22 @@ Applies or reverts schema migrations. `migrate up` applies all pending migration
 
 `migrate` takes no other options.
 
-## protocol-setup
-
-Fetches unclassified contract WASM bytecode over RPC and classifies it against the requested protocols. Takes `--database-url`, `--log-level`, `--network-passphrase`, and `--rpc-url` from the shared options.
-
-| Flag | Env var | Default | Required | Description |
-| --- | --- | --- | --- | --- |
-| `--protocol-id` | no env var | (none) | yes | Protocol to classify. Repeat the flag or pass a comma-separated list |
-
-## protocol-migrate
-
-Builds protocol data from ledgers. `protocol-migrate history` fills protocol history from the oldest ingested ledger to the tip. `protocol-migrate current-state` builds protocol current state from `--start-ledger` to the tip. Both take `--database-url`, `--log-level`, and `--network-passphrase` from the shared options, and every `--datastore-*` option from [Ledger source](#ledger-source) with the same env vars and defaults.
-
-| Flag | Env var | Default | Required | Description |
-| --- | --- | --- | --- | --- |
-| `--rpc-url` | `RPC_URL` | (none) | when `rpc` | Stellar RPC URL. Also used for contract metadata and the chain tip when set |
-| `--ledger-backend-type` | `LEDGER_BACKEND_TYPE` | `rpc` | no | `rpc` or `datastore`. Use `datastore` for ranges older than the RPC retention window |
-| `--get-ledgers-limit` | `GET_LEDGERS_LIMIT` | `10` | no | Ledgers per RPC request. Ignored for `datastore` |
-| `--protocol-id` | no env var | (none) | yes | Protocol to migrate. Repeat the flag or pass a comma-separated list |
-| `--window-size` | no env var | `100` | no | Ledgers per commit. `0` or `1` commits every ledger |
-| `--metrics-port` | no env var | `0` | no | Port for Prometheus `/metrics`. `0` disables it |
-| `--rebuild` | no env var | `false` | no | Delete the protocol's rows and rebuild them. Destructive: queries return partial data until the rebuild reaches the live tip |
-| `--start-ledger` | no env var | `0` | yes, `current-state` only | First ledger for `current-state`. `history` does not take it |
-
 ## data-migrate
 
-Rewrites history rows ingested before a release changed them. See [data migrations](data-migrations.md).
+Runs data migrations: dated migrations that rewrite history rows ingested before a release changed them, and the history and current state of a protocol. See [data migrations](data-migrations.md).
 
-`data-migrate run <name> [<name>...]` takes `--database-url`, `--log-level`, and `--network-passphrase` from the shared options, and every `--datastore-*` option from [Ledger source](#ledger-source) with the same env vars and defaults. It takes one or more migration names.
+`data-migrate run <name> [<name>...]` takes `--database-url`, `--log-level`, and `--network-passphrase` from the shared options, and every `--datastore-*` option from [Ledger source](#ledger-source) with the same env vars and defaults. It takes one or more migration names. `data-migrate status` lists them.
 
 | Flag | Env var | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `--rpc-url` | `RPC_URL` | (none) | when `rpc` | Stellar RPC URL |
+| `--rpc-url` | `RPC_URL` | (none) | when `rpc` | Stellar RPC URL. Also needed by the first run for a protocol, which classifies its contracts. A current-state run uses it for contract metadata and the chain tip when it is set |
 | `--ledger-backend-type` | `LEDGER_BACKEND_TYPE` | `rpc` | no | `rpc` or `datastore`. Use `datastore` for history older than the RPC retention window |
 | `--get-ledgers-limit` | `GET_LEDGERS_LIMIT` | `10` | no | Ledgers per RPC request. Ignored for `datastore` |
 | `--metrics-port` | no env var | `0` | no | Port for Prometheus `/metrics`. `0` disables it |
-| `--data-migration-workers` | `DATA_MIGRATION_WORKERS` | `1` | no | Workers that rewrite history at the same time. Each worker adds one reader on the ledger source and one writer on the database. From 1 to 10: the run's database pool has 12 connections, one per worker plus two the run holds |
+| `--data-migration-workers` | `DATA_MIGRATION_WORKERS` | `1` | no | Workers that rewrite history at the same time. Each worker adds one reader on the ledger source and one writer on the database. From 1 to 10: the run's database pool has 12 connections, one per worker plus two the run holds. Not used by `<protocol>-current-state` names |
+| `--redo` | no env var | `false` | no | Write the named protocol migrations again, also when they are done. For `<protocol>-history`, every ledger ingested so far. For `<protocol>-current-state`, delete the protocol's current-state rows and build them again from `--start-ledger`. Rejected for dated migrations |
+| `--start-ledger` | no env var | `0` | for `<protocol>-current-state` | Ledger to build a protocol's current state from. Not used by other names |
+| `--window-size` | no env var | `100` | no | Ledgers a current-state run commits together. `0` or `1` commits every ledger. Only for `<protocol>-current-state` names |
 
 `data-migrate status` takes only `--database-url`.
 
@@ -218,12 +196,10 @@ Each command checks these at startup and exits with the quoted error.
 - **Pool too small for live mode.** `ingest` in live mode fails with `db-max-conns is <n>, below the 7 connections live persist requires`.
 - **Unknown backend in ingest.** `ingest` fails with `invalid ledger-backend-type '<value>', must be 'rpc' or 'datastore'`.
 - **Datastore without bucket in ingest.** `ingest` fails with `--datastore-bucket-path (DATASTORE_BUCKET_PATH) is required when --ledger-backend-type=datastore`.
-- **No protocol given.** `protocol-setup` and `protocol-migrate` fail with `at least one --protocol-id is required`.
-- **RPC backend without URL.** `protocol-migrate` fails with `--rpc-url is required when --ledger-backend-type=rpc`.
-- **Datastore without bucket in protocol-migrate.** `protocol-migrate` fails with `--datastore-bucket-path is required when --ledger-backend-type=datastore`.
-- **Unknown backend in protocol-migrate.** `protocol-migrate` fails with `invalid --ledger-backend-type "<value>", must be 'rpc' or 'datastore'`.
-- **Missing start ledger.** `protocol-migrate current-state` fails with `--start-ledger is required and must be > 0`.
-- **Backend checks in data-migrate.** `data-migrate run` fails with the same three backend errors as `protocol-migrate`: `--rpc-url is required when --ledger-backend-type=rpc`, `--datastore-bucket-path is required when --ledger-backend-type=datastore`, and `invalid --ledger-backend-type "<value>", must be 'rpc' or 'datastore'`.
+- **Backend checks in data-migrate.** `data-migrate run` fails with `--rpc-url is required when --ledger-backend-type=rpc`, `--datastore-bucket-path is required when --ledger-backend-type=datastore`, or `invalid --ledger-backend-type "<value>", must be 'rpc' or 'datastore'`.
+- **Missing start ledger.** `data-migrate run` with a `<protocol>-current-state` name fails with `--start-ledger is required for <names> and must be above 0`.
+- **Current state with other names.** `data-migrate run` fails with `a protocol's current state runs on its own: run <names> in one command and <names> in another (the two can run at the same time)`.
+- **Classification without RPC.** The first `data-migrate run` for a protocol fails with `classifying the contracts of <ID> reads WASM bytecode over RPC: --rpc-url is not set`.
 - **Workers out of range.** `data-migrate run` fails with `--data-migration-workers must be at least 1, got <value>` or `--data-migration-workers must be at most 10: the run's database pool has 12 connections, one per worker plus 2 the run holds, got <value>`.
 - **Unknown data migration.** `data-migrate run` fails with `unknown data migration "<name>", known: <names>`.
 - **Bad duration.** The `--db-max-conn-*` and `--datastore-retry-wait` options fail with `<name> cannot be empty` or `couldn't parse duration in <name>: <cause>`.
@@ -249,9 +225,8 @@ Each command checks these at startup and exits with the quoted error.
 | `cmd/serve.go` | `serve` options |
 | `cmd/ingest.go` | `ingest` options and mode, range, and backend checks |
 | `cmd/migrate.go` | `migrate up` and `migrate down` |
-| `cmd/protocol_setup.go` | `protocol-setup` options and the protocol ID check |
-| `cmd/protocol_migrate.go` | `protocol-migrate` options and backend checks |
 | `cmd/data_migrate.go` | `data-migrate` options and backend checks |
+| `cmd/data_migrate_protocols.go` | Name checks for `data-migrate run` |
 | `cmd/version.go` | `version` output |
 | `cmd/utils/custom_set_value.go` | Parsing for log level, durations, and auth keys |
 | `internal/ingest/timescaledb.go` | How live ingest applies the TimescaleDB policy options |
