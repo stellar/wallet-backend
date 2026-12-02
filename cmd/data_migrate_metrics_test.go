@@ -28,5 +28,5 @@ func TestMigrationMetricsHandler(t *testing.T) {
 
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
-	assert.Contains(t, string(body), "wallet_migration_ledgers_total")
+	assert.Contains(t, string(body), "wallet_data_migration_current_state_ledgers_total")
 }
