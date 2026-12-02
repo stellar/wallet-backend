@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
 	"github.com/stellar/go-stellar-sdk/support/log"
 	"golang.org/x/sync/errgroup"
@@ -26,8 +27,8 @@ var (
 	sliceLedgers uint32 = 10_000
 	flushLedgers uint32 = 1_000
 	retryWait           = 10 * time.Second
-	// reindexWait is how long the last recompressed chunks wait for their index rebuild.
-	reindexWait = 30 * time.Second
+	// ReindexWait is how long the last recompressed chunks wait for their index rebuild.
+	ReindexWait = 30 * time.Second
 )
 
 // writeSettings are set on every transaction a migration's Apply writes in.
@@ -39,6 +40,9 @@ var writeSettings = []string{
 	// chunks with, so it targets every chunk of the hypertable.
 	"SET LOCAL plan_cache_mode = force_custom_plan",
 }
+
+// boundaryPoll is how often a run looks for the boundary ledger it is waiting for.
+var boundaryPoll = time.Second
 
 // ConnsBesidesWorkers is how many pool connections a run holds at once besides one writer
 // per worker: the advisory-lock session, held for the whole run, and the recompressor. The
@@ -55,6 +59,49 @@ func lockID() int {
 	h := fnv.New64a()
 	h.Write([]byte("wallet-backend-data-migrate"))
 	return int(h.Sum64())
+}
+
+// ErrLocked means another process holds the lock that every writer of old history takes.
+var ErrLocked = errors.New("another data migration or a backfill is running")
+
+// AcquireLock takes the lock that every process writing rows of already-ingested ledgers
+// holds while it writes: a data migration run and a backfill. Only one of them runs at a
+// time, so two processes never write the same compressed chunk in separate transactions.
+// It returns ErrLocked when another process has the lock. The lock lives as long as its
+// connection's session, which unlock closes.
+func AcquireLock(ctx context.Context, pool *pgxpool.Pool) (unlock func(), err error) {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("acquiring the lock connection: %w", err)
+	}
+	unlock = func() {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if closeErr := conn.Hijack().Close(closeCtx); closeErr != nil {
+			log.Ctx(ctx).Warnf("closing the data migration lock connection: %v", closeErr)
+		}
+	}
+	locked, err := db.AcquireAdvisoryLock(ctx, conn, lockID())
+	if err != nil {
+		unlock()
+		return nil, fmt.Errorf("acquiring the data migration lock: %w", err)
+	}
+	if !locked {
+		unlock()
+		return nil, ErrLocked
+	}
+	return unlock, nil
+}
+
+// PrepareWriteTx sets what a transaction needs before it writes rows of already-ingested
+// ledgers, which can be in compressed chunks (see writeSettings).
+func PrepareWriteTx(ctx context.Context, dbTx pgx.Tx) error {
+	for _, setting := range writeSettings {
+		if _, err := dbTx.Exec(ctx, setting); err != nil {
+			return fmt.Errorf("%s: %w", setting, err)
+		}
+	}
+	return nil
 }
 
 // Runner walks one or more migrations over the ledgers below their boundaries.
@@ -79,6 +126,9 @@ type Runner struct {
 	// reads and writes its own part of the slice, so the load on the ledger source and
 	// on the database grows with it.
 	Workers int
+	// Redo writes the named migrations again for every ledger ingested so far, also the
+	// ones that are done. Only migrations that are turned on by running them can be redone.
+	Redo bool
 }
 
 // Run walks the named migrations to completion in one walk, so each ledger is read once
@@ -99,36 +149,39 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 		migrations = append(migrations, migration)
 	}
 
-	// One data migration at a time, whatever its name. The lock lives as long as this
-	// connection's session, which is closed on return.
-	conn, err := r.Models.DB.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquiring the lock connection: %w", err)
-	}
-	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if closeErr := conn.Hijack().Close(closeCtx); closeErr != nil {
-			log.Ctx(ctx).Warnf("closing the data migration lock connection: %v", closeErr)
+	// Every request is recorded before the run waits for any boundary, so the live
+	// ingester sets them all at its next look and the run waits once.
+	for _, migration := range migrations {
+		onRequest := IsOnRequest(migration.Name())
+		if r.Redo && !onRequest {
+			return fmt.Errorf("data migration %s cannot be redone: a correction to it is a new data migration", migration.Name())
 		}
-	}()
-	locked, err := db.AcquireAdvisoryLock(ctx, conn, lockID())
+		if onRequest {
+			if err := r.request(ctx, migration); err != nil {
+				return err
+			}
+		}
+	}
+	for _, migration := range migrations {
+		if IsOnRequest(migration.Name()) {
+			if err := r.waitForBoundary(ctx, migration.Name()); err != nil {
+				return err
+			}
+		}
+	}
+
+	unlock, err := AcquireLock(ctx, r.Models.DB)
 	if err != nil {
-		return fmt.Errorf("acquiring the data migration lock: %w", err)
+		return err
 	}
-	if !locked {
-		return errors.New("another data migration is running")
-	}
+	defer unlock()
 
 	var targets []*target
 	for _, migration := range migrations {
 		name := migration.Name()
-		row, getErr := r.Models.DataMigrations.Get(ctx, name)
-		if getErr != nil {
-			return fmt.Errorf("loading the row of %s: %w", name, getErr)
-		}
-		if row == nil {
-			return fmt.Errorf("%s: %w", name, errNotRecorded)
+		row, loadErr := r.loadRow(ctx, migration)
+		if loadErr != nil {
+			return loadErr
 		}
 		if row.Status == data.DataMigrationDone {
 			log.Ctx(ctx).Infof("data migration %s is already done", name)
@@ -152,6 +205,77 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 		return err
 	}
 	return nil
+}
+
+// request checks the condition of a migration that is turned on by running it and
+// records the request for it if the migration has no row. It runs before the lock is
+// taken.
+func (r *Runner) request(ctx context.Context, migration Migration) error {
+	name := migration.Name()
+	if preparer, ok := migration.(Preparer); ok {
+		if err := preparer.Prepare(ctx, r.Deps); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	if err := r.Models.DataMigrations.Request(ctx, name); err != nil {
+		return fmt.Errorf("requesting %s: %w", name, err)
+	}
+	return nil
+}
+
+// waitForBoundary waits until the live ingester has set the boundary ledger of a
+// requested migration. It runs before the lock is taken, so a run that is waiting keeps
+// no backfill and no other run out.
+func (r *Runner) waitForBoundary(ctx context.Context, name string) error {
+	waited := false
+	for {
+		row, err := r.Models.DataMigrations.Get(ctx, name)
+		if err != nil {
+			return fmt.Errorf("loading the row of %s: %w", name, err)
+		}
+		if row != nil && row.BoundaryLedger > 0 {
+			return nil
+		}
+		if !waited {
+			log.Ctx(ctx).Infof("data migration %s: waiting for the live ingester to set its boundary ledger (it does so when it starts and after each batch of ledgers it writes)", name)
+			waited = true
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for the boundary ledger of %s: %w", name, ctx.Err())
+		case <-time.After(boundaryPoll):
+		}
+	}
+}
+
+// loadRow returns the migration's row, ready to walk from. A dated migration must have
+// been recorded by the live ingester. A migration that is turned on by running it has its
+// row and boundary by the time the lock is taken; with Redo its cursor is put above the latest
+// ingested ledger first.
+func (r *Runner) loadRow(ctx context.Context, migration Migration) (*data.DataMigration, error) {
+	name := migration.Name()
+	row, err := r.Models.DataMigrations.Get(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("loading the row of %s: %w", name, err)
+	}
+	if row == nil {
+		return nil, fmt.Errorf("%s: %w", name, errNotRecorded)
+	}
+	if !r.Redo {
+		return row, nil
+	}
+	// A redo also rewrites the ledgers live ingestion wrote from the boundary on: every
+	// ledger ingested so far. Live ingestion goes on writing the ledgers after them.
+	latest, err := r.Models.IngestStore.Get(ctx, data.LatestLedgerCursorName)
+	if err != nil {
+		return nil, fmt.Errorf("reading latest ingested ledger: %w", err)
+	}
+	from := max(row.BoundaryLedger, latest+1)
+	if err = r.Models.DataMigrations.Restart(ctx, name, from); err != nil {
+		return nil, fmt.Errorf("restarting %s: %w", name, err)
+	}
+	row.Status, row.CursorLedger = data.DataMigrationPending, from
+	return row, nil
 }
 
 // target is one migration of a run and the cursor it has reached. A ledger is rewritten
@@ -325,7 +449,7 @@ func (r *Runner) startRecompressor(ctx context.Context) *recompressor {
 			case <-ctx.Done():
 				rc.err = ctx.Err()
 				return
-			case <-time.After(reindexWait):
+			case <-time.After(ReindexWait):
 			}
 			r.reindex(ctx, previous)
 		}
@@ -426,10 +550,8 @@ func (r *Runner) rewriteSlice(ctx context.Context, targets []*target, lo, hi uin
 			return nil
 		}
 		return db.RunInTransaction(ctx, r.Models.DB, func(dbTx pgx.Tx) error {
-			for _, setting := range writeSettings {
-				if _, err := dbTx.Exec(ctx, setting); err != nil {
-					return fmt.Errorf("%s: %w", setting, err)
-				}
+			if err := PrepareWriteTx(ctx, dbTx); err != nil {
+				return err
 			}
 			// Workers write different ledgers, but ledgers of one day share a chunk.
 			if err := data.LockChunksForWrite(ctx, dbTx, tables, from, to); err != nil {
