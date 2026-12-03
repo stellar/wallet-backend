@@ -167,8 +167,9 @@ func TestRunner_ResumeRecompressesChunksACancelledRunPassed(t *testing.T) {
 	f := newRunnerFixture(t, ctx)
 	f.compressDay2(t, ctx)
 
-	// A ROW SHARE lock lets the walk update the day-2 chunk but holds its recompression.
-	release := f.holdLock(t, ctx, `LOCK TABLE `+f.chunkName(t, ctx, f.day2)+` IN ROW SHARE MODE`)
+	// A SHARE UPDATE EXCLUSIVE lock lets the walk update the day-2 chunk but holds its
+	// recompression on every supported TimescaleDB version.
+	release := f.holdLock(t, ctx, `LOCK TABLE `+f.chunkName(t, ctx, f.day2)+` IN SHARE UPDATE EXCLUSIVE MODE`)
 
 	// The walk hands the day-2 chunk over after slice [104, 107]. Cancel once its
 	// recompression waits on the lock, as slice [100, 103] starts (factory call 4).
@@ -307,7 +308,7 @@ func TestRunner_RecompressionFailureStopsTheRun(t *testing.T) {
 	f.compressDay2(t, ctx)
 
 	// The day-2 chunk's recompression waits on this lock until the test cancels it.
-	release := f.holdLock(t, ctx, `LOCK TABLE `+f.chunkName(t, ctx, f.day2)+` IN ROW SHARE MODE`)
+	release := f.holdLock(t, ctx, `LOCK TABLE `+f.chunkName(t, ctx, f.day2)+` IN SHARE UPDATE EXCLUSIVE MODE`)
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cancelled := make(chan bool, 1)
