@@ -275,8 +275,16 @@ type SimulatedBalanceAuthorizationChange struct {
 	Flags           []TrustlineFlag `json:"balanceAuthFlags,omitempty"`
 }
 
+// SimulatedUnknownChange is a state change of a type this client version does
+// not know. It holds the base fields and the server's type name.
+type SimulatedUnknownChange struct {
+	BaseSimulatedStateChangeFields
+	TypeName string `json:"__typename"`
+}
+
 // UnmarshalSimulatedStateChangeNode unmarshals a JSON simulated state change
-// into its concrete type, chosen by the __typename field.
+// into its concrete type, chosen by the __typename field. A type this client
+// does not know decodes as a SimulatedUnknownChange.
 func UnmarshalSimulatedStateChangeNode(data []byte) (SimulatedStateChangeNode, error) {
 	var wrapper stateChangeNodeWrapper
 	if err := json.Unmarshal(data, &wrapper); err != nil {
@@ -322,8 +330,10 @@ func UnmarshalSimulatedStateChangeNode(data []byte) (SimulatedStateChangeNode, e
 		return unmarshalSimulatedStateChange[SimulatedTrustlineRemovedChange](data)
 	case "SimulatedBalanceAuthorizationChange":
 		return unmarshalSimulatedStateChange[SimulatedBalanceAuthorizationChange](data)
+	case "":
+		return nil, fmt.Errorf("simulated state change has no __typename")
 	default:
-		return nil, fmt.Errorf("unknown simulated state change type: %s", wrapper.TypeName)
+		return unmarshalSimulatedStateChange[SimulatedUnknownChange](data)
 	}
 }
 
@@ -337,4 +347,115 @@ func unmarshalSimulatedStateChange[SC any](data []byte) (SimulatedStateChangeNod
 		return nil, fmt.Errorf("%T does not implement SimulatedStateChangeNode", sc)
 	}
 	return node, nil
+}
+
+// The MarshalJSON methods below write __typename, so a marshaled state change
+// decodes back into its concrete type.
+
+// marshalWithTypeName marshals v, a JSON object, with a leading __typename.
+func marshalWithTypeName(typeName string, v any) ([]byte, error) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("marshaling %s: %w", typeName, err)
+	}
+	prefix := fmt.Sprintf(`{"__typename":%q`, typeName)
+	if len(data) <= 2 {
+		return []byte(prefix + "}"), nil
+	}
+	return append([]byte(prefix+","), data[1:]...), nil
+}
+
+func (c SimulatedBalanceChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedBalanceChange
+	return marshalWithTypeName("SimulatedBalanceChange", plain(c))
+}
+
+func (c SimulatedAccountCreatedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedAccountCreatedChange
+	return marshalWithTypeName("SimulatedAccountCreatedChange", plain(c))
+}
+
+func (c SimulatedAccountMergedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedAccountMergedChange
+	return marshalWithTypeName("SimulatedAccountMergedChange", plain(c))
+}
+
+func (c SimulatedSignerAddedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedSignerAddedChange
+	return marshalWithTypeName("SimulatedSignerAddedChange", plain(c))
+}
+
+func (c SimulatedSignerUpdatedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedSignerUpdatedChange
+	return marshalWithTypeName("SimulatedSignerUpdatedChange", plain(c))
+}
+
+func (c SimulatedSignerRemovedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedSignerRemovedChange
+	return marshalWithTypeName("SimulatedSignerRemovedChange", plain(c))
+}
+
+func (c SimulatedThresholdChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedThresholdChange
+	return marshalWithTypeName("SimulatedThresholdChange", plain(c))
+}
+
+func (c SimulatedAccountFlagsChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedAccountFlagsChange
+	return marshalWithTypeName("SimulatedAccountFlagsChange", plain(c))
+}
+
+func (c SimulatedHomeDomainSetChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedHomeDomainSetChange
+	return marshalWithTypeName("SimulatedHomeDomainSetChange", plain(c))
+}
+
+func (c SimulatedHomeDomainUpdatedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedHomeDomainUpdatedChange
+	return marshalWithTypeName("SimulatedHomeDomainUpdatedChange", plain(c))
+}
+
+func (c SimulatedHomeDomainClearedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedHomeDomainClearedChange
+	return marshalWithTypeName("SimulatedHomeDomainClearedChange", plain(c))
+}
+
+func (c SimulatedDataEntryAddedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedDataEntryAddedChange
+	return marshalWithTypeName("SimulatedDataEntryAddedChange", plain(c))
+}
+
+func (c SimulatedDataEntryUpdatedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedDataEntryUpdatedChange
+	return marshalWithTypeName("SimulatedDataEntryUpdatedChange", plain(c))
+}
+
+func (c SimulatedDataEntryRemovedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedDataEntryRemovedChange
+	return marshalWithTypeName("SimulatedDataEntryRemovedChange", plain(c))
+}
+
+func (c SimulatedAllowanceChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedAllowanceChange
+	return marshalWithTypeName("SimulatedAllowanceChange", plain(c))
+}
+
+func (c SimulatedTrustlineAddedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedTrustlineAddedChange
+	return marshalWithTypeName("SimulatedTrustlineAddedChange", plain(c))
+}
+
+func (c SimulatedTrustlineUpdatedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedTrustlineUpdatedChange
+	return marshalWithTypeName("SimulatedTrustlineUpdatedChange", plain(c))
+}
+
+func (c SimulatedTrustlineRemovedChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedTrustlineRemovedChange
+	return marshalWithTypeName("SimulatedTrustlineRemovedChange", plain(c))
+}
+
+func (c SimulatedBalanceAuthorizationChange) MarshalJSON() ([]byte, error) {
+	type plain SimulatedBalanceAuthorizationChange
+	return marshalWithTypeName("SimulatedBalanceAuthorizationChange", plain(c))
 }

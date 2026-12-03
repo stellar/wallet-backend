@@ -107,12 +107,16 @@ func TestSimulateStateChanges(t *testing.T) {
 		assert.Nil(t, result)
 	})
 
-	t.Run("rejects an unknown state change type", func(t *testing.T) {
-		srv := graphqlServer(t, `{"simulateStateChanges":{"latestLedger":1,"stateChanges":[{"__typename":"SimulatedFutureChange"}],"tokens":[],"authEntries":[]}}`)
+	t.Run("returns a state change of an unknown type as SimulatedUnknownChange", func(t *testing.T) {
+		srv := graphqlServer(t, `{"simulateStateChanges":{"latestLedger":1,"stateChanges":[{"__typename":"SimulatedFutureChange","category":"BALANCE","reason":"DEBIT","accountAddress":"GACCOUNT","operationIndex":0}],"tokens":[],"authEntries":[]}}`)
 		defer srv.Close()
 
-		_, err := NewClient(srv.URL, nil).SimulateStateChanges(ctx, "AAAA")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "unknown simulated state change type: SimulatedFutureChange")
+		result, err := NewClient(srv.URL, nil).SimulateStateChanges(ctx, "AAAA")
+		require.NoError(t, err)
+		require.Len(t, result.StateChanges, 1)
+		unknown, ok := result.StateChanges[0].(*types.SimulatedUnknownChange)
+		require.True(t, ok, "expected *SimulatedUnknownChange, got %T", result.StateChanges[0])
+		assert.Equal(t, "SimulatedFutureChange", unknown.TypeName)
+		assert.Equal(t, "GACCOUNT", unknown.GetAccountAddress())
 	})
 }

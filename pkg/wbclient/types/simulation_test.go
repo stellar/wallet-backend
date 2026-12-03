@@ -97,9 +97,77 @@ func Test_UnmarshalSimulatedStateChangeNode_VariantFields(t *testing.T) {
 }
 
 func Test_UnmarshalSimulatedStateChangeNode_UnknownTypename(t *testing.T) {
-	_, err := UnmarshalSimulatedStateChangeNode([]byte(`{"__typename": "NotAStateChange"}`))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unknown simulated state change type: NotAStateChange")
+	node, err := UnmarshalSimulatedStateChangeNode([]byte(`{
+		"__typename": "SimulatedFutureChange",
+		"category": "BALANCE",
+		"reason": "DEBIT",
+		"accountAddress": "GACCOUNT",
+		"operationIndex": 1,
+		"futureField": "x"
+	}`))
+	require.NoError(t, err)
+	unknown, ok := node.(*SimulatedUnknownChange)
+	require.True(t, ok, "expected *SimulatedUnknownChange, got %T", node)
+	assert.Equal(t, "SimulatedFutureChange", unknown.TypeName)
+	assert.Equal(t, StateChangeCategoryBalance, unknown.GetCategory())
+	assert.Equal(t, "GACCOUNT", unknown.GetAccountAddress())
+	require.NotNil(t, unknown.GetOperationIndex())
+	assert.Equal(t, int32(1), *unknown.GetOperationIndex())
+}
+
+func Test_UnmarshalSimulatedStateChangeNode_MissingTypename(t *testing.T) {
+	for _, data := range []string{`{"category": "BALANCE"}`, `{"__typename": ""}`} {
+		_, err := UnmarshalSimulatedStateChangeNode([]byte(data))
+		require.Error(t, err, data)
+		assert.Contains(t, err.Error(), "no __typename")
+	}
+}
+
+// Test_SimulatedStateChanges_RoundTrip marshals a result holding one state
+// change of every type and checks it decodes back to the same value.
+func Test_SimulatedStateChanges_RoundTrip(t *testing.T) {
+	opIndex := int32(3)
+	base := BaseSimulatedStateChangeFields{Category: StateChangeCategoryBalance, Reason: StateChangeReasonDebit, AccountAddress: "GACCOUNT", OperationIndex: &opIndex}
+	tokenID, muxedID := "CTOKEN", "7"
+	want := SimulatedStateChanges{
+		LatestLedger: 9,
+		StateChanges: []SimulatedStateChangeNode{
+			&SimulatedBalanceChange{BaseSimulatedStateChangeFields: base, TokenID: tokenID, Amount: "5", ToMuxedID: &muxedID},
+			&SimulatedAccountCreatedChange{BaseSimulatedStateChangeFields: base, CreatorAddress: "GCREATOR"},
+			&SimulatedAccountMergedChange{BaseSimulatedStateChangeFields: base, DestinationAddress: "GDEST"},
+			&SimulatedSignerAddedChange{BaseSimulatedStateChangeFields: base, SignerAddress: "GSIGNER", NewWeight: 1},
+			&SimulatedSignerUpdatedChange{BaseSimulatedStateChangeFields: base, SignerAddress: "GSIGNER", OldWeight: 1, NewWeight: 2},
+			&SimulatedSignerRemovedChange{BaseSimulatedStateChangeFields: base, SignerAddress: "GSIGNER", OldWeight: 2},
+			&SimulatedThresholdChange{BaseSimulatedStateChangeFields: base, Threshold: "LOW", OldThreshold: 1, NewThreshold: 2},
+			&SimulatedAccountFlagsChange{BaseSimulatedStateChangeFields: base, Flags: []AccountFlag{"AUTH_REQUIRED"}},
+			&SimulatedHomeDomainSetChange{BaseSimulatedStateChangeFields: base, HomeDomain: "a.example"},
+			&SimulatedHomeDomainUpdatedChange{BaseSimulatedStateChangeFields: base, OldHomeDomain: "a.example", NewHomeDomain: "b.example"},
+			&SimulatedHomeDomainClearedChange{BaseSimulatedStateChangeFields: base, OldHomeDomain: "b.example"},
+			&SimulatedDataEntryAddedChange{BaseSimulatedStateChangeFields: base, Name: "k", Value: "v"},
+			&SimulatedDataEntryUpdatedChange{BaseSimulatedStateChangeFields: base, Name: "k", OldValue: "v", NewValue: "w"},
+			&SimulatedDataEntryRemovedChange{BaseSimulatedStateChangeFields: base, Name: "k", OldValue: "w"},
+			&SimulatedAllowanceChange{BaseSimulatedStateChangeFields: base, TokenID: tokenID, Spender: "GSPENDER", Amount: "5", ExpirationLedger: 99},
+			&SimulatedTrustlineAddedChange{BaseSimulatedStateChangeFields: base, TokenID: &tokenID, Limit: "10"},
+			&SimulatedTrustlineUpdatedChange{BaseSimulatedStateChangeFields: base, TokenID: &tokenID, OldLimit: "10", NewLimit: "20"},
+			&SimulatedTrustlineRemovedChange{BaseSimulatedStateChangeFields: base, TokenID: &tokenID},
+			&SimulatedBalanceAuthorizationChange{BaseSimulatedStateChangeFields: base, TokenID: &tokenID, Flags: []TrustlineFlag{"AUTHORIZED"}},
+			&SimulatedUnknownChange{BaseSimulatedStateChangeFields: base, TypeName: "SimulatedFutureChange"},
+		},
+		Tokens:      []SimulatedTokenMetadata{{TokenID: tokenID, Decimals: 7}},
+		AuthEntries: []string{"AAAA"},
+	}
+	// Every type the decoder knows, plus the unknown one, is covered above.
+	seen := map[reflect.Type]bool{}
+	for _, node := range want.StateChanges {
+		seen[reflect.TypeOf(node)] = true
+	}
+	assert.Len(t, seen, 20)
+
+	data, err := json.Marshal(want)
+	require.NoError(t, err)
+	var got SimulatedStateChanges
+	require.NoError(t, json.Unmarshal(data, &got))
+	assert.Equal(t, want, got)
 }
 
 func Test_SimulatedStateChanges_UnmarshalJSON(t *testing.T) {
