@@ -139,22 +139,39 @@ func (m *ReserveModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, rows []Rese
 
 	// Rows that share an index or an asset within one pool cannot all be
 	// stored, and the batch carries no order to pick a winner by, so none of
-	// them is written.
+	// them is written. The counts key on the stored bytes, since more than
+	// one address string can reduce to the same key.
+	poolKeys := make([][]byte, len(rows))
+	assetKeys := make([][]byte, len(rows))
 	indexCount := make(map[poolIndexKey]int, len(rows))
 	assetCount := make(map[poolAssetKey]int, len(rows))
-	for _, r := range rows {
-		indexCount[poolIndexKey{Pool: string(r.PoolContractID), Index: r.ReserveIndex}]++
-		assetCount[poolAssetKey{Pool: string(r.PoolContractID), Asset: string(r.AssetContractID)}]++
+	for i, r := range rows {
+		poolBytes, err := addressToBytes(string(r.PoolContractID))
+		if err != nil {
+			return fmt.Errorf("converting pool address for reserve upsert: %w", err)
+		}
+		assetBytes, err := addressToBytes(string(r.AssetContractID))
+		if err != nil {
+			return fmt.Errorf("converting asset address for reserve upsert: %w", err)
+		}
+		poolKeys[i] = poolBytes
+		assetKeys[i] = assetBytes
+		indexCount[poolIndexKey{Pool: string(poolBytes), Index: r.ReserveIndex}]++
+		assetCount[poolAssetKey{Pool: string(poolBytes), Asset: string(assetBytes)}]++
 	}
 	kept := make([]Reserve, 0, len(rows))
+	pools := make([][]byte, 0, len(rows))
+	assets := make([][]byte, 0, len(rows))
 	var skipped []Reserve
-	for _, r := range rows {
-		if indexCount[poolIndexKey{Pool: string(r.PoolContractID), Index: r.ReserveIndex}] > 1 ||
-			assetCount[poolAssetKey{Pool: string(r.PoolContractID), Asset: string(r.AssetContractID)}] > 1 {
+	for i, r := range rows {
+		if indexCount[poolIndexKey{Pool: string(poolKeys[i]), Index: r.ReserveIndex}] > 1 ||
+			assetCount[poolAssetKey{Pool: string(poolKeys[i]), Asset: string(assetKeys[i])}] > 1 {
 			skipped = append(skipped, r)
 			continue
 		}
 		kept = append(kept, r)
+		pools = append(pools, poolKeys[i])
+		assets = append(assets, assetKeys[i])
 	}
 	rows = kept
 	if len(rows) == 0 {
@@ -162,9 +179,7 @@ func (m *ReserveModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, rows []Rese
 		return nil
 	}
 
-	pools := make([][]byte, len(rows))
 	indexes := make([]int32, len(rows))
-	assets := make([][]byte, len(rows))
 	bRates := make([]string, len(rows))
 	dRates := make([]string, len(rows))
 	bSupplies := make([]string, len(rows))
@@ -186,17 +201,7 @@ func (m *ReserveModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, rows []Rese
 	enableds := make([]bool, len(rows))
 	ledgers := make([]int32, len(rows))
 	for i, r := range rows {
-		poolBytes, err := addressToBytes(string(r.PoolContractID))
-		if err != nil {
-			return fmt.Errorf("converting pool address for reserve upsert: %w", err)
-		}
-		assetBytes, err := addressToBytes(string(r.AssetContractID))
-		if err != nil {
-			return fmt.Errorf("converting asset address for reserve upsert: %w", err)
-		}
-		pools[i] = poolBytes
 		indexes[i] = r.ReserveIndex
-		assets[i] = assetBytes
 		bRates[i] = r.BRate
 		dRates[i] = r.DRate
 		bSupplies[i] = r.BSupply

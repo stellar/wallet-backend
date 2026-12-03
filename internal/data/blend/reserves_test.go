@@ -5,12 +5,14 @@ package blend_test
 
 import (
 	"context"
+	"crypto/rand"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/support/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -230,6 +232,24 @@ func TestReserveModel_BatchUpsert_ConflictingReserveIdentity(t *testing.T) {
 		upsert(t,
 			fullReserve(poolAddr, assetA, 0, 10),
 			fullReserve(poolAddr, assetA, 1, 10),
+		)
+
+		assert.Empty(t, reserveSlots(t, ctx, pool, poolAddr))
+	})
+
+	t.Run("two address forms of one asset in one batch are both skipped", func(t *testing.T) {
+		poolAddr := keypair.MustRandom().Address()
+		key := make([]byte, 32)
+		_, err := rand.Read(key)
+		require.NoError(t, err)
+		contractForm, err := strkey.Encode(strkey.VersionByteContract, key)
+		require.NoError(t, err)
+		muxedForm, err := strkey.Encode(strkey.VersionByteMuxedContract, append(key, 0, 0, 0, 0, 0, 0, 0, 7))
+		require.NoError(t, err)
+
+		upsert(t,
+			fullReserve(poolAddr, contractForm, 0, 10),
+			fullReserve(poolAddr, muxedForm, 1, 10),
 		)
 
 		assert.Empty(t, reserveSlots(t, ctx, pool, poolAddr))
