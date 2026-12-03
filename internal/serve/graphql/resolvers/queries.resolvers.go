@@ -101,10 +101,15 @@ func (r *queryResolver) SimulateStateChanges(ctx context.Context, transactionXdr
 	if err != nil {
 		return nil, fmt.Errorf("resolving simulated token metadata: %w", err)
 	}
+	authEntries, err := encodeSimulatedAuthEntries(result.AuthEntries)
+	if err != nil {
+		return nil, fmt.Errorf("encoding simulated auth entries: %w", err)
+	}
 	return &graphql1.SimulatedStateChanges{
 		LatestLedger: result.LatestLedger,
 		StateChanges: stateChanges,
 		Tokens:       tokens,
+		AuthEntries:  authEntries,
 	}, nil
 }
 

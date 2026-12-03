@@ -14,6 +14,12 @@ type SimulatedStateChanges {
   so its display data is unavailable.
   """
   tokens:                     [SimulatedTokenMetadata!]!
+  """
+  Authorization entries RPC simulation reported for a contract call, each as
+  base64 SorobanAuthorizationEntry XDR. For a call sent without auth these are
+  the entries it would need. Empty for classic transactions.
+  """
+  authEntries:                [String!]!
 }
 
 """
