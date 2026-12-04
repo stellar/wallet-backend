@@ -410,12 +410,30 @@ func (r *Runner) runSlice(ctx context.Context, targets []*target, lo, hi uint32)
 // A batch is written for every target in one transaction, so a target whose write fails
 // rolls the batch back for all of them.
 func (r *Runner) rewriteSlice(ctx context.Context, targets []*target, lo, hi uint32) (time.Time, error) {
-	apply := func(rows [][]any) error {
+	apply := func(rows [][]any, from, to time.Time) error {
+		var tables []string
+		for i, t := range targets {
+			if len(rows[i]) == 0 {
+				continue
+			}
+			for _, table := range t.Tables() {
+				if !slices.Contains(tables, table) {
+					tables = append(tables, table)
+				}
+			}
+		}
+		if len(tables) == 0 {
+			return nil
+		}
 		return db.RunInTransaction(ctx, r.Models.DB, func(dbTx pgx.Tx) error {
 			for _, setting := range writeSettings {
 				if _, err := dbTx.Exec(ctx, setting); err != nil {
 					return fmt.Errorf("%s: %w", setting, err)
 				}
+			}
+			// Workers write different ledgers, but ledgers of one day share a chunk.
+			if err := data.LockChunksForWrite(ctx, dbTx, tables, from, to); err != nil {
+				return fmt.Errorf("locking the chunks to write: %w", err)
 			}
 			for i, t := range targets {
 				if len(rows[i]) == 0 {
@@ -490,7 +508,7 @@ func (r *Runner) checkSource(ctx context.Context, seq uint32) error {
 // extracted. flush calls never overlap each other, so the database still sees one
 // writer. At most three batches are in memory: one being written, one waiting, one
 // being read.
-func (r *Runner) readLedgers(ctx context.Context, targets []*target, lo, hi uint32, flush func(rows [][]any) error) (time.Time, error) {
+func (r *Runner) readLedgers(ctx context.Context, targets []*target, lo, hi uint32, flush func(rows [][]any, from, to time.Time) error) (time.Time, error) {
 	backend, err := r.BackendFactory(ctx)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("creating ledger backend: %w", err)
@@ -501,8 +519,10 @@ func (r *Runner) readLedgers(ctx context.Context, targets []*target, lo, hi uint
 	}
 
 	type batch struct {
-		rows     [][]any // indexed like targets
-		from, to uint32
+		rows            [][]any // indexed like targets
+		from, to        uint32
+		fromClosedAt    time.Time
+		throughClosedAt time.Time
 	}
 	batches := make(chan batch, 1)
 	group, groupCtx := errgroup.WithContext(ctx)
@@ -512,6 +532,7 @@ func (r *Runner) readLedgers(ctx context.Context, targets []*target, lo, hi uint
 		defer close(batches)
 		rows := make([][]any, len(targets))
 		flushFrom := lo
+		var flushFromClosedAt time.Time
 		for seq := lo; seq <= hi; seq++ {
 			meta, err := backend.GetLedger(groupCtx, seq)
 			if err != nil {
@@ -519,6 +540,9 @@ func (r *Runner) readLedgers(ctx context.Context, targets []*target, lo, hi uint
 			}
 			if seq == lo {
 				loClosedAt = meta.ClosedAt()
+			}
+			if seq == flushFrom {
+				flushFromClosedAt = meta.ClosedAt()
 			}
 			for i, t := range targets {
 				if seq >= t.cursor {
@@ -533,7 +557,7 @@ func (r *Runner) readLedgers(ctx context.Context, targets []*target, lo, hi uint
 
 			if seq == hi || seq-flushFrom+1 >= flushLedgers {
 				select {
-				case batches <- batch{rows: rows, from: flushFrom, to: seq}:
+				case batches <- batch{rows: rows, from: flushFrom, to: seq, fromClosedAt: flushFromClosedAt, throughClosedAt: meta.ClosedAt()}:
 				case <-groupCtx.Done():
 					return groupCtx.Err()
 				}
@@ -549,7 +573,7 @@ func (r *Runner) readLedgers(ctx context.Context, targets []*target, lo, hi uint
 			if groupCtx.Err() != nil {
 				return groupCtx.Err()
 			}
-			if err := flush(b.rows); err != nil {
+			if err := flush(b.rows, b.fromClosedAt, b.throughClosedAt); err != nil {
 				return fmt.Errorf("writing ledgers [%d, %d]: %w", b.from, b.to, err)
 			}
 		}

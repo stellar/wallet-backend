@@ -244,3 +244,54 @@ func Test_ReindexChunk_ReclaimsIndexesLeftByRecompression(t *testing.T) {
 		require.NoError(t, ReindexChunk(ctx, pool, "_timescaledb_internal._hyper_1_999_chunk"))
 	})
 }
+
+func Test_LockChunksForWrite(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	ctx := context.Background()
+	pool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	_, err = pool.Exec(ctx, `
+		CREATE TABLE lock_probe (ts TIMESTAMPTZ NOT NULL)
+		WITH (tsdb.hypertable, tsdb.partition_column = 'ts', tsdb.chunk_interval = '1 day')`)
+	require.NoError(t, err)
+	day1 := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	day2 := day1.Add(24 * time.Hour)
+	_, err = pool.Exec(ctx, `INSERT INTO lock_probe VALUES ($1), ($2)`, day1, day2)
+	require.NoError(t, err)
+
+	begin := func(t *testing.T) pgx.Tx {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = tx.Rollback(ctx) }) //nolint:errcheck // already committed or rolled back
+		_, err = tx.Exec(ctx, "SET LOCAL lock_timeout = '300ms'")
+		require.NoError(t, err)
+		return tx
+	}
+	tables := []string{"lock_probe"}
+
+	holder := begin(t)
+	require.NoError(t, LockChunksForWrite(ctx, holder, tables, day1, day1))
+
+	otherDay := begin(t)
+	assert.NoError(t, LockChunksForWrite(ctx, otherDay, tables, day2, day2), "a writer of another chunk does not wait")
+	require.NoError(t, otherDay.Rollback(ctx))
+
+	sameDay := begin(t)
+	err = LockChunksForWrite(ctx, sameDay, tables, day1.Add(time.Hour), day1.Add(2*time.Hour))
+	assert.ErrorContains(t, err, "lock timeout", "a writer of the same chunk waits")
+	require.NoError(t, sameDay.Rollback(ctx))
+
+	bothDays := begin(t)
+	err = LockChunksForWrite(ctx, bothDays, tables, day1, day2)
+	assert.ErrorContains(t, err, "lock timeout", "a write that spans two chunks waits for either")
+	require.NoError(t, bothDays.Rollback(ctx))
+
+	require.NoError(t, holder.Rollback(ctx))
+	afterRelease := begin(t)
+	assert.NoError(t, LockChunksForWrite(ctx, afterRelease, tables, day1, day1), "the lock ends with the holder's transaction")
+	require.NoError(t, afterRelease.Rollback(ctx))
+}

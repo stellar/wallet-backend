@@ -52,7 +52,7 @@ func TestRunner_ReadsTheNextBatchWhileOneIsWritten(t *testing.T) {
 		writing atomic.Int32
 		sizes   []int
 	)
-	flush := func(rows [][]any) error {
+	flush := func(rows [][]any, _, _ time.Time) error {
 		if writing.Add(1) != 1 {
 			return errors.New("two batches written at once")
 		}

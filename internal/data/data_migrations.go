@@ -132,6 +132,29 @@ func ListCompressedChunks(ctx context.Context, q db.Querier, hypertables []strin
 	return chunks, nil
 }
 
+// LockChunksForWrite takes a transaction-level advisory lock on every chunk of the
+// hypertables that covers a time between from and to, always in the same order. Two
+// transactions that write the same chunk then run one after the other, and transactions
+// that write different chunks do not wait for each other.
+//
+// TimescaleDB can leave rows out of an UPDATE without an error when another transaction
+// rewrites the same compressed batch at the same time. A batch never spans chunks, so
+// holding a chunk's lock for the whole write keeps two writers off the same batch.
+func LockChunksForWrite(ctx context.Context, dbTx pgx.Tx, hypertables []string, from, to time.Time) error {
+	const query = `
+		SELECT pg_advisory_xact_lock(key) FROM (
+			SELECT hashtextextended('data-migration-write:' || chunk_schema || '.' || chunk_name, 0) AS key
+			FROM timescaledb_information.chunks
+			WHERE hypertable_name = ANY($1) AND range_start <= $3 AND range_end > $2
+			ORDER BY 1
+		) AS chunks
+	`
+	if _, err := dbTx.Exec(ctx, query, hypertables, from, to); err != nil {
+		return fmt.Errorf("locking the chunks of %v between %s and %s: %w", hypertables, from, to, err)
+	}
+	return nil
+}
+
 // RecompressChunk recompresses one partially compressed chunk (TimescaleDB chunk status
 // bit 8, set by DML on a compressed chunk), folding the rows DML left in the rowstore back
 // into the columnstore. It reports whether it did. A fully compressed chunk, an
