@@ -14,7 +14,10 @@ import (
 	"github.com/stellar/wallet-backend/internal/indexer/types"
 )
 
-const cometContractID = "CAS3FL6TLZKDGGSISDBWGGPXT3NRR4DYTZD7YOD3HMYO6LTJUVGRVEAM"
+const (
+	cometContractID    = "CAS3FL6TLZKDGGSISDBWGGPXT3NRR4DYTZD7YOD3HMYO6LTJUVGRVEAM"
+	cometV11ContractID = "CASYAKK3SHDN6S2E6IUOBVRXT3KKPVQCVQO4GNBDTVE6XZQQMW4UMIHE"
+)
 
 func testContractAddress(t *testing.T, fill byte) (string, [32]byte) {
 	t.Helper()
@@ -41,7 +44,7 @@ func TestLoadHiddenContracts(t *testing.T) {
 	t.Run("embedded default", func(t *testing.T) {
 		c, err := LoadHiddenContracts("")
 		require.NoError(t, err)
-		require.Equal(t, []string{cometContractID}, c.ContractAddresses("SEP41"))
+		require.Equal(t, []string{cometContractID, cometV11ContractID}, c.ContractAddresses("SEP41"))
 	})
 
 	t.Run("file replaces the default", func(t *testing.T) {

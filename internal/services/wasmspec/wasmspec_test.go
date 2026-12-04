@@ -75,6 +75,23 @@ func TestValidateFunctionInputsAndOutputs(t *testing.T) {
 		assert.False(t, result)
 	})
 
+	t.Run("accepts any parameter name when the expected name is empty", func(t *testing.T) {
+		inputs := []InputSpec{
+			{Name: "sender", TypeName: "Address"},
+			{Name: "receiver", TypeName: "Address"},
+		}
+		outputs := []string{"i128"}
+
+		expectedInputs := []InputSpec{{TypeName: "Address"}, {TypeName: "Address"}}
+		expectedOutputs := []string{"i128"}
+
+		assert.True(t, validateFunctionInputsAndOutputs(inputs, outputs, expectedInputs, expectedOutputs))
+
+		inputs[1].TypeName = "u32"
+		assert.False(t, validateFunctionInputsAndOutputs(inputs, outputs, expectedInputs, expectedOutputs),
+			"the type is still compared when the expected name is empty")
+	})
+
 	t.Run("returns false for wrong input parameter type", func(t *testing.T) {
 		inputs := []InputSpec{
 			{Name: "from", TypeName: "Address"},

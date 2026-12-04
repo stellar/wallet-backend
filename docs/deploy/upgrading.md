@@ -7,6 +7,7 @@ For an operator moving a running deployment to a later wallet-backend release. A
 - [Compatibility promise](#compatibility-promise)
 - [Procedure](#procedure)
 - [Filling `transaction_hashes` for history ingested before it existed](#filling-transaction_hashes-for-history-ingested-before-it-existed)
+- [Classifying SEP-41 tokens that an earlier release left out](#classifying-sep-41-tokens-that-an-earlier-release-left-out)
 - [Version skew](#version-skew)
 - [Rolling back](#rolling-back)
 - [Where in the code](#where-in-the-code)
@@ -126,6 +127,37 @@ $$;
 CALL populate_transaction_hashes();
 DROP PROCEDURE populate_transaction_hashes(BIGINT);
 ```
+
+## Classifying SEP-41 tokens that an earlier release left out
+
+For a deployment that ran an earlier release whose SEP-41 check compared argument names. That check left tokens that name their arguments differently unclassified, so they have no balances or history. Without the steps below, the deployment keeps working as before, and only WASMs uploaded after the upgrade are checked by the [current rule](../architecture/protocols.md#sep-41).
+
+After the [procedure](#procedure), run these in order. [Protocols](protocols.md) covers each command's settings and `--rebuild`.
+
+1. Re-check the unclassified WASM hashes. Matches are stamped `SEP41`. A WASM the RPC can no longer return stays unclassified.
+
+   ```bash
+   DATABASE_URL=<DATABASE_URL> RPC_URL=<RPC_URL> NETWORK_PASSPHRASE=<NETWORK_PASSPHRASE> \
+     wallet-backend protocol-setup --protocol-id SEP41
+   ```
+
+2. Rebuild current state. Required once step 1 has classified anything. Pick `<LEDGER>` as described in [protocol-migrate current-state](protocols.md#protocol-migrate-current-state).
+
+   ```bash
+   wallet-backend protocol-migrate current-state --protocol-id SEP41 --start-ledger <LEDGER> --rebuild
+   ```
+
+3. Rebuild history. This writes the history rows for the tokens step 1 classified.
+
+   ```bash
+   wallet-backend protocol-migrate history --protocol-id SEP41 --rebuild
+   ```
+
+| Effect | Until |
+| --- | --- |
+| A token classified in step 1 has none of its earlier events counted. Live ingestion adds its new events onto nothing, so its balances are wrong | Step 2 hands off to live ingestion |
+| The API returns empty or partial SEP-41 balances for every SEP-41 token | Step 2 hands off to live ingestion |
+| The API returns empty or partial SEP-41 history for every SEP-41 token | Step 3 hands off to live ingestion |
 
 ## Version skew
 

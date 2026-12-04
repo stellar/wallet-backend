@@ -71,7 +71,7 @@ Classifies contract WASMs for the given protocols. It reads WASM hashes that `pr
 | `LOG_LEVEL` | no | Default `INFO` |
 | `--protocol-id` | yes | Repeat the flag, or comma-separate, for several protocols |
 
-It sets `classification_status` to `in_progress`, then to `success` or `failed`. It ends with `Protocol setup completed successfully for protocols: [<ID>]`. Rerunning it is safe: it only looks at unclassified hashes.
+It sets `classification_status` to `in_progress`, then to `success` or `failed`. It ends with `Protocol setup completed successfully for protocols: [<ID>]`. Rerunning it is safe: it only looks at unclassified hashes. A hash that a rerun newly classifies needs a [current-state rebuild](#protocol-migrate-current-state), because its contracts' earlier events were not counted.
 
 ## protocol-migrate history
 
