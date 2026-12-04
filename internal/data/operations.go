@@ -395,10 +395,12 @@ func (m *OperationModel) BatchMarkUnsuccessful(ctx context.Context, dbTx pgx.Tx,
 		}
 	}
 
+	// The ids are a filter on operations, not a table joined to it. With a join the planner
+	// may compare every row of the time range with every id, which does not finish on a
+	// day of mainnet operations; with a filter it can only look the ids up.
 	const query = `
 		UPDATE operations o SET successful = false
-		FROM unnest($1::bigint[]) AS v(id)
-		WHERE o.id = v.id AND o.ledger_created_at BETWEEN $2 AND $3 AND o.successful
+		WHERE o.id = ANY($1::bigint[]) AND o.ledger_created_at BETWEEN $2 AND $3 AND o.successful
 	`
 	start := time.Now()
 	err := func() error {
