@@ -150,7 +150,7 @@ func (s *transactionSimulationService) SimulateStateChanges(ctx context.Context,
 // result into the ledger-entry changes and events the processors expect. It
 // also returns the authorization entries the simulation reported.
 func (s *transactionSimulationService) ledgerTransactionFromContract(transactionXDR string, envelope xdr.TransactionEnvelope) (ingest.LedgerTransaction, uint32, []xdr.SorobanAuthorizationEntry, error) {
-	result, err := s.rpcService.SimulateTransaction(transactionXDR, entities.RPCResourceConfig{})
+	result, err := s.rpcService.SimulateTransaction(transactionXDR, entities.RPCResourceConfig{}, simulationAuthMode(envelope))
 	if err != nil {
 		if errors.Is(err, ErrRPCResponseTooLarge) {
 			return ingest.LedgerTransaction{}, 0, nil, fmt.Errorf("%w: the simulation result is too large to preview", ErrUnsupportedTransaction)
@@ -184,6 +184,17 @@ func (s *transactionSimulationService) ledgerTransactionFromContract(transaction
 		authEntries = result.Results[0].Auth
 	}
 	return tx, uint32(result.LatestLedger), authEntries, nil
+}
+
+// simulationAuthMode returns the auth mode to simulate a Soroban transaction
+// in. A contract call with no auth is simulated so that RPC also records auth
+// that a nested call is the first to require. Anything else is left to RPC.
+func simulationAuthMode(envelope xdr.TransactionEnvelope) entities.RPCAuthMode {
+	body := envelope.Operations()[0].Body
+	if body.Type == xdr.OperationTypeInvokeHostFunction && body.InvokeHostFunctionOp != nil && len(body.InvokeHostFunctionOp.Auth) == 0 {
+		return entities.RPCAuthModeRecordAllowNonRoot
+	}
+	return entities.RPCAuthModeDefault
 }
 
 // injectSimulatedAuth copies the auth entries RPC recorded for the (unsigned)

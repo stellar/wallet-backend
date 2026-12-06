@@ -93,8 +93,8 @@ func (r *RPCServiceMock) GetAccountLedgerSequence(address string) (int64, error)
 	return args.Get(0).(int64), args.Error(1)
 }
 
-func (r *RPCServiceMock) SimulateTransaction(transactionXDR string, resourceConfig entities.RPCResourceConfig) (entities.RPCSimulateTransactionResult, error) {
-	args := r.Called(transactionXDR, resourceConfig)
+func (r *RPCServiceMock) SimulateTransaction(transactionXDR string, resourceConfig entities.RPCResourceConfig, authMode entities.RPCAuthMode) (entities.RPCSimulateTransactionResult, error) {
+	args := r.Called(transactionXDR, resourceConfig, authMode)
 	return args.Get(0).(entities.RPCSimulateTransactionResult), args.Error(1)
 }
 

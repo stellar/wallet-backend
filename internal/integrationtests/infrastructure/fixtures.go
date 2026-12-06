@@ -976,7 +976,7 @@ func (f *Fixtures) prepareSimulateAndSignContractOp(ctx context.Context, op txnb
 		return "", entities.RPCSimulateTransactionResult{}, fmt.Errorf("encoding transaction to base64 (1): %w", err)
 	}
 
-	simulationResponse, err = f.RPCService.SimulateTransaction(txXDR, entities.RPCResourceConfig{})
+	simulationResponse, err = f.RPCService.SimulateTransaction(txXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeDefault)
 	if err != nil {
 		return "", entities.RPCSimulateTransactionResult{}, fmt.Errorf("simulating transaction (1): %w", err)
 	}
@@ -1007,7 +1007,7 @@ func (f *Fixtures) prepareSimulateAndSignContractOp(ctx context.Context, op txnb
 		if txXDR, err = tx.Base64(); err != nil {
 			return "", entities.RPCSimulateTransactionResult{}, fmt.Errorf("encoding transaction to base64 (2): %w", err)
 		}
-		if simulationResponse, err = f.RPCService.SimulateTransaction(txXDR, entities.RPCResourceConfig{}); err != nil {
+		if simulationResponse, err = f.RPCService.SimulateTransaction(txXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeDefault); err != nil {
 			return "", entities.RPCSimulateTransactionResult{}, fmt.Errorf("simulating transaction (2): %w", err)
 		}
 		if simulationResponse.Error != "" {

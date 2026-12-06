@@ -278,6 +278,48 @@ func TestSendTransaction(t *testing.T) {
 	})
 }
 
+func Test_rpcService_SimulateTransaction_authMode(t *testing.T) {
+	const rpcURL = "http://api.vibrantapp.com/soroban/rpc"
+	const transactionXDR = "AAAA"
+
+	testCases := []struct {
+		name     string
+		authMode entities.RPCAuthMode
+		want     any
+	}{
+		{name: "the default mode sends no authMode", authMode: entities.RPCAuthModeDefault, want: nil},
+		{name: "another mode is sent as authMode", authMode: entities.RPCAuthModeRecordAllowNonRoot, want: "record_allow_nonroot"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotParams map[string]any
+			mHTTPClient := utils.MockHTTPClient{}
+			mHTTPClient.
+				On("Post", rpcURL, "application/json", mock.MatchedBy(func(body io.Reader) bool {
+					var request struct {
+						Params map[string]any `json:"params"`
+					}
+					if err := json.NewDecoder(body).Decode(&request); err != nil {
+						return false
+					}
+					gotParams = request.Params
+					return true
+				})).
+				Return(&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"jsonrpc": "2.0", "id": 1, "result": {"latestLedger": 7}}`))}, nil).
+				Once()
+
+			rpcService, err := NewRPCService(rpcURL, network.TestNetworkPassphrase, &mHTTPClient, metrics.NewMetrics(prometheus.NewRegistry()).RPC)
+			require.NoError(t, err)
+			result, err := rpcService.SimulateTransaction(transactionXDR, entities.RPCResourceConfig{}, tc.authMode)
+			require.NoError(t, err)
+			assert.Equal(t, int64(7), result.LatestLedger)
+			assert.Equal(t, transactionXDR, gotParams["transaction"])
+			assert.Equal(t, tc.want, gotParams["authMode"])
+			mHTTPClient.AssertExpectations(t)
+		})
+	}
+}
+
 func Test_rpcService_SimulateTransaction(t *testing.T) {
 	dbt := dbtest.Open(t)
 	defer dbt.Close()
@@ -436,7 +478,7 @@ func Test_rpcService_SimulateTransaction(t *testing.T) {
 			// Simulate Transaction
 			rpcService, err := NewRPCService(rpcURL, network.TestNetworkPassphrase, &mHTTPClient, rpcMetrics)
 			require.NoError(t, err)
-			simulateTransactionResult, err := rpcService.SimulateTransaction(transactionXDR, entities.RPCResourceConfig{})
+			simulateTransactionResult, err := rpcService.SimulateTransaction(transactionXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeDefault)
 
 			// Assert
 			if tc.wantErrContains == "" {

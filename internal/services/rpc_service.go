@@ -32,7 +32,7 @@ type RPCService interface {
 	GetLedgers(startLedger uint32, limit uint32) (GetLedgersResponse, error)
 	GetLedgerEntries(keys []string) (entities.RPCGetLedgerEntriesResult, error)
 	GetAccountLedgerSequence(address string) (int64, error)
-	SimulateTransaction(transactionXDR string, resourceConfig entities.RPCResourceConfig) (entities.RPCSimulateTransactionResult, error)
+	SimulateTransaction(transactionXDR string, resourceConfig entities.RPCResourceConfig, authMode entities.RPCAuthMode) (entities.RPCSimulateTransactionResult, error)
 	NetworkPassphrase() string
 }
 
@@ -259,7 +259,7 @@ func (r *rpcService) SendTransaction(transactionXDR string) (entities.RPCSendTra
 	return result, nil
 }
 
-func (r *rpcService) SimulateTransaction(transactionXDR string, resourceConfig entities.RPCResourceConfig) (entities.RPCSimulateTransactionResult, error) {
+func (r *rpcService) SimulateTransaction(transactionXDR string, resourceConfig entities.RPCResourceConfig, authMode entities.RPCAuthMode) (entities.RPCSimulateTransactionResult, error) {
 	startTime := time.Now()
 	r.metrics.MethodCallsTotal.WithLabelValues("SimulateTransaction").Inc()
 	defer func() {
@@ -267,7 +267,7 @@ func (r *rpcService) SimulateTransaction(transactionXDR string, resourceConfig e
 		r.metrics.MethodDuration.WithLabelValues("SimulateTransaction").Observe(duration)
 	}()
 
-	resultBytes, err := r.sendRPCRequest("simulateTransaction", entities.RPCParams{Transaction: transactionXDR, ResourceConfig: resourceConfig})
+	resultBytes, err := r.sendRPCRequest("simulateTransaction", entities.RPCParams{Transaction: transactionXDR, ResourceConfig: resourceConfig, AuthMode: authMode})
 	if err != nil {
 		r.metrics.MethodErrorsTotal.WithLabelValues("SimulateTransaction", "rpc_error").Inc()
 		return entities.RPCSimulateTransactionResult{}, fmt.Errorf("sending simulateTransaction request: %w", err)

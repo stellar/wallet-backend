@@ -47,7 +47,7 @@ func TestTransactionSimulationService_SimulateStateChanges_errors(t *testing.T) 
 
 	t.Run("🔴 RPC simulation error surfaced", func(t *testing.T) {
 		rpcMock := &RPCServiceMock{}
-		rpcMock.On("SimulateTransaction", mock.Anything, mock.Anything).
+		rpcMock.On("SimulateTransaction", mock.Anything, mock.Anything, mock.Anything).
 			Return(entities.RPCSimulateTransactionResult{Error: "contract trapped"}, nil).Once()
 		errSvc, err := NewTransactionSimulationService(rpcMock, nil, network.TestNetworkPassphrase, nil)
 		require.NoError(t, err)
@@ -59,7 +59,7 @@ func TestTransactionSimulationService_SimulateStateChanges_errors(t *testing.T) 
 
 	t.Run("🔴 long RPC simulation error is truncated", func(t *testing.T) {
 		rpcMock := &RPCServiceMock{}
-		rpcMock.On("SimulateTransaction", mock.Anything, mock.Anything).
+		rpcMock.On("SimulateTransaction", mock.Anything, mock.Anything, mock.Anything).
 			Return(entities.RPCSimulateTransactionResult{Error: strings.Repeat("x", 10*maxSimulationErrorLen)}, nil).Once()
 		errSvc, err := NewTransactionSimulationService(rpcMock, nil, network.TestNetworkPassphrase, nil)
 		require.NoError(t, err)
@@ -73,7 +73,7 @@ func TestTransactionSimulationService_SimulateStateChanges_errors(t *testing.T) 
 
 	t.Run("🔴 oversized RPC simulation response is unsupported", func(t *testing.T) {
 		rpcMock := &RPCServiceMock{}
-		rpcMock.On("SimulateTransaction", mock.Anything, mock.Anything).
+		rpcMock.On("SimulateTransaction", mock.Anything, mock.Anything, mock.Anything).
 			Return(entities.RPCSimulateTransactionResult{}, fmt.Errorf("sending simulateTransaction request: %w", ErrRPCResponseTooLarge)).Once()
 		errSvc, err := NewTransactionSimulationService(rpcMock, nil, network.TestNetworkPassphrase, nil)
 		require.NoError(t, err)
@@ -130,7 +130,7 @@ func TestTransactionSimulationService_SimulateStateChanges_soroban(t *testing.T)
 	txXDR := nativeSACTransferXDR(t, from)
 
 	rpcMock := &RPCServiceMock{}
-	rpcMock.On("SimulateTransaction", txXDR, entities.RPCResourceConfig{}).
+	rpcMock.On("SimulateTransaction", txXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeRecordAllowNonRoot).
 		Return(entities.RPCSimulateTransactionResult{
 			LatestLedger:   2900148,
 			MinResourceFee: "100",
@@ -212,7 +212,7 @@ func TestTransactionSimulationService_SimulateStateChanges_feeOverBid(t *testing
 	require.NoError(t, err)
 
 	rpcMock := &RPCServiceMock{}
-	rpcMock.On("SimulateTransaction", paddedXDR, entities.RPCResourceConfig{}).
+	rpcMock.On("SimulateTransaction", paddedXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeRecordAllowNonRoot).
 		Return(entities.RPCSimulateTransactionResult{
 			LatestLedger:   2900148,
 			MinResourceFee: "100",
@@ -277,7 +277,7 @@ func TestTransactionSimulationService_SimulateStateChanges_sorobanFeeBump(t *tes
 	require.NoError(t, err)
 
 	rpcMock := &RPCServiceMock{}
-	rpcMock.On("SimulateTransaction", bumpB64, entities.RPCResourceConfig{}).
+	rpcMock.On("SimulateTransaction", bumpB64, entities.RPCResourceConfig{}, entities.RPCAuthModeRecordAllowNonRoot).
 		Return(entities.RPCSimulateTransactionResult{
 			LatestLedger:   2900148,
 			MinResourceFee: "100",
