@@ -160,7 +160,7 @@ func (s *contractMetadataService) FetchSingleField(ctx context.Context, contract
 			return xdr.ScVal{}, fmt.Errorf("context error: %w", err)
 		}
 
-		result, err := s.rpcService.SimulateTransaction(txXDR, entities.RPCResourceConfig{})
+		result, err := s.rpcService.SimulateTransaction(txXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeDefault)
 		if err != nil {
 			if !isTransientSimulateErr(err) {
 				return xdr.ScVal{}, fmt.Errorf("simulating transaction: %w", err)
