@@ -166,6 +166,8 @@ Live ingestion duration per ledger (`wallet_ingestion_duration_seconds`), measur
 
 Start at 1. Raise it one step at a time.
 
+The workers share `DATASTORE_BUFFER_SIZE` and `DATASTORE_NUM_WORKERS`: each worker gets the total divided by the worker count. Memory follows the ledger files each worker holds. On a mainnet-sized database, 4 workers that each held 60 files used up to 6.5 GiB, and 4 workers that each held 150 files reached 18 GiB and ran out of memory in a 20 GiB container.
+
 ### When to stop
 
 | Metric on the live ingester | Stop when |

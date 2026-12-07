@@ -149,7 +149,9 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 				BackendFactory: func(ctx context.Context) (ledgerbackend.LedgerBackend, error) {
 					backend, err := ingest.NewLedgerBackend(ctx, ingest.Configs{
 						LedgerBackendType: ingest.LedgerBackendType(ledgerBackendType),
-						Datastore:         datastore,
+						// The workers read at the same time, so they share the configured
+						// buffer and download workers instead of each taking all of it.
+						Datastore:         datastore.SplitAcross(workers),
 						NetworkPassphrase: networkPassphrase,
 						RPCURL:            rpcURL,
 						GetLedgersLimit:   getLedgersLimit,

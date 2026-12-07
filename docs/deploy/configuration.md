@@ -96,7 +96,7 @@ Reads ledgers and writes transactions, operations, state changes, and balances t
 | `--datastore-bucket-path` | `DATASTORE_BUCKET_PATH` | (none) | when `datastore` | Bucket and path that hold the exported ledgers |
 | `--datastore-region` | `DATASTORE_REGION` | `us-east-2` | no | AWS region of the bucket. Empty uses the AWS default chain |
 | `--datastore-endpoint-url` | `DATASTORE_ENDPOINT_URL` | (none) | no | Custom S3 endpoint. Empty uses the AWS endpoint |
-| `--datastore-buffer-size` | `DATASTORE_BUFFER_SIZE` | `100` | no | Ledger files to prefetch. In backfill mode, the total shared across the backfill workers |
+| `--datastore-buffer-size` | `DATASTORE_BUFFER_SIZE` | `100` | no | Ledger files to prefetch. In backfill mode, the total shared across the backfill workers. In a `data-migrate run`, the total shared across its workers |
 | `--datastore-num-workers` | `DATASTORE_NUM_WORKERS` | `10` | no | Concurrent file download workers. In backfill mode, shared across the backfill workers, with at least 2 per worker |
 | `--datastore-retry-limit` | `DATASTORE_RETRY_LIMIT` | `3` | no | Retries for a failed file download |
 | `--datastore-retry-wait` | `DATASTORE_RETRY_WAIT` | `5s` | no | Wait between download retries, as a Go duration |
