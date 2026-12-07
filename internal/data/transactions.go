@@ -407,15 +407,27 @@ func (m *TransactionModel) BatchUpdateMemo(ctx context.Context, dbTx pgx.Tx, row
 		}
 	}
 
+	// The memo values come from a join with the listed rows. A chunk that a run is
+	// unpacking has statistics that say the next time range is empty, and the planner may
+	// then pick a nested loop that compares every row of the range with every listed row,
+	// which does not finish on a day of mainnet transactions. So nested loops are off for
+	// this statement, and the to_id filter lets the hash join read transactions through
+	// its primary key instead of scanning the unpacked chunk.
 	const query = `
 		UPDATE transactions t SET memo_type = v.memo_type, memo = v.memo
 		FROM unnest($1::bigint[], $2::smallint[], $3::bytea[]) AS v(to_id, memo_type, memo)
-		WHERE t.to_id = v.to_id AND t.ledger_created_at BETWEEN $4 AND $5
+		WHERE t.to_id = v.to_id AND t.to_id = ANY($1::bigint[]) AND t.ledger_created_at BETWEEN $4 AND $5
 	`
 	start := time.Now()
 	err := func() error {
+		if _, execErr := dbTx.Exec(ctx, "SET LOCAL enable_nestloop = off"); execErr != nil {
+			return fmt.Errorf("turning nested loops off: %w", execErr)
+		}
 		if _, execErr := dbTx.Exec(ctx, query, toIDs, memoTypes, memos, from, to); execErr != nil {
 			return fmt.Errorf("updating memos: %w", execErr)
+		}
+		if _, execErr := dbTx.Exec(ctx, "SET LOCAL enable_nestloop TO DEFAULT"); execErr != nil {
+			return fmt.Errorf("turning nested loops back on: %w", execErr)
 		}
 		return nil
 	}()
