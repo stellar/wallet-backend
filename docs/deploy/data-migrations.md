@@ -262,7 +262,7 @@ Start at 1. Raise it one step at a time.
 
 The workers share `DATASTORE_BUFFER_SIZE` and `DATASTORE_NUM_WORKERS`: each worker gets the total divided by the worker count. Memory follows the ledger files each worker holds. On a mainnet-sized database, 4 workers that each held 60 files used up to 6.5 GiB, and 4 workers that each held 150 files reached 18 GiB and ran out of memory in a 20 GiB container.
 
-For a protocol's history, extra workers help less. Compressed `state_changes` data is grouped by account, so workers that write the same compressed batches wait for each other. A delete in a compressed chunk decompresses every batch it touches. Start a history run with 1 worker.
+For a protocol's history, workers that write the same chunk take turns, and workers on different chunks do not wait. On a mainnet-sized database, one run of `2026-12-01-operations-successful` with the history of two protocols covered about 14.8 million ledgers in about 65 hours with 4 workers, and live ingestion kept its normal rate. Most of that time the run waited for the chunks it wrote to be compressed again, so more workers would not have made it faster.
 
 ### When to stop
 
