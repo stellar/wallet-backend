@@ -113,6 +113,47 @@ func Test_DataMigrationModel(t *testing.T) {
 		}
 		assert.Equal(t, []string{"advance-mig", "done-mig", "lifecycle-mig", "pending-mig"}, names)
 	})
+
+	t.Run("request_set_boundary_restart", func(t *testing.T) {
+		const name = "requested-mig"
+		require.NoError(t, m.Request(ctx, name))
+		row := get(t, name)
+		assert.Equal(t, DataMigrationPending, row.Status)
+		assert.Zero(t, row.BoundaryLedger, "a requested migration has no boundary")
+		assert.Zero(t, row.CursorLedger)
+
+		set, err := m.SetBoundary(ctx, pool, name, 500)
+		require.NoError(t, err)
+		assert.True(t, set)
+		row = get(t, name)
+		assert.Equal(t, uint32(500), row.BoundaryLedger)
+		assert.Equal(t, uint32(500), row.CursorLedger)
+
+		set, err = m.SetBoundary(ctx, pool, name, 900)
+		require.NoError(t, err)
+		assert.False(t, set, "a row with a boundary keeps it")
+		assert.Equal(t, uint32(500), get(t, name).BoundaryLedger)
+
+		// A second request leaves the row alone.
+		require.NoError(t, m.Request(ctx, name))
+		assert.Equal(t, uint32(500), get(t, name).BoundaryLedger)
+
+		// A finished run with an error recorded on the way is put back to the given ledger.
+		require.NoError(t, m.Start(ctx, name))
+		advance(t, name, 100)
+		require.NoError(t, m.SetError(ctx, name, "slice failed"))
+		require.NoError(t, m.MarkDone(ctx, name))
+		require.NoError(t, m.SetError(ctx, name, "late error"))
+
+		require.NoError(t, m.Restart(ctx, name, 700))
+		row = get(t, name)
+		assert.Equal(t, DataMigrationPending, row.Status)
+		assert.Equal(t, uint32(500), row.BoundaryLedger)
+		assert.Equal(t, uint32(700), row.CursorLedger)
+		assert.Nil(t, row.StartedAt)
+		assert.Nil(t, row.FinishedAt)
+		assert.Nil(t, row.LastError)
+	})
 }
 
 func Test_ListCompressedChunksAndRecompressChunk(t *testing.T) {

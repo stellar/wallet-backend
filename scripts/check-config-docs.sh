@@ -24,7 +24,6 @@ commands=(
   "ingest"
   "migrate up"
   "protocol-setup"
-  "protocol-migrate history"
   "protocol-migrate current-state"
   "data-migrate run"
   "data-migrate status"

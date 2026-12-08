@@ -194,6 +194,7 @@ Rewrites history rows ingested before a release changed them. See [data migratio
 | `--get-ledgers-limit` | `GET_LEDGERS_LIMIT` | `10` | no | Ledgers per RPC request. Ignored for `datastore` |
 | `--metrics-port` | no env var | `0` | no | Port for Prometheus `/metrics`. `0` disables it |
 | `--data-migration-workers` | `DATA_MIGRATION_WORKERS` | `1` | no | Workers that rewrite history at the same time. Each worker adds one reader on the ledger source and one writer on the database. From 1 to 10: the run's database pool has 12 connections, one per worker plus two the run holds |
+| `--redo` | no env var | `false` | no | Write the named protocol history migrations again, also when they are done: every ledger ingested so far. A dated migration cannot be redone |
 
 `data-migrate status` takes only `--database-url`.
 
