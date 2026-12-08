@@ -436,6 +436,7 @@ func TestProcessLedger_StagingModes(t *testing.T) {
 		// staged ResConfig without ResData, so the reserve goes through the
 		// config-only partial update, not a full-row upsert.
 		m.reserves.On("BatchUpdateConfig", mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		m.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Once()
 		m.positions.On("BatchApplyNetDeltas", mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 		require.NoError(t, p.PersistCurrentState(ctx, nil))
 	})
@@ -921,6 +922,8 @@ func TestProcessLedger_StagesEntries(t *testing.T) {
 	m.reserves.On("BatchUpsert", mock.Anything, mock.Anything, mock.MatchedBy(func(rows []blenddata.Reserve) bool {
 		return len(rows) == 1 && rows[0].ReserveIndex == 0 && rows[0].BRate == "1050000000000"
 	})).Run(recordOrder("reserves.BatchUpsert")).Return(nil).Once()
+	m.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).
+		Run(recordOrder("reserves.GetAssetIndexes")).Return(nil, nil).Once()
 
 	m.positions.On("ZeroAbsentReserves", mock.Anything, mock.Anything, mock.Anything).
 		Run(recordOrder("positions.ZeroAbsentReserves")).Return(nil).Once()
@@ -953,18 +956,22 @@ func TestProcessLedger_StagesEntries(t *testing.T) {
 
 	// Persist order: reserves must land before positions.BatchApplyNetDeltas —
 	// the net-delta SQL resolves asset -> reserve_index via blend_reserves.
-	reserveIdx, netDeltaIdx := -1, -1
+	reserveIdx, indexReadIdx, netDeltaIdx := -1, -1, -1
 	for i, name := range order {
 		switch name {
 		case "reserves.BatchUpsert":
 			reserveIdx = i
+		case "reserves.GetAssetIndexes":
+			indexReadIdx = i
 		case "positions.BatchApplyNetDeltas":
 			netDeltaIdx = i
 		}
 	}
 	require.NotEqual(t, -1, reserveIdx)
+	require.NotEqual(t, -1, indexReadIdx)
 	require.NotEqual(t, -1, netDeltaIdx)
-	assert.Less(t, reserveIdx, netDeltaIdx, "reserves must persist before positions net-deltas are applied")
+	assert.Less(t, reserveIdx, indexReadIdx, "reserves must persist before their indexes are read for the cost-basis reset")
+	assert.Less(t, indexReadIdx, netDeltaIdx, "the reset is resolved before positions net-deltas are applied")
 }
 
 func TestProcessLedger_StagesHistory(t *testing.T) {
@@ -1289,9 +1296,11 @@ func TestBatchEquivalence(t *testing.T) {
 	}
 
 	// One window: fold L1+L2, persist once.
+	reserveIndexes := []blenddata.ReserveAssetIndex{{Pool: poolAddr, Asset: asset1, ReserveIndex: 0}}
 	pOne, mOne := newFullTestProcessor(t)
 	var oneCap captured
 	wireCaptures(mOne.positions, &oneCap)
+	mOne.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).Return(reserveIndexes, nil)
 	require.NoError(t, pOne.ProcessLedger(ctx, l1))
 	require.NoError(t, pOne.ProcessLedger(ctx, l2))
 	require.NoError(t, pOne.PersistCurrentState(ctx, nil))
@@ -1300,6 +1309,7 @@ func TestBatchEquivalence(t *testing.T) {
 	pTwo, mTwo := newFullTestProcessor(t)
 	var twoCap captured
 	wireCaptures(mTwo.positions, &twoCap)
+	mTwo.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).Return(reserveIndexes, nil)
 	require.NoError(t, pTwo.ProcessLedger(ctx, l1))
 	require.NoError(t, pTwo.PersistCurrentState(ctx, nil))
 	pTwo.Reset()
@@ -1405,6 +1415,7 @@ func TestProcessLedger_FoldsEventGroupsInOpOrder(t *testing.T) {
 		p, m := newFullTestProcessor(t)
 		var cap captured
 		wireCaptures(m.positions, &cap)
+		m.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).Return(nil, nil)
 		require.NoError(t, p.ProcessLedger(ctx, input))
 		require.NoError(t, p.PersistCurrentState(ctx, nil))
 
