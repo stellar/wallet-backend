@@ -369,13 +369,13 @@ func ClaimableEmissions(accrued, userIndex, emisIndex, tokenBalance, scalar *big
 	return new(big.Int).Add(accrued, toAccrue)
 }
 
-// EarnedInterest is a user's floating interest earned to date on a
-// reserve: the current underlying value of their supply+collateral
-// bTokens, minus netSupplied (their net principal contributed, tracked by
-// blend_positions — see ParseDecimalToBigInt for how that column reaches a
-// *big.Int). May be negative after a full exit (e.g. bRate advanced, or
-// netSupplied dust truncation, between the position closing and this being
-// computed).
+// EarnedInterest is a user's floating interest earned on a reserve since
+// the current supply position was opened: the current underlying value of
+// their supply+collateral bTokens, minus netSupplied (their net principal
+// deposited into that position, tracked by blend_positions and reset to 0
+// when the position is fully exited — see ParseDecimalToBigInt for how that
+// column reaches a *big.Int). May be slightly negative from netSupplied dust
+// truncation on a partial withdrawal.
 func EarnedInterest(supplyB, collatB, bRate, netSupplied *big.Int) *big.Int {
 	total := new(big.Int).Add(supplyB, collatB)
 	return new(big.Int).Sub(Underlying(total, bRate), netSupplied)

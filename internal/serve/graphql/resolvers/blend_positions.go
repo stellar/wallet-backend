@@ -448,10 +448,9 @@ func (d *blendAssembly) computeReserveRates(poolAddr string, reserve blenddata.R
 // can exist before its reserve does, until the data half arrives.
 //
 // A row whose token columns are all zero (a fully-exited position) still
-// produces an entry whenever net_supplied/net_borrowed is nonzero: the
-// position's underlying token amounts are legitimately 0, but
-// interestEarned/interestPaid still reports the cost-basis-vs-0 gap, i.e.
-// earnings realized up to the exit.
+// produces an entry. Ingestion resets net_supplied/net_borrowed to 0 when a
+// side of the position is fully exited, so interestEarned/interestPaid read 0
+// for that side; the entry still carries any unclaimed emissions.
 func (d *blendAssembly) buildReservePosition(p blenddata.Position) (*graphql1.BlendReservePosition, error) {
 	poolAddr := string(p.PoolContractID)
 	reserve, ok := d.reserveByPoolIndex[poolTokenKey(poolAddr, p.ReserveIndex)]
