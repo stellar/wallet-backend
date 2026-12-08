@@ -73,8 +73,9 @@ type IngestionMetrics struct {
 	// when spec extraction failed before any validator ran; it is never NULL.
 	// The reason label distinguishes spec_extraction_error from
 	// validate_error. Independently of this metric, the protocol_wasms row
-	// for the affected WASM is left with its protocol_id column NULL; recover
-	// by re-running the protocol-setup CLI.
+	// for the affected WASM is left with its protocol_id column NULL. A
+	// data-migrate run for a protocol whose classification is not done
+	// classifies stored WASMs again.
 	// PromQL: rate(wallet_ingestion_wasm_classification_failures_total[5m]) > 0
 	WasmClassificationFailuresTotal *prometheus.CounterVec
 	// ExternalRefContractsTotal counts contract instances whose executable is a
@@ -181,7 +182,7 @@ func newIngestionMetrics(reg prometheus.Registerer) *IngestionMetrics {
 		}, []string{"protocol_id", "phase"}),
 		WasmClassificationFailuresTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "wallet_ingestion_wasm_classification_failures_total",
-			Help: "WASM classification failures by attempted validator (protocol_id label; \"unknown\" if spec extraction failed) and reason. The corresponding protocol_wasms.protocol_id column is left NULL; recover via the protocol-setup CLI.",
+			Help: "WASM classification failures by attempted validator (protocol_id label; \"unknown\" if spec extraction failed) and reason. The corresponding protocol_wasms.protocol_id column is left NULL; a data-migrate run for a protocol whose classification is not done classifies stored WASMs again.",
 		}, []string{"protocol_id", "reason"}),
 		ExternalRefContractsTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "wallet_ingestion_external_ref_contracts_total",

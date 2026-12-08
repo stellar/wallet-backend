@@ -20,7 +20,7 @@ import (
 
 const sep41ProtocolID = "SEP41"
 
-// DataMigrationTestSuite exercises the real protocol-setup → protocol-migrate
+// DataMigrationTestSuite exercises the real data-migrate run sep41-current-state
 // deployment flow against the standalone network: it runs the actual
 // wallet-backend subcommands as one-shot containers and asserts the migrated
 // SEP-41 state, rather than driving the migration services in-process. The
@@ -60,7 +60,8 @@ func (s *DataMigrationTestSuite) setupModels(pool *pgxpool.Pool) *data.Models {
 }
 
 // TestProtocolSetupThenCurrentStateMigration mirrors the real deployment order:
-// pre-check → protocol-setup → protocol-migrate current-state → assert. Each
+// pre-check → data-migrate run sep41-current-state (classification, then current
+// state) → assert. Each
 // phase runs as a one-shot wallet-backend container against the standalone
 // network while live ingestion keeps running, so the migration converges and
 // hands off exactly as it would in production.

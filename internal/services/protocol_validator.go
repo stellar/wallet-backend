@@ -45,8 +45,8 @@ type ProtocolValidator interface {
 	// filtered slice handed to Match, in case a validator needs to
 	// re-derive per-candidate detail Match's uniform return type can't
 	// carry (e.g. a protocol-specific contract role). Called before any
-	// database transaction opens; rpc may be nil (e.g. offline
-	// protocol-migrate paths without RPC configured), in which case
+	// database transaction opens; rpc may be nil (e.g. a data-migrate
+	// run without RPC configured), in which case
 	// implementations must degrade to an empty/zero-value plan rather than
 	// erroring. Per-contract fetch failures are absorbed here (logged,
 	// omitted from the returned plan) — mirroring today's best-effort
@@ -98,7 +98,7 @@ const (
 	// wasmCompileTimeout bounds the time wazero may spend compiling and
 	// decoding a single WASM module. Pathologically crafted modules can make
 	// wazero's validator run for a long time; this timeout keeps
-	// protocol-setup responsive even when RPC returns hostile bytecode.
+	// classification responsive even when RPC returns hostile bytecode.
 	wasmCompileTimeout = 10 * time.Second
 
 	// maxSpecEntries caps the number of ScSpecEntry items decoded from a

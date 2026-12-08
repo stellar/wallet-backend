@@ -1,7 +1,7 @@
 package integrationtests
 
 // Blend v2 integration coverage: BlendMigrationTestSuite exercises the real
-// protocol-setup -> protocol-migrate (current-state + history) flow against a
+// data-migrate run (classification, current state, history) flow against a
 // deployed Blend v2 stack, mirroring DataMigrationTestSuite's real-binary
 // verification strategy (see data_migration_test.go's doc comment) but for a
 // protocol whose contracts are uploaded WHILE live ingestion is already
@@ -118,8 +118,8 @@ func findReservePositionByAsset(reserves []wbtypes.BlendReservePosition, assetID
 // BlendMigrationTestSuite
 // ============================================================================
 
-// BlendMigrationTestSuite exercises the real protocol-setup -> protocol-migrate
-// (current-state + history) deployment flow for Blend v2, against a stack
+// BlendMigrationTestSuite exercises the real data-migrate run deployment flow
+// (classification, current state, history) for Blend v2, against a stack
 // deployed by SetupBlendStack and driven through phase-1 ops
 // (SubmitBlendPhase1Ops) by main_test.go before this suite runs.
 //
@@ -128,7 +128,7 @@ func findReservePositionByAsset(reserves []wbtypes.BlendReservePosition, assetID
 // calls SetupBlendStack well after the ingest container starts), so live
 // ingestion's per-ledger classification (services.ingestService.
 // runClassification) and the Blend validator's blend_pools enrichment both
-// happen in real time — protocol-setup's classification pass and this suite's
+// happen in real time — the first data-migrate run's classification pass and this suite's
 // pre-checks should find that work already done.
 //
 // NOTE: like DataMigrationTestSuite, this suite deliberately has no teardown:
@@ -221,8 +221,8 @@ func (s *BlendMigrationTestSuite) assertAllBlendPoolIDs(ctx context.Context, poo
 }
 
 // TestProtocolSetupThenMigration mirrors DataMigrationTestSuite's real
-// deployment order: pre-check -> protocol-setup -> protocol-migrate
-// current-state -> protocol-migrate history -> assert.
+// deployment order: pre-check -> data-migrate run blend-current-state ->
+// data-migrate run blend-history -> assert.
 func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	ctx := context.Background()
 	pool, cleanup := s.setupDB()
@@ -236,7 +236,7 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	// wasms and the Blend validator enriched blend_pools in real time
 	// (both contracts were uploaded after the ingest container started —
 	// see the suite doc comment), so this state already exists even
-	// though protocol-setup/protocol-migrate haven't run yet.
+	// though no data-migrate run has happened yet.
 	// ------------------------------------------------------------------
 	classifiedContracts, err := models.ProtocolContracts.GetByProtocolID(ctx, pool, blendProtocolID)
 	s.Require().NoError(err)
@@ -274,7 +274,7 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	objectStoreEndpoint, err := s.testEnv.Containers.ObjectStoreContainer.GetConnectionString(ctx)
 	s.Require().NoError(err)
 	// The exporter must start at the oldest cursor (not stack.StartLedger):
-	// protocol-migrate history reads its own start from oldest_ingest_ledger.
+	// the history migration writes down to oldest_ingest_ledger.
 	stopExporter := infrastructure.StartLedgerExporter(s.T(), rpcURL, objectStoreEndpoint, oldestLedger)
 	defer stopExporter()
 
@@ -410,9 +410,9 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	s.assertAllBlendPoolIDs(ctx, pool, stack.PoolID)
 
 	// ------------------------------------------------------------------
-	// Phase 5: protocol-migrate history --rebuild repairs both corruption
-	// shapes — a row with a wrong value and a missing row — over exactly
-	// the ledger range it is given.
+	// Phase 5: data-migrate run blend-history --redo repairs both corruption
+	// shapes — a row with a wrong value and a missing row — over every
+	// ledger ingested so far.
 	// ------------------------------------------------------------------
 	s.runHistoryRebuild(ctx, pool, models, stack)
 }

@@ -212,7 +212,7 @@ func DBPoolOptions(maxConns *int, minConns *int, maxConnLifetime *time.Duration,
 }
 
 // HistoryLedgerBackendOptions returns the rpc-url and ledger-backend-type options of the
-// commands that read history from either backend (protocol-migrate, data-migrate). The RPC
+// commands that read history from either backend (data-migrate run). The RPC
 // URL is required only with the rpc backend, which ValidateHistoryLedgerBackend checks.
 func HistoryLedgerBackendOptions(rpcURL, ledgerBackendType *string) config.ConfigOptions {
 	return config.ConfigOptions{

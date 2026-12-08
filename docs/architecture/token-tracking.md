@@ -44,7 +44,7 @@ Each row reads left to right: the ledger input, the table that holds the current
 
 ## How each kind stays current
 
-Live ingestion writes the ledger-entry balance tables (native, classic, SAC, liquidity pool) and, once the protocol's cursor exists, the SEP-41 tables. `protocol-migrate current-state` fills the SEP-41 tables for ledgers ingested before that. Backfill writes transactions, operations, and state changes, and never touches balances. On an empty database, live ingestion first loads the ledger-entry balances from the history archive's latest checkpoint (SEP-41 balances are not in the archive), then applies each ledger's changes in the same persist commit set as that ledger's history rows.
+Live ingestion writes the ledger-entry balance tables (native, classic, SAC, liquidity pool) and, once the protocol's cursor exists, the SEP-41 tables. `data-migrate run sep41-current-state` fills the SEP-41 tables for ledgers ingested before that. Backfill writes transactions, operations, and state changes, and never touches balances. On an empty database, live ingestion first loads the ledger-entry balances from the history archive's latest checkpoint (SEP-41 balances are not in the archive), then applies each ledger's changes in the same persist commit set as that ledger's history rows.
 
 | Kind | Live update | Checkpoint bootstrap |
 | --- | --- | --- |
@@ -58,7 +58,7 @@ Within one ledger, several operations can touch the same balance. The ingest buf
 
 `NativeBalance.minimumBalance` is computed, not read. The formula is `(2 + numSubentries + numSponsoring - numSponsored) * baseReserve`, with the base reserve fixed at 0.5 XLM in code. Every other numeric field is read from the ledger entry or the event.
 
-SEP-41 balances and SEP-41 history fill only after an operator runs `protocol-setup` and `protocol-migrate current-state` (and `protocol-migrate history` for state changes). Live ingestion writes SEP-41 rows for a ledger only once the protocol's cursors exist. Until then `SEP41Balance` never appears. See [Protocol data migrations](../deploy/protocols.md).
+SEP-41 balances fill only after an operator runs `data-migrate run sep41-current-state`, and SEP-41 history only after `data-migrate run sep41-history`. Live ingestion writes SEP-41 balances only once the protocol's current-state cursor exists. Until then `SEP41Balance` never appears. See [Protocol data migrations](../deploy/protocols.md).
 
 ## SAC vs SEP-41 classification
 
@@ -86,7 +86,7 @@ The SAC instance processor reads contract instance entries and decodes the wrapp
 ### SEP-41 detection
 
 1. The protocol WASM processor records the bytecode of every uploaded contract code entry. The protocol contracts processor maps each WASM contract instance to its WASM hash.
-2. Classification runs once per ledger during live ingestion, and once over existing contracts when an operator runs `protocol-setup`.
+2. Classification runs once per ledger during live ingestion, and once over existing contracts on the first `data-migrate run` for the protocol.
 3. The spec extractor compiles the WASM with wazero and reads its `contractspecv0` custom section. A WASM whose spec cannot be read is dropped from matching and stays unclassified.
 4. Validators run in lexicographic protocol-ID order. The first validator to match a WASM claims it. SEP-41 is the only registered validator.
 5. The SEP-41 match requires every function below, with exact parameter names, types, and order.
