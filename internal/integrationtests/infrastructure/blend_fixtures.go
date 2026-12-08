@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/support/log"
+	"github.com/stretchr/testify/require"
+
+	"github.com/stellar/wallet-backend/internal/services"
 )
 
 // Blend fixture amounts, named so test suites (a later task) can assert exact values rather than
@@ -24,6 +27,13 @@ const (
 	BlendBorrowerBorrowXLM            = 3_000_000_000  // Borrower PoolSubmit: Borrow XLM (300 XLM)
 	BlendBorrowerRepayXLM             = 1_000_000_000  // Borrower PoolSubmit: Repay XLM (100 XLM)
 
+	// Phase 1 — reopener: opens, fully closes, and reopens its XLM supply and XLM debt.
+	BlendReopenerSupplyCollateralUSDC = 10_000_000_000 // Reopener PoolSubmit: SupplyCollateral USDC (1,000 USDC; backs every XLM borrow)
+	BlendReopenerSupplyXLM            = 10_000_000_000 // Reopener PoolSubmit: Supply XLM (1,000 XLM)
+	BlendReopenerBorrowXLM            = 15_000_000_000 // Reopener PoolSubmit: Borrow XLM (1,500 XLM; XLM utilization ~85%)
+	BlendReopenerResupplyXLM          = 5_000_000_000  // Reopener PoolSubmit after the full close: Supply XLM (500 XLM)
+	BlendReopenerReborrowXLM          = 7_000_000_000  // Reopener PoolSubmit after the full close: Borrow XLM (700 XLM; XLM utilization ~60%)
+
 	// Phase 2 — live-ingestion coverage (withdrawals, backstop Q4W, emissions, liquidation).
 	BlendSupplierWithdrawUSDC           = 2_000_000_000  // Supplier PoolSubmit: Withdraw USDC (200 USDC)
 	BlendSupplierWithdrawCollateralUSDC = 1_000_000_000  // Supplier PoolSubmit: WithdrawCollateral USDC (100 USDC)
@@ -31,6 +41,19 @@ const (
 	BlendFillerSupplyCollateralUSDC     = 30_000_000_000 // Filler PoolSubmit: SupplyCollateral USDC (3,000 USDC; auction headroom)
 	BlendAuctionFillPercent             = 50             // Filler PoolSubmit: FillUserLiquidationAuction percent
 	BlendAuctionRepayXLM                = 1_500_000_000  // Filler PoolSubmit: Repay XLM (150 XLM; absorbed debt)
+	BlendReopenerLiveResupplyXLM        = 1_000_000_000  // Reopener PoolSubmit after the live full close: Supply XLM (100 XLM)
+	BlendReopenerLiveReborrowXLM        = 2_000_000_000  // Reopener PoolSubmit after the live full close: Borrow XLM (200 XLM)
+
+	// BlendCurrentStateWindowSize is the --window-size BlendMigrationTestSuite passes to the
+	// current-state migration: ledgers [StartLedger+k*size, StartLedger+(k+1)*size) are written
+	// in one transaction.
+	BlendCurrentStateWindowSize = 10
+
+	// blendReopenerCloseXLM is the Repay and Withdraw amount of the reopener's full close. It
+	// exceeds the reopener's XLM debt and supply at every close, and the pool caps each request
+	// at the full balance. Repay transfers the whole amount in and refunds the excess, so the
+	// reopener's XLM balance must cover it.
+	blendReopenerCloseXLM = 30_000_000_000 // 3,000 XLM
 
 	// blendAuctionCrashedUSDCPrice is USDC's oracle price ($0.005, 7 decimals) set right before
 	// PoolNewAuction, tanking the borrower's USDC collateral value enough to become liquidatable.
@@ -47,8 +70,10 @@ const (
 
 // SubmitBlendPhase1Ops executes the Blend operations covered by the protocol-migrate
 // (history + current-state) integration path: a supplier depositing liquidity and collateral,
-// and a borrower posting collateral, borrowing, and partially repaying.
-func (s *SharedContainers) SubmitBlendPhase1Ops(ctx context.Context, t *testing.T, stack *BlendStack) {
+// a borrower posting collateral, borrowing, and partially repaying, and the reopener fully
+// closing its interest-bearing XLM positions and opening them again in a later ledger of the
+// same current-state migration window.
+func (s *SharedContainers) SubmitBlendPhase1Ops(ctx context.Context, t *testing.T, stack *BlendStack, rpcService services.RPCService) {
 	t.Helper()
 
 	s.PoolSubmit(ctx, t, stack.PoolID, stack.Supplier, []BlendRequest{
@@ -64,6 +89,61 @@ func (s *SharedContainers) SubmitBlendPhase1Ops(ctx context.Context, t *testing.
 		{RequestType: 5, Address: stack.XLMTokenID, Amount: big.NewInt(BlendBorrowerRepayXLM)},
 	})
 	log.Ctx(ctx).Info("✅ Blend phase 1: borrower posted USDC collateral, borrowed XLM, and partially repaid")
+
+	s.PoolSubmit(ctx, t, stack.PoolID, stack.Reopener, []BlendRequest{
+		{RequestType: 2, Address: stack.USDCTokenID, Amount: big.NewInt(BlendReopenerSupplyCollateralUSDC)},
+		{RequestType: 0, Address: stack.XLMTokenID, Amount: big.NewInt(BlendReopenerSupplyXLM)},
+		{RequestType: 4, Address: stack.XLMTokenID, Amount: big.NewInt(BlendReopenerBorrowXLM)},
+	})
+	log.Ctx(ctx).Info("✅ Blend phase 1: reopener posted USDC collateral, supplied XLM, and borrowed XLM")
+
+	// XLM rates accrue per second of ledger time at the ~85% utilization the reopener's borrow
+	// sets, so the full close below pays out more than was supplied and repays more than was
+	// borrowed.
+	time.Sleep(10 * time.Second)
+
+	waitForCurrentStateWindowStart(t, rpcService, stack.StartLedger)
+	s.SubmitBlendCloseAndReopen(ctx, t, stack, BlendReopenerResupplyXLM, BlendReopenerReborrowXLM, nil)
+}
+
+// waitForCurrentStateWindowStart blocks until the next ledger to close is the first ledger of a
+// current-state migration window (see BlendCurrentStateWindowSize), so the transactions
+// submitted right after it land in the same window.
+func waitForCurrentStateWindowStart(t *testing.T, rpcService services.RPCService, startLedger uint32) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		health, err := rpcService.GetHealth()
+		if err != nil {
+			return false
+		}
+		return (health.LatestLedger+1-startLedger)%BlendCurrentStateWindowSize == 0
+	}, 30*time.Second, 100*time.Millisecond, "waiting for the start of a current-state migration window")
+}
+
+// SubmitBlendCloseAndReopen has the reopener fully close its XLM supply and XLM debt in one
+// transaction, then open both again in a later ledger by supplying supplyXLM and borrowing
+// borrowXLM. afterClose, if non-nil, runs between the two transactions.
+func (s *SharedContainers) SubmitBlendCloseAndReopen(ctx context.Context, t *testing.T, stack *BlendStack, supplyXLM, borrowXLM int64, afterClose func()) {
+	t.Helper()
+
+	// Repay comes first: the reopener's debt holds most of the XLM reserve's utilization, and
+	// Withdraw fails if it leaves the reserve at or above 100%.
+	s.PoolSubmit(ctx, t, stack.PoolID, stack.Reopener, []BlendRequest{
+		{RequestType: 5, Address: stack.XLMTokenID, Amount: big.NewInt(blendReopenerCloseXLM)},
+		{RequestType: 1, Address: stack.XLMTokenID, Amount: big.NewInt(blendReopenerCloseXLM)},
+	})
+	log.Ctx(ctx).Info("✅ Blend: reopener repaid its whole XLM debt and withdrew its whole XLM supply")
+
+	if afterClose != nil {
+		afterClose()
+	}
+
+	s.PoolSubmit(ctx, t, stack.PoolID, stack.Reopener, []BlendRequest{
+		{RequestType: 0, Address: stack.XLMTokenID, Amount: big.NewInt(supplyXLM)},
+		{RequestType: 4, Address: stack.XLMTokenID, Amount: big.NewInt(borrowXLM)},
+	})
+	log.Ctx(ctx).Info("✅ Blend: reopener supplied and borrowed XLM again")
 }
 
 // SubmitBlendPhase2Ops executes the Blend operations covered by live ingestion: withdrawals,
