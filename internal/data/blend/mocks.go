@@ -114,6 +114,14 @@ func (m *ReserveModelMock) BatchUpdateConfig(ctx context.Context, dbTx pgx.Tx, r
 	return args.Error(0)
 }
 
+func (m *ReserveModelMock) GetAssetIndexes(ctx context.Context, dbTx pgx.Tx, poolIDs []string) ([]ReserveAssetIndex, error) {
+	args := m.Called(ctx, dbTx, poolIDs)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]ReserveAssetIndex), args.Error(1)
+}
+
 // BackstopPositionModelMock mocks BackstopPositionModelInterface.
 type BackstopPositionModelMock struct {
 	mock.Mock

@@ -313,6 +313,64 @@ func TestPositionModel_BatchApplyNetDeltas(t *testing.T) {
 		assert.Equal(t, "0", row.NetBorrowed, "bad-debt fold must replace, not add")
 	})
 
+	t.Run("ZeroSupplied replaces net_supplied instead of adding", func(t *testing.T) {
+		// Withdraw-everything leaves a negative basis (-5 = interest taken out);
+		// the reset replaces it with the deposits made after the exit.
+		userAddr := keypair.MustRandom().Address()
+		insertPosition(t, ctx, pool, poolAddr, userAddr, 3, "0", "0", "0", "-5", "500")
+
+		runInTx(t, ctx, pool, func(tx pgx.Tx) {
+			require.NoError(t, m.BatchApplyNetDeltas(ctx, tx, []blend.PositionNetDelta{{
+				Pool: poolAddr, User: userAddr, Asset: assetAddr,
+				NetSuppliedDelta: "50", NetBorrowedDelta: "100", ZeroSupplied: true, LedgerNumber: 45,
+			}}))
+		})
+
+		row, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 3)
+		require.True(t, ok)
+		assert.Equal(t, "50", row.NetSupplied, "supply-side reset must replace, not add")
+		assert.Equal(t, "600", row.NetBorrowed, "the debt side keeps adding")
+	})
+
+	t.Run("both Zero flags replace both sides", func(t *testing.T) {
+		userAddr := keypair.MustRandom().Address()
+		insertPosition(t, ctx, pool, poolAddr, userAddr, 3, "0", "0", "0", "-5", "-3")
+
+		runInTx(t, ctx, pool, func(tx pgx.Tx) {
+			require.NoError(t, m.BatchApplyNetDeltas(ctx, tx, []blend.PositionNetDelta{{
+				Pool: poolAddr, User: userAddr, Asset: assetAddr,
+				NetSuppliedDelta: "0", NetBorrowedDelta: "70", ZeroSupplied: true, ZeroBorrowed: true, LedgerNumber: 46,
+			}}))
+		})
+
+		row, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 3)
+		require.True(t, ok)
+		assert.Equal(t, "0", row.NetSupplied)
+		assert.Equal(t, "70", row.NetBorrowed)
+	})
+
+	t.Run("auction adjustments add on top of a reset basis", func(t *testing.T) {
+		userAddr := keypair.MustRandom().Address()
+		insertPosition(t, ctx, pool, poolAddr, userAddr, 3, "0", "0", "0", "900", "400")
+
+		runInTx(t, ctx, pool, func(tx pgx.Tx) {
+			require.NoError(t, m.BatchApplyNetDeltas(ctx, tx, []blend.PositionNetDelta{{
+				Pool: poolAddr, User: userAddr, Asset: assetAddr,
+				NetSuppliedDelta: "0", NetBorrowedDelta: "0", ZeroSupplied: true, ZeroBorrowed: true, LedgerNumber: 47,
+			}}))
+			require.NoError(t, m.ApplyAuctionAdjustments(ctx, tx, []blend.PositionAuctionAdjustment{{
+				Pool: poolAddr, User: userAddr, Asset: assetAddr,
+				LotBTokensDelta: "1000", BidDTokensDelta: "2000", LedgerNumber: 47,
+			}}))
+		})
+
+		// 1000 b-tokens * 1.1 = 1100; 2000 d-tokens * 1.05 = 2100.
+		row, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 3)
+		require.True(t, ok)
+		assert.Equal(t, "1100", row.NetSupplied)
+		assert.Equal(t, "2100", row.NetBorrowed)
+	})
+
 	t.Run("unknown asset with no blend_reserves row changes nothing and errors nothing", func(t *testing.T) {
 		userAddr := keypair.MustRandom().Address()
 		insertPosition(t, ctx, pool, poolAddr, userAddr, 3, "0", "0", "0", "1000", "500")
