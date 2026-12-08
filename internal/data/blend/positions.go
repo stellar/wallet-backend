@@ -47,8 +47,8 @@ type Position struct {
 }
 
 // PositionPresence carries the set of reserve indexes still present in a user's
-// Positions entry for a pool, so absent indexes can be zeroed (a partial exit
-// keeps the row for cost-basis history instead of deleting it).
+// Positions entry for a pool, so absent indexes can be zeroed (leaving one
+// reserve keeps its row, with zero token columns, while the entry exists).
 type PositionPresence struct {
 	Pool, User     string
 	PresentIndexes []int32
@@ -67,14 +67,18 @@ type PositionSnapshot struct {
 	LedgerNumber      uint32
 }
 
-// PositionNetDelta is a signed, additive delta against the cost-basis columns
-// for one (pool, user, asset). ZeroBorrowed, when true, replaces net_borrowed
-// with NetBorrowedDelta instead of adding to it (used to fold a bad_debt event,
-// which resets liability cost basis rather than accumulating against it).
+// PositionNetDelta is a signed delta against the cost-basis columns for one
+// (pool, user, asset). A delta is added to the stored value unless its side's
+// Zero flag is set: ZeroSupplied replaces net_supplied with NetSuppliedDelta,
+// and ZeroBorrowed replaces net_borrowed with NetBorrowedDelta. A flag is set
+// when the account fully exited that side of the reserve (or a bad_debt event
+// cleared its liability) within the batch, and the delta then holds only what
+// came after the exit.
 type PositionNetDelta struct {
 	Pool, User, Asset string
 	NetSuppliedDelta  string
 	NetBorrowedDelta  string
+	ZeroSupplied      bool
 	ZeroBorrowed      bool
 	LedgerNumber      uint32
 }
@@ -101,8 +105,9 @@ type PositionModelInterface interface {
 	// BatchUpsertSnapshots upserts current token holdings. Cost-basis columns are
 	// left at their existing (or default) value.
 	BatchUpsertSnapshots(ctx context.Context, dbTx pgx.Tx, rows []PositionSnapshot) error
-	// BatchApplyNetDeltas accumulates signed cost-basis deltas server-side, resolving
-	// each delta's asset to a reserve_index via blend_reserves.
+	// BatchApplyNetDeltas applies signed cost-basis deltas server-side, resolving
+	// each delta's asset to a reserve_index via blend_reserves. A delta replaces
+	// the stored value instead of adding to it on a side whose Zero flag is set.
 	BatchApplyNetDeltas(ctx context.Context, dbTx pgx.Tx, deltas []PositionNetDelta) error
 	// ApplyAuctionAdjustments values protocol-token auction fills at the reserve's
 	// current rates and applies the resulting underlying amounts to cost basis.
@@ -288,7 +293,7 @@ func (m *PositionModel) BatchUpsertSnapshots(ctx context.Context, dbTx pgx.Tx, r
 	return nil
 }
 
-// BatchApplyNetDeltas accumulates signed cost-basis deltas server-side
+// BatchApplyNetDeltas applies signed cost-basis deltas server-side
 // (net_supplied/net_borrowed := existing + delta), resolving each delta's asset
 // to a reserve_index via blend_reserves. Deltas whose asset has no matching
 // blend_reserves row for the pool are silently skipped (0 rows affected).
@@ -299,14 +304,16 @@ func (m *PositionModel) BatchUpsertSnapshots(ctx context.Context, dbTx pgx.Tx, r
 // against — before applying deltas in the same transaction. PersistCurrentState
 // enforces this ordering (reserves -> snapshots -> net deltas).
 //
-// ZeroBorrowed, when true, replaces net_borrowed with NetBorrowedDelta instead
-// of adding to it — used to fold a bad_debt event, which resets the borrower's
-// liability cost basis rather than accumulating against it.
+// ZeroSupplied and ZeroBorrowed, when true, replace net_supplied and
+// net_borrowed with the row's delta instead of adding to the stored value. The
+// caller sets them for a side the account fully exited within the batch (and
+// ZeroBorrowed for a bad_debt event), so the cost basis of a closed position
+// does not carry over to the next one.
 //
 // Each (Pool, User, Asset) key must appear at most once per batch: Postgres's
 // UPDATE ... FROM applies only ONE matching source row per target row, so a
 // duplicate key would silently drop deltas. Duplicates can't be merged here
-// either — ZeroBorrowed makes combination order-dependent, and the batch
+// either — the Zero flags make combination order-dependent, and the batch
 // carries no ordering — so the caller must pre-aggregate (the processor's
 // staged fold does) and duplicates are rejected with an error.
 func (m *PositionModel) BatchApplyNetDeltas(ctx context.Context, dbTx pgx.Tx, deltas []PositionNetDelta) error {
@@ -321,6 +328,7 @@ func (m *PositionModel) BatchApplyNetDeltas(ctx context.Context, dbTx pgx.Tx, de
 	assets := make([][]byte, len(deltas))
 	netSuppliedDeltas := make([]string, len(deltas))
 	netBorrowedDeltas := make([]string, len(deltas))
+	zeroSuppliedFlags := make([]bool, len(deltas))
 	zeroBorrowedFlags := make([]bool, len(deltas))
 	ledgers := make([]int32, len(deltas))
 	seen := make(map[PoolUserKey]map[string]struct{}, len(deltas))
@@ -350,21 +358,23 @@ func (m *PositionModel) BatchApplyNetDeltas(ctx context.Context, dbTx pgx.Tx, de
 		assets[i] = assetBytes
 		netSuppliedDeltas[i] = d.NetSuppliedDelta
 		netBorrowedDeltas[i] = d.NetBorrowedDelta
+		zeroSuppliedFlags[i] = d.ZeroSupplied
 		zeroBorrowedFlags[i] = d.ZeroBorrowed
 		ledgers[i] = int32(d.LedgerNumber)
 	}
 
 	const applyQuery = `
 		UPDATE blend_positions p SET
-			net_supplied = (p.net_supplied::numeric + u.ns_delta::numeric)::text,
+			net_supplied = CASE WHEN u.zero_supplied THEN u.ns_delta
+				ELSE (p.net_supplied::numeric + u.ns_delta::numeric)::text END,
 			net_borrowed = CASE WHEN u.zero_borrowed THEN u.nb_delta
 				ELSE (p.net_borrowed::numeric + u.nb_delta::numeric)::text END,
 			last_modified_ledger = GREATEST(p.last_modified_ledger, u.ledger)
-		FROM UNNEST($1::bytea[], $2::bytea[], $3::bytea[], $4::text[], $5::text[], $6::boolean[], $7::integer[])
-			AS u(pool, usr, asset, ns_delta, nb_delta, zero_borrowed, ledger)
+		FROM UNNEST($1::bytea[], $2::bytea[], $3::bytea[], $4::text[], $5::text[], $6::boolean[], $7::boolean[], $8::integer[])
+			AS u(pool, usr, asset, ns_delta, nb_delta, zero_supplied, zero_borrowed, ledger)
 		JOIN blend_reserves r ON r.pool_contract_id = u.pool AND r.asset_contract_id = u.asset
 		WHERE p.pool_contract_id = u.pool AND p.user_account_id = u.usr AND p.reserve_index = r.reserve_index`
-	if _, err := dbTx.Exec(ctx, applyQuery, pools, users, assets, netSuppliedDeltas, netBorrowedDeltas, zeroBorrowedFlags, ledgers); err != nil {
+	if _, err := dbTx.Exec(ctx, applyQuery, pools, users, assets, netSuppliedDeltas, netBorrowedDeltas, zeroSuppliedFlags, zeroBorrowedFlags, ledgers); err != nil {
 		m.Metrics.QueryErrors.WithLabelValues("BatchApplyNetDeltas", positionsTable, utils.GetDBErrorType(err)).Inc()
 		return fmt.Errorf("applying blend position net deltas: %w", err)
 	}

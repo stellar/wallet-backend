@@ -514,3 +514,44 @@ func TestReserveModel_BatchUpdateConfig(t *testing.T) {
 		require.NoError(t, m.BatchUpdateConfig(ctx, nil, nil))
 	})
 }
+
+func TestReserveModel_GetAssetIndexes(t *testing.T) {
+	ctx, pool, m, cleanup := newReservesFixture(t)
+	defer cleanup()
+
+	poolA := keypair.MustRandom().Address()
+	poolB := keypair.MustRandom().Address()
+	otherPool := keypair.MustRandom().Address()
+	assetA0 := keypair.MustRandom().Address()
+	assetA1 := keypair.MustRandom().Address()
+	assetB0 := keypair.MustRandom().Address()
+
+	runInTx(t, ctx, pool, func(tx pgx.Tx) {
+		require.NoError(t, m.BatchUpsert(ctx, tx, []blend.Reserve{
+			fullReserve(poolA, assetA0, 0, 10),
+			fullReserve(poolB, assetB0, 0, 10),
+			fullReserve(otherPool, keypair.MustRandom().Address(), 0, 10),
+		}))
+	})
+
+	t.Run("returns the reserves of the requested pools, including ones written in the same transaction", func(t *testing.T) {
+		tx, err := pool.Begin(ctx)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		require.NoError(t, m.BatchUpsert(ctx, tx, []blend.Reserve{fullReserve(poolA, assetA1, 1, 11)}))
+		got, err := m.GetAssetIndexes(ctx, tx, []string{poolA, poolB})
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []blend.ReserveAssetIndex{
+			{Pool: poolA, Asset: assetA0, ReserveIndex: 0},
+			{Pool: poolA, Asset: assetA1, ReserveIndex: 1},
+			{Pool: poolB, Asset: assetB0, ReserveIndex: 0},
+		}, got)
+	})
+
+	t.Run("returns nothing without querying when no pools are given", func(t *testing.T) {
+		got, err := m.GetAssetIndexes(ctx, nil, nil)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+}
