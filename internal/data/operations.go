@@ -367,6 +367,58 @@ func (m *OperationModel) BatchGetByStateChangeIDs(ctx context.Context, scToIDs [
 	return operationsWithStateChanges, nil
 }
 
+// OperationRef locates one operations row for BatchMarkUnsuccessful.
+type OperationRef struct {
+	ID              int64
+	LedgerCreatedAt time.Time
+}
+
+// BatchMarkUnsuccessful sets successful = false on existing rows by id. Rows already false
+// are left unwritten, so a second call writes nothing. The rows may live in compressed
+// chunks: TimescaleDB decompresses only the batches the UPDATE touches. The
+// partition-column bounds prune chunks whether compressed or not, which needs a plan built
+// from their values. The data migration runner sets up dbTx for both: it lifts the
+// per-transaction decompression limit and rules out a cached generic plan.
+func (m *OperationModel) BatchMarkUnsuccessful(ctx context.Context, dbTx pgx.Tx, rows []OperationRef) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(rows))
+	from, to := rows[0].LedgerCreatedAt, rows[0].LedgerCreatedAt
+	for i, r := range rows {
+		ids[i] = r.ID
+		if r.LedgerCreatedAt.Before(from) {
+			from = r.LedgerCreatedAt
+		}
+		if r.LedgerCreatedAt.After(to) {
+			to = r.LedgerCreatedAt
+		}
+	}
+
+	// The ids are a filter on operations, not a table joined to it. With a join the planner
+	// may compare every row of the time range with every id, which does not finish on a
+	// day of mainnet operations; with a filter it can only look the ids up.
+	const query = `
+		UPDATE operations o SET successful = false
+		WHERE o.id = ANY($1::bigint[]) AND o.ledger_created_at BETWEEN $2 AND $3 AND o.successful
+	`
+	start := time.Now()
+	err := func() error {
+		if _, execErr := dbTx.Exec(ctx, query, ids, from, to); execErr != nil {
+			return fmt.Errorf("marking operations unsuccessful: %w", execErr)
+		}
+		return nil
+	}()
+	m.Metrics.QueryDuration.WithLabelValues("BatchMarkUnsuccessful", "operations").Observe(time.Since(start).Seconds())
+	m.Metrics.BatchSize.WithLabelValues("BatchMarkUnsuccessful", "operations").Observe(float64(len(rows)))
+	m.Metrics.QueriesTotal.WithLabelValues("BatchMarkUnsuccessful", "operations").Inc()
+	if err != nil {
+		m.Metrics.QueryErrors.WithLabelValues("BatchMarkUnsuccessful", "operations", utils.GetDBErrorType(err)).Inc()
+		return err
+	}
+	return nil
+}
+
 // BatchCopy inserts operations using pgx's binary COPY protocol.
 // Uses pgx.Tx for binary format which is faster than lib/pq's text format.
 // Uses native pgtype types for optimal performance (see https://github.com/jackc/pgx/issues/763).
