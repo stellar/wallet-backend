@@ -260,19 +260,10 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	s.Assert().Nil(historyRow, "the history data migration should not be recorded before it runs")
 
 	// ------------------------------------------------------------------
-	// Phase 2: protocol-setup marks BLEND's classification status.
-	// ------------------------------------------------------------------
-	exitCode, logs, err := s.testEnv.Containers.RunWalletBackendCommand(ctx,
-		"wallet-backend-blend-protocol-setup", "protocol-setup --protocol-id "+blendProtocolID, nil)
-	s.Require().NoError(err)
-	s.Require().Zerof(exitCode, "protocol-setup should exit 0 (see `docker logs wallet-backend-blend-protocol-setup`); logs:\n%s", logs)
-
-	// ------------------------------------------------------------------
-	// Phase 3: protocol-migrate current-state (from the stack's start
-	// ledger) and protocol-migrate history (from oldest_ingest_ledger),
-	// both against the datastore backend fed by a host-side exporter —
-	// see data_migration_test.go's TestProtocolSetupThenCurrentStateMigration
-	// for the full rationale.
+	// Phase 2: data-migrate run blend-current-state (from the stack's start
+	// ledger) and data-migrate run blend-history (below the boundary ledger
+	// the live ingester sets), both against the datastore backend fed by a
+	// host-side exporter. See data_migration_test.go for the full rationale.
 	// ------------------------------------------------------------------
 	oldestLedger, err := models.IngestStore.Get(ctx, data.OldestLedgerCursorName)
 	s.Require().NoError(err)
@@ -287,12 +278,13 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	stopExporter := infrastructure.StartLedgerExporter(s.T(), rpcURL, objectStoreEndpoint, oldestLedger)
 	defer stopExporter()
 
-	currentStateCmd := fmt.Sprintf("protocol-migrate current-state --protocol-id %s "+
-		"--ledger-backend-type datastore --start-ledger %d --window-size 10", blendProtocolID, stack.StartLedger)
-	exitCode, logs, err = s.testEnv.Containers.RunWalletBackendCommand(ctx,
-		"wallet-backend-blend-protocol-migrate-current-state", currentStateCmd, s.testEnv.Containers.DatastoreEnv())
+	// The first run for the protocol also sets BLEND's classification status.
+	currentStateCmd := fmt.Sprintf("data-migrate run blend-current-state "+
+		"--ledger-backend-type datastore --start-ledger %d --window-size 10", stack.StartLedger)
+	exitCode, logs, err := s.testEnv.Containers.RunWalletBackendCommand(ctx,
+		"wallet-backend-blend-data-migrate-current-state", currentStateCmd, s.testEnv.Containers.DatastoreEnv())
 	s.Require().NoError(err)
-	s.Require().Zerof(exitCode, "protocol-migrate current-state should exit 0 (see `docker logs wallet-backend-blend-protocol-migrate-current-state`); logs:\n%s", logs)
+	s.Require().Zerof(exitCode, "data-migrate run blend-current-state should exit 0 (see `docker logs wallet-backend-blend-data-migrate-current-state`); logs:\n%s", logs)
 
 	// The run asks for the history, waits for the live ingester to set the boundary
 	// ledger (it looks every 100 ledgers), then writes the ledgers below it.
