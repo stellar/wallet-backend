@@ -67,9 +67,8 @@ func TestEncodeDecodeMemo(t *testing.T) {
 			assert.Equal(t, tc.wantType, gotType)
 			assert.Equal(t, tc.wantBytes, gotBytes)
 
-			gotName, gotValue, err := DecodeMemo(gotType, gotBytes)
+			gotValue, err := DecodeMemo(gotType, gotBytes)
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantName, gotName)
 			assert.Equal(t, tc.wantValue, gotValue)
 
 			gotTypeName, err := MemoTypeName(gotType)
@@ -80,11 +79,11 @@ func TestEncodeDecodeMemo(t *testing.T) {
 }
 
 func TestDecodeMemo_malformed(t *testing.T) {
-	_, _, err := DecodeMemo(2, []byte{1, 2, 3})
+	_, err := DecodeMemo(2, []byte{1, 2, 3})
 	require.ErrorContains(t, err, "memo id value has 3 bytes")
-	_, _, err = DecodeMemo(3, []byte(strings.Repeat("x", 31)))
+	_, err = DecodeMemo(3, []byte(strings.Repeat("x", 31)))
 	require.ErrorContains(t, err, "memo hash value has 31 bytes")
-	_, _, err = DecodeMemo(9, nil)
+	_, err = DecodeMemo(9, nil)
 	require.ErrorContains(t, err, "unknown memo type 9")
 	_, err = MemoTypeName(9)
 	require.ErrorContains(t, err, "unknown memo type 9")

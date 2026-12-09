@@ -40,7 +40,7 @@ func (r *transactionResolver) Memo(ctx context.Context, obj *types.Transaction) 
 	if obj.MemoType == nil {
 		return nil, nil
 	}
-	_, value, err := utils.DecodeMemo(*obj.MemoType, obj.Memo)
+	value, err := utils.DecodeMemo(*obj.MemoType, obj.Memo)
 	if err != nil {
 		return nil, fmt.Errorf("decoding memo of transaction %s: %w", obj.Hash.String(), err)
 	}

@@ -60,33 +60,29 @@ func MemoTypeName(memoType int16) (string, error) {
 	}
 }
 
-// DecodeMemo maps the storage form back to the API form: the MemoType enum name and the
-// value rendered as text (TEXT as UTF-8 with invalid sequences replaced, ID as a decimal
-// string, HASH/RETURN as hex), nil for NONE.
-func DecodeMemo(memoType int16, value []byte) (string, *string, error) {
+// DecodeMemo maps the storage form back to the API value: TEXT as UTF-8 with invalid
+// sequences replaced, ID as a decimal string, HASH/RETURN as hex, and nil for NONE.
+func DecodeMemo(memoType int16, value []byte) (*string, error) {
 	switch xdr.MemoType(memoType) {
 	case xdr.MemoTypeMemoNone:
-		return MemoTypeNone, nil, nil
+		return nil, nil
 	case xdr.MemoTypeMemoText:
 		s := strings.ToValidUTF8(string(value), "�")
-		return MemoTypeText, &s, nil
+		return &s, nil
 	case xdr.MemoTypeMemoId:
 		if len(value) != 8 {
-			return "", nil, fmt.Errorf("memo id value has %d bytes, want 8", len(value))
+			return nil, fmt.Errorf("memo id value has %d bytes, want 8", len(value))
 		}
 		s := strconv.FormatUint(binary.BigEndian.Uint64(value), 10)
-		return MemoTypeID, &s, nil
+		return &s, nil
 	case xdr.MemoTypeMemoHash, xdr.MemoTypeMemoReturn:
 		if len(value) != 32 {
-			return "", nil, fmt.Errorf("memo hash value has %d bytes, want 32", len(value))
+			return nil, fmt.Errorf("memo hash value has %d bytes, want 32", len(value))
 		}
 		s := hex.EncodeToString(value)
-		if xdr.MemoType(memoType) == xdr.MemoTypeMemoHash {
-			return MemoTypeHash, &s, nil
-		}
-		return MemoTypeReturn, &s, nil
+		return &s, nil
 	default:
-		return "", nil, fmt.Errorf("unknown memo type %d", memoType)
+		return nil, fmt.Errorf("unknown memo type %d", memoType)
 	}
 }
 
