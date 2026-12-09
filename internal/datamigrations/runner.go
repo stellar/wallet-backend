@@ -140,7 +140,19 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 		return nil
 	}
 
-	if err = r.walk(ctx, targets); err != nil {
+	// The session staying alive means the lock is still held: the run never unlocks it. A
+	// database failover ends the session on the server without this process seeing the
+	// connection drop, which releases the lock while the run goes on through other pool
+	// connections.
+	checkLock := func(probeCtx context.Context) error {
+		var one int
+		if probeErr := conn.QueryRow(probeCtx, "SELECT 1").Scan(&one); probeErr != nil {
+			return fmt.Errorf("the data migration lock session is no longer alive, so another run may hold the lock: %w", probeErr)
+		}
+		return nil
+	}
+
+	if err = r.walk(ctx, targets, checkLock); err != nil {
 		// A cancelled run (SIGTERM) did not fail: the next run resumes.
 		if ctx.Err() == nil {
 			for _, t := range targets {
@@ -172,8 +184,9 @@ func targetNames(targets []*target) string {
 }
 
 // walk rewrites the ledgers from the highest cursor down to the oldest ingested ledger,
-// recompresses the chunks it wrote, and marks every target done.
-func (r *Runner) walk(ctx context.Context, targets []*target) error {
+// recompresses the chunks it wrote, and marks every target done. It calls checkLock before
+// each slice and stops when it fails.
+func (r *Runner) walk(ctx context.Context, targets []*target, checkLock func(context.Context) error) error {
 	name := targetNames(targets)
 	var cursor uint32
 	var tables []string
@@ -226,6 +239,9 @@ func (r *Runner) walk(ctx context.Context, targets []*target) error {
 			lo = cursor - span
 		}
 
+		if err = checkLock(ctx); err != nil {
+			return err
+		}
 		start := time.Now()
 		loClosedAt, err := r.runSlice(ctx, targets, lo, hi)
 		if err != nil {

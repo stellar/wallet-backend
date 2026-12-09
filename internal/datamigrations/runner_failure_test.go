@@ -360,6 +360,27 @@ func TestRunner_RecordsWhyARunStopped(t *testing.T) {
 			wantCursor: func(*runnerFixture) uint32 { return 108 },
 		},
 		{
+			name: "lock_session_ends",
+			setup: func(t *testing.T, f *runnerFixture) {
+				// The session holding the run's lock ends, as in a database failover, while
+				// the first slice [108, 111] is read (factory call 2, after the preflight
+				// read). That slice still commits through other connections.
+				f.onFactory = func(calls int) {
+					if calls == 2 {
+						var terminated bool
+						err := f.pool.QueryRow(ctx, `
+							SELECT pg_terminate_backend(pid) FROM pg_locks
+							WHERE locktype = 'advisory' AND granted AND (classid::bigint << 32 | objid::bigint) = $1`,
+							int64(lockID())).Scan(&terminated)
+						assert.NoError(t, err)
+						assert.True(t, terminated)
+					}
+				}
+			},
+			wantErr:    "the data migration lock session is no longer alive",
+			wantCursor: func(*runnerFixture) uint32 { return 108 },
+		},
+		{
 			name: "completion_cannot_be_recorded",
 			setup: func(t *testing.T, f *runnerFixture) {
 				_, err := f.pool.Exec(ctx, `
