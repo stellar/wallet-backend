@@ -31,6 +31,10 @@ concurrency:
   group: build-cnpg-timescaledb-${{ inputs.environment }}-pg${{ inputs.pg_major }}-tsdb${{ inputs.tsdb_version }}
   cancel-in-progress: false
 
+# This workflow does not use the Actions cache. Block all cache access to
+# prevent cache poisoning.
+cache-mode: none
+
 jobs:
   build-and-push:
     runs-on: ubuntu-latest

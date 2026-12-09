@@ -49,7 +49,7 @@ Every hypertable is partitioned on `ledger_created_at` with 1-day chunks and use
 | `transactions_accounts` | `ledger_created_at DESC, tx_to_id DESC` | `account_id` | none | `tx_to_id` |
 | `operations` | `ledger_created_at DESC, id DESC` | none | `bloom(operation_type)` | `id` |
 | `operations_accounts` | `ledger_created_at DESC, operation_id DESC` | `account_id` | none | `operation_id` |
-| `state_changes` | `ledger_created_at DESC, to_id DESC, operation_id DESC, state_change_id DESC` | `account_id` | `bloom(state_change_category)`, `bloom(state_change_reason)` | `to_id`, `operation_id` |
+| `state_changes` | `ledger_created_at DESC, to_id DESC, operation_id DESC, state_change_id DESC` | `account_id` | `bloom(ledger_created_at, to_id)`, `bloom(ledger_created_at, operation_id)`, `bloom(state_change_category)`, `bloom(state_change_reason)` | `to_id`, `operation_id` |
 
 What each setting buys:
 

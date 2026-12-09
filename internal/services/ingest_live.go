@@ -13,6 +13,7 @@ import (
 	set "github.com/deckarep/golang-set/v2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stellar/go-stellar-sdk/ingest"
 	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
 	"github.com/stellar/go-stellar-sdk/support/log"
@@ -64,10 +65,45 @@ func (h protocolHistorySink) persist(ctx context.Context, processor ProtocolProc
 }
 
 // persistSibling is one sibling transaction: the table family it owns and the
-// per-ledger writes it streams.
+// writes it streams for a batch of ledgers.
 type persistSibling struct {
 	name string
-	run  func(ctx context.Context, dbTx pgx.Tx, it *processedLedger) error
+	run  func(ctx context.Context, dbTx pgx.Tx, items []processedLedger) error
+}
+
+// concatCopyRows concatenates the batch's prebuilt COPY rows in item order.
+// Per-ledger rows are already in primary-key order and the parent tables'
+// keys are ledger-monotonic, so item-order concatenation preserves global
+// order for them; the account-link tables become at most batch-size sorted
+// runs, which walk the btree exactly as the sequential per-ledger COPYs did.
+// With a single item the buffer's live slice passes through uncopied; callers
+// must treat the result as read-only.
+func concatCopyRows(items []processedLedger, get func(*indexer.IndexerBuffer) [][]any) [][]any {
+	if len(items) == 1 {
+		return get(items[0].buffer)
+	}
+	total := 0
+	for i := range items {
+		total += len(get(items[i].buffer))
+	}
+	rows := make([][]any, 0, total)
+	for i := range items {
+		rows = append(rows, get(items[i].buffer)...)
+	}
+	return rows
+}
+
+// batchTransactions returns the batch's transactions in item order, for the
+// transaction_hashes rows.
+func batchTransactions(items []processedLedger) []*types.Transaction {
+	if len(items) == 1 {
+		return items[0].buffer.GetTransactions()
+	}
+	var txs []*types.Transaction
+	for i := range items {
+		txs = append(txs, items[i].buffer.GetTransactions()...)
+	}
+	return txs
 }
 
 // persistSiblings builds the sibling set persistLedgerData streams
@@ -79,22 +115,50 @@ type persistSibling struct {
 // protocol history through — see protocolHistorySink.
 func (m *ingestService) persistSiblings(stateChangesMu *sync.Mutex) []persistSibling {
 	return []persistSibling{
-		{"transactions", func(ctx context.Context, dbTx pgx.Tx, it *processedLedger) error {
-			return m.insertTransactions(ctx, dbTx, it.buffer.GetTransactions())
+		// The five bulk siblings stream the COPY rows the process stage
+		// prebuilt on each buffer (IndexerBuffer.BuildCopyRows): no row is
+		// built or encoded on a persist connection's critical path. Each runs
+		// ONE COPY per table per batch over the batch's concatenated rows
+		// (concatCopyRows), so a coalesced batch pays one COPY setup and
+		// teardown round trip per table instead of one per ledger. The
+		// backfill path has no process/persist split and keeps using the
+		// BatchCopy compositions instead.
+		{"transactions", func(ctx context.Context, dbTx pgx.Tx, items []processedLedger) error {
+			if _, err := m.models.Transactions.CopyRows(ctx, dbTx, concatCopyRows(items, (*indexer.IndexerBuffer).GetTransactionCopyRows)); err != nil {
+				return fmt.Errorf("batch inserting transactions: %w", err)
+			}
+			// The transaction_hashes lookup rows go on the same transaction, so
+			// a transaction and its lookup row commit together.
+			if _, err := m.models.Transactions.BatchCopyHashes(ctx, dbTx, batchTransactions(items)); err != nil {
+				return fmt.Errorf("batch inserting transaction hashes: %w", err)
+			}
+			return nil
 		}},
-		{"transactions_accounts", func(ctx context.Context, dbTx pgx.Tx, it *processedLedger) error {
-			return m.insertTransactionsAccounts(ctx, dbTx, it.buffer.GetTransactions(), it.buffer.GetTransactionsParticipants())
+		{"transactions_accounts", func(ctx context.Context, dbTx pgx.Tx, items []processedLedger) error {
+			if _, err := m.models.Transactions.CopyAccountRows(ctx, dbTx, concatCopyRows(items, (*indexer.IndexerBuffer).GetTransactionAccountCopyRows)); err != nil {
+				return fmt.Errorf("batch inserting transactions accounts: %w", err)
+			}
+			return nil
 		}},
-		{"operations", func(ctx context.Context, dbTx pgx.Tx, it *processedLedger) error {
-			return m.insertOperations(ctx, dbTx, it.buffer.GetOperations())
+		{"operations", func(ctx context.Context, dbTx pgx.Tx, items []processedLedger) error {
+			if _, err := m.models.Operations.CopyRows(ctx, dbTx, concatCopyRows(items, (*indexer.IndexerBuffer).GetOperationCopyRows)); err != nil {
+				return fmt.Errorf("batch inserting operations: %w", err)
+			}
+			return nil
 		}},
-		{"operations_accounts", func(ctx context.Context, dbTx pgx.Tx, it *processedLedger) error {
-			return m.insertOperationsAccounts(ctx, dbTx, it.buffer.GetOperations(), it.buffer.GetOperationsParticipants())
+		{"operations_accounts", func(ctx context.Context, dbTx pgx.Tx, items []processedLedger) error {
+			if _, err := m.models.Operations.CopyAccountRows(ctx, dbTx, concatCopyRows(items, (*indexer.IndexerBuffer).GetOperationAccountCopyRows)); err != nil {
+				return fmt.Errorf("batch inserting operations accounts: %w", err)
+			}
+			return nil
 		}},
-		{"state_changes", func(ctx context.Context, dbTx pgx.Tx, it *processedLedger) error {
+		{"state_changes", func(ctx context.Context, dbTx pgx.Tx, items []processedLedger) error {
 			stateChangesMu.Lock()
 			defer stateChangesMu.Unlock()
-			return m.insertStateChanges(ctx, dbTx, it.buffer.GetStateChanges())
+			if _, err := m.models.StateChanges.CopyRows(ctx, dbTx, concatCopyRows(items, (*indexer.IndexerBuffer).GetStateChangeCopyRows)); err != nil {
+				return fmt.Errorf("batch inserting state changes: %w", err)
+			}
+			return nil
 		}},
 	}
 }
@@ -116,8 +180,8 @@ func batchLabel(items []processedLedger) string {
 // (contracts, classification, protocol current state, every balance family)
 // and the cursor — protocol history rows ride the state_changes sibling —
 // ledger by ledger in order: the per-protocol CAS chain advances N-1 → N
-// inside the transaction, and the guarded cursor's final value is the
-// batch's last ledger. All the slow work happens uncommitted and invisible;
+// inside the transaction, and one guarded cursor update after the last
+// ledger sets the batch's last value. All the slow work happens uncommitted and invisible;
 // only after every stream and the coordinator succeed do the commits fire,
 // siblings first and the coordinating transaction strictly last. The cursor
 // it carries is the authority: the only crash state this ordering can
@@ -134,10 +198,20 @@ func batchLabel(items []processedLedger) string {
 func (m *ingestService) persistLedgerData(ctx context.Context, items []processedLedger, plan *ClassificationPlan) error {
 	label := batchLabel(items)
 
-	// The sibling transactions and the coordinating transaction are all opened
-	// up front on this goroutine, so ownership at the commit barrier below is
-	// deterministic; the deferred rollbacks tolerate ErrTxClosed and so are
-	// no-ops for whatever committed.
+	// The siblings stream only the rows the process stage prebuilt. A buffer
+	// without them would commit its ledger's cursor with no history rows.
+	for i := range items {
+		if !items[i].buffer.CopyRowsBuilt() {
+			return fmt.Errorf("persisting %s: ledger %d reached persist without prebuilt COPY rows", label, items[i].seq)
+		}
+	}
+
+	// Every transaction is owned by this goroutine: the coordinating
+	// transaction opens here, the sibling transactions land in slices this
+	// goroutine reads once their setup goroutines finish, and all the cleanup
+	// defers are registered on this frame — so ownership at the commit barrier
+	// below is deterministic. The deferred rollbacks tolerate ErrTxClosed and
+	// so are no-ops for whatever committed.
 	coordTx, err := m.models.DB.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("beginning coordinating transaction for %s: %w", label, err)
@@ -160,32 +234,60 @@ func (m *ingestService) persistLedgerData(ctx context.Context, items []processed
 	// see. The result is a silent, permanent ingestion hang.
 	var stateChangesMu sync.Mutex
 	siblings := m.persistSiblings(&stateChangesMu)
+	// The sibling transactions open concurrently — each Begin and SET round
+	// trip overlaps the others' instead of queueing one behind another before any
+	// COPY byte moves. Each goroutine writes only its own slice index, and
+	// Wait() orders those writes before this goroutine reads them. The pool
+	// cannot self-deadlock on the parallel Acquires: the db.MinIngestMaxConns
+	// floor reserves a connection per sibling on top of the coordinating
+	// transaction and the advisory-lock session.
+	siblingConns := make([]*pgxpool.Conn, len(siblings))
 	siblingTxs := make([]pgx.Tx, len(siblings))
+	var setup errgroup.Group
 	for i, s := range siblings {
-		conn, acquireErr := m.models.DB.Acquire(ctx)
-		if acquireErr != nil {
-			return fmt.Errorf("acquiring %s connection for %s: %w", s.name, label, acquireErr)
-		}
-		defer conn.Release()
-		tx, beginErr := conn.Begin(ctx)
-		if beginErr != nil {
-			return fmt.Errorf("beginning %s transaction for %s: %w", s.name, label, beginErr)
-		}
-		siblingTxs[i] = tx
-		defer func(name string, tx pgx.Tx) {
-			if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-				log.Ctx(ctx).Warnf("rolling back %s transaction for %s: %v", name, label, rbErr)
+		setup.Go(func() error {
+			conn, acquireErr := m.models.DB.Acquire(ctx)
+			if acquireErr != nil {
+				return fmt.Errorf("acquiring %s connection for %s: %w", s.name, label, acquireErr)
 			}
-		}(s.name, tx)
-		// Sibling commits skip the WAL-flush wait. Durability is untouched:
-		// the coordinating transaction commits synchronously and strictly
-		// last, and its flush covers all earlier WAL — including these
-		// commit records — so a durable cursor implies durable siblings. A
-		// crash inside the window can only lose rows the cursor never
-		// acknowledged.
-		if _, setErr := tx.Exec(ctx, "SET LOCAL synchronous_commit = off"); setErr != nil {
-			return fmt.Errorf("disabling synchronous commit on %s for %s: %w", s.name, label, setErr)
+			siblingConns[i] = conn
+			tx, beginErr := conn.Begin(ctx)
+			if beginErr != nil {
+				return fmt.Errorf("beginning %s transaction for %s: %w", s.name, label, beginErr)
+			}
+			siblingTxs[i] = tx
+			// Sibling commits skip the WAL-flush wait. Durability is untouched:
+			// the coordinating transaction commits synchronously and strictly
+			// last, and its flush covers all earlier WAL — including these
+			// commit records — so a durable cursor implies durable siblings. A
+			// crash inside the window can only lose rows the cursor never
+			// acknowledged.
+			if _, setErr := tx.Exec(ctx, "SET LOCAL synchronous_commit = off"); setErr != nil {
+				return fmt.Errorf("disabling synchronous commit on %s for %s: %w", s.name, label, setErr)
+			}
+			return nil
+		})
+	}
+	setupErr := setup.Wait()
+	// Cleanup registration happens on this frame AFTER Wait, error or not: a
+	// failed setup goroutine does not cancel its peers (plain errgroup.Group),
+	// so every conn and tx any of them opened is in the slices by now and gets
+	// its rollback-then-release defers — the same per-sibling LIFO order the
+	// serial setup produced.
+	for i := range siblings {
+		if conn := siblingConns[i]; conn != nil {
+			defer conn.Release()
 		}
+		if tx := siblingTxs[i]; tx != nil {
+			defer func(name string, tx pgx.Tx) {
+				if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+					log.Ctx(ctx).Warnf("rolling back %s transaction for %s: %v", name, label, rbErr)
+				}
+			}(siblings[i].name, tx)
+		}
+	}
+	if setupErr != nil {
+		return fmt.Errorf("opening sibling transactions for %s: %w", label, setupErr)
 	}
 
 	// Stream the sibling writes and stage the coordinated writes concurrently.
@@ -205,10 +307,8 @@ func (m *ingestService) persistLedgerData(ctx context.Context, items []processed
 	g, gctx := errgroup.WithContext(ctx)
 	for i, s := range siblings {
 		g.Go(func() error {
-			for j := range items {
-				if runErr := s.run(gctx, siblingTxs[i], &items[j]); runErr != nil {
-					return fmt.Errorf("streaming %s for ledger %d: %w", s.name, items[j].seq, runErr)
-				}
+			if runErr := s.run(gctx, siblingTxs[i], items); runErr != nil {
+				return fmt.Errorf("streaming %s for %s: %w", s.name, label, runErr)
 			}
 			return nil
 		})
@@ -232,6 +332,16 @@ func (m *ingestService) persistLedgerData(ctx context.Context, items []processed
 			if stageErr := m.stageCoordinatedWrites(gctx, coordTx, history, it.seq, it.closeTime, matches, it.buffer); stageErr != nil {
 				return fmt.Errorf("staging coordinated writes for ledger %d: %w", it.seq, stageErr)
 			}
+		}
+		// Advance the latest-ledger cursor once for the whole batch. This
+		// transaction commits atomically, so only the batch's final value was
+		// ever observable; per-ledger updates would be N-1 wasted round trips.
+		// The update is guarded: a session that silently lost its advisory
+		// lock (server-side failover, see startLiveIngestion's
+		// checkLockSession) must not blindly overwrite a value a second
+		// instance already advanced, or the cursor could regress.
+		if curErr := m.models.IngestStore.UpdateGuarded(gctx, coordTx, data.LatestLedgerCursorName, items[0].seq, items[len(items)-1].seq); curErr != nil {
+			return fmt.Errorf("updating cursor for %s: %w", label, curErr)
 		}
 		// Every deferred foreign key has its child and parent on this
 		// transaction, so check them here, before any sibling commits. A
@@ -289,8 +399,10 @@ func (m *ingestService) persistLedgerData(ctx context.Context, items []processed
 
 // stageCoordinatedWrites runs every per-ledger write the siblings don't own
 // on the coordinating transaction: SAC contract tokens, protocol
-// classification and wasm/contract rows, CAS-gated protocol state, every
-// balance family, and finally the guarded cursor.
+// classification and wasm/contract rows, CAS-gated protocol state, and every
+// balance family. The guarded latest-ledger cursor is not per-ledger work:
+// the coordinator goroutine advances it once after the batch's last ledger
+// stages.
 //
 // One exception: protocol history rows are state_changes rows, so they go
 // through history (the state_changes sibling), not this transaction. Their
@@ -507,14 +619,6 @@ func (m *ingestService) stageCoordinatedWrites(
 		return fmt.Errorf("processing token changes for ledger %d: %w", ledgerSeq, txErr)
 	}
 
-	// 5. Advance the latest-ledger cursor. The update is guarded: a session that
-	// silently lost its advisory lock (server-side failover, see startLiveIngestion's
-	// checkLockSession) must not blindly overwrite a value a second instance already
-	// advanced, or the cursor could regress.
-	if txErr = m.models.IngestStore.UpdateGuarded(ctx, dbTx, data.LatestLedgerCursorName, ledgerSeq); txErr != nil {
-		return fmt.Errorf("updating cursor for ledger %d: %w", ledgerSeq, txErr)
-	}
-
 	return nil
 }
 
@@ -677,22 +781,26 @@ func lagLedgers(backendTip, latestIngested uint32) (float64, bool) {
 	return float64(backendTip - latestIngested), true
 }
 
-// fetchedLedger is the fetch→process handoff: one ledger's raw close meta.
+// fetchedLedger is the fetch→process handoff: one ledger's raw close meta
+// and the instant the fetch completed, which anchors the Freshness metric.
 type fetchedLedger struct {
-	seq  uint32
-	meta xdr.LedgerCloseMeta
+	seq       uint32
+	meta      xdr.LedgerCloseMeta
+	fetchedAt time.Time
 }
 
 // processedLedger is the process→persist handoff. The buffer carries
 // everything the persist stage consumes, including the ledger's ContractData
 // changes, which still point into the decoded close meta, so the meta stays
 // reachable until the ledger persists. processDuration lets the per-ledger
-// Duration metric sum the ledger's stage times rather than its queue time.
+// Duration metric sum the ledger's stage times rather than its queue time. fetchedAt lets
+// Freshness count the time the ledger sat queued between stages.
 type processedLedger struct {
 	seq             uint32
 	closeTime       int64
 	buffer          *indexer.IndexerBuffer
 	processDuration time.Duration
+	fetchedAt       time.Time
 }
 
 // ingestLiveLedgers runs live ingestion as a three-stage pipeline — fetch ‖
@@ -701,8 +809,9 @@ type processedLedger struct {
 // stage, not the sum of stages. The processed channel's depth lets the
 // process stage run ahead when persist falls behind; the persist stage
 // coalesces that backlog into batched commits (see persistProcessedLedgers).
-// Persist is strictly sequential in ledger order (the guarded cursor and the
-// per-protocol CAS chain both advance N-1 → N).
+// Persist is strictly sequential in ledger order (the per-protocol CAS chain
+// advances N-1 → N and the guarded cursor moves from the ledger before the
+// batch to its last ledger).
 //
 // Channel depth is bounded by ledger count, not bytes, and scales with the
 // persist batch cap. Oversized ledgers are the axis to watch under a memory
@@ -820,10 +929,11 @@ func (m *ingestService) fetchLedgers(ctx context.Context, startLedger uint32, fe
 			}
 			return fmt.Errorf("fetching ledger %d: %w", seq, err)
 		}
-		m.appMetrics.Ingestion.LedgerFetchDuration.Observe(time.Since(fetchStart).Seconds())
+		fetchedAt := time.Now()
+		m.appMetrics.Ingestion.LedgerFetchDuration.Observe(fetchedAt.Sub(fetchStart).Seconds())
 
 		select {
-		case fetched <- fetchedLedger{seq: seq, meta: ledgerMeta}:
+		case fetched <- fetchedLedger{seq: seq, meta: ledgerMeta, fetchedAt: fetchedAt}:
 		case <-ctx.Done():
 			return fmt.Errorf("pipeline cancelled: %w", ctx.Err())
 		}
@@ -866,6 +976,13 @@ func (m *ingestService) processFetchedLedgers(ctx context.Context, fetched <-cha
 			}
 			return fmt.Errorf("processing ledger %d: %w", fl.seq, err)
 		}
+		// Materialize the bulk tables' COPY rows here, on the process stage:
+		// the persist stage's COPYs stream these tuples as-is, so the
+		// row-building CPU never sits on a persist connection's critical path.
+		if err := buffer.BuildCopyRows(); err != nil {
+			m.appMetrics.Ingestion.ErrorsTotal.WithLabelValues("ingest_live").Inc()
+			return fmt.Errorf("building COPY rows for ledger %d: %w", fl.seq, err)
+		}
 		processDuration := time.Since(processStart)
 		m.appMetrics.Ingestion.PhaseDuration.WithLabelValues("process_ledger").Observe(processDuration.Seconds())
 
@@ -875,6 +992,7 @@ func (m *ingestService) processFetchedLedgers(ctx context.Context, fetched <-cha
 			closeTime:       fl.meta.LedgerCloseTime(),
 			buffer:          buffer,
 			processDuration: processDuration,
+			fetchedAt:       fl.fetchedAt,
 		}:
 		case <-ctx.Done():
 			return fmt.Errorf("pipeline cancelled: %w", ctx.Err())
@@ -959,11 +1077,11 @@ func (m *ingestService) persistProcessedLedgers(ctx context.Context, processed <
 		if err != nil {
 			return err
 		}
-		persistDuration, err := m.persistBatch(ctx, batch, plan)
+		committedAt, persistDuration, err := m.persistBatch(ctx, batch, plan)
 		if err != nil {
 			return err
 		}
-		if err := m.recordBatchPersisted(ctx, batch, classifyDuration, persistDuration, freeBuffers, latestIngested); err != nil {
+		if err := m.recordBatchPersisted(ctx, batch, committedAt, classifyDuration, persistDuration, freeBuffers, latestIngested); err != nil {
 			return err
 		}
 	}
@@ -1020,16 +1138,18 @@ func (m *ingestService) classifyBatch(ctx context.Context, batch []processedLedg
 }
 
 // persistBatch commits the batch's ledgers in one atomic commit set, with the
-// persist retry ladder, and returns the true wall time of the commit.
-func (m *ingestService) persistBatch(ctx context.Context, batch []processedLedger, plan *ClassificationPlan) (time.Duration, error) {
+// persist retry ladder, and returns the commit instant and the true wall time
+// of the commit.
+func (m *ingestService) persistBatch(ctx context.Context, batch []processedLedger, plan *ClassificationPlan) (time.Time, time.Duration, error) {
 	start := time.Now()
 	if err := m.persistLedgerDataWithRetry(ctx, batch, plan); err != nil {
 		if ctx.Err() == nil {
 			m.appMetrics.Ingestion.ErrorsTotal.WithLabelValues("ingest_live").Inc()
 		}
-		return 0, fmt.Errorf("persisting %s: %w", batchLabel(batch), err)
+		return time.Time{}, 0, fmt.Errorf("persisting %s: %w", batchLabel(batch), err)
 	}
-	duration := time.Since(start)
+	committedAt := time.Now()
+	duration := committedAt.Sub(start)
 
 	m.appMetrics.Ingestion.PersistBatchSize.Observe(float64(len(batch)))
 	// insert_into_db records the true wall time of one persist commit — the
@@ -1039,25 +1159,40 @@ func (m *ingestService) persistBatch(ctx context.Context, batch []processedLedge
 	// per-ledger dilution would report as healthy. persist_batch_size carries
 	// the batch size alongside.
 	m.appMetrics.Ingestion.PhaseDuration.WithLabelValues("insert_into_db").Observe(duration.Seconds())
-	return duration, nil
+	return committedAt, duration, nil
 }
 
 // recordBatchPersisted publishes the batch's per-ledger metrics and returns
 // its buffers to the rotation.
 //
-// The per-ledger total keeps amortized shares so ledger durations stay
-// comparable across batch sizes. It is the WORK one ledger costs, not
-// wall-clock: stages overlap across ledgers, so the pipeline finishes a
-// ledger every max(stage), not sum(stage). Use LagLedgers to judge whether
-// ingestion keeps up.
-func (m *ingestService) recordBatchPersisted(ctx context.Context, batch []processedLedger, classifyDuration, persistDuration time.Duration, freeBuffers chan<- *indexer.IndexerBuffer, latestIngested *atomic.Uint32) error {
+// The per-ledger total and the per-ledger phase shares keep amortized shares
+// so ledger durations stay comparable across batch sizes: a commit that
+// carried N ledgers cost each of them 1/N of its wall time, and the mean of
+// that share over the ledger close time is the phase's utilisation.
+// Freshness spans fetch completion to the commit, so it includes every queue
+// wait between stages. Every ledger's metrics are recorded before any buffer
+// is returned, so a cancellation mid-batch leaves the series consistent.
+func (m *ingestService) recordBatchPersisted(ctx context.Context, batch []processedLedger, committedAt time.Time, classifyDuration, persistDuration time.Duration, freeBuffers chan<- *indexer.IndexerBuffer, latestIngested *atomic.Uint32) error {
 	classifyShare := classifyDuration / time.Duration(len(batch))
 	persistShare := persistDuration / time.Duration(len(batch))
+	perLedger := m.appMetrics.Ingestion.PhaseDurationPerLedger
 	for _, pl := range batch {
 		ledgerDuration := pl.processDuration + classifyShare + persistShare
 		m.appMetrics.Ingestion.Duration.Observe(ledgerDuration.Seconds())
+		perLedger.WithLabelValues("process_ledger").Observe(pl.processDuration.Seconds())
+		perLedger.WithLabelValues("prepare_classification").Observe(classifyShare.Seconds())
+		perLedger.WithLabelValues("insert_into_db").Observe(persistShare.Seconds())
+		// A processedLedger built without passing through fetchLedgers carries a
+		// zero fetchedAt; observing it would add the Unix epoch to the histogram
+		// sum and poison every mean of the series for the process lifetime.
+		if !pl.fetchedAt.IsZero() {
+			m.appMetrics.Ingestion.Freshness.Observe(committedAt.Sub(pl.fetchedAt).Seconds())
+		}
 		m.appMetrics.Ingestion.TransactionsTotal.Add(float64(pl.buffer.GetNumberOfTransactions()))
 		m.appMetrics.Ingestion.OperationsTotal.Add(float64(pl.buffer.GetNumberOfOperations()))
+		// The per-reason/category fold runs here, off the persist
+		// transaction the state_changes sibling serializes.
+		m.recordStateChangeMetrics(pl.buffer.GetStateChanges())
 		m.appMetrics.Ingestion.LedgersProcessed.Add(float64(1))
 		m.appMetrics.Ingestion.LatestLedger.Set(float64(pl.seq))
 
@@ -1072,7 +1207,13 @@ func (m *ingestService) recordBatchPersisted(ctx context.Context, batch []proces
 		}
 
 		log.Ctx(ctx).Infof("Ingested ledger %d in %.4fs", pl.seq, ledgerDuration.Seconds())
+	}
 
+	// The batch is committed, so every ledger above is recorded before the
+	// one step that can block: a cancellation here must not leave the
+	// per-ledger series short of ledgers the raw persist series already
+	// counted.
+	for _, pl := range batch {
 		select {
 		case freeBuffers <- pl.buffer:
 		case <-ctx.Done():

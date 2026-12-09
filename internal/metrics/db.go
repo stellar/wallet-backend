@@ -34,9 +34,12 @@ type DBMetrics struct {
 func newDBMetrics(reg prometheus.Registerer) *DBMetrics {
 	m := &DBMetrics{
 		QueryDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "wallet_db_query_duration_seconds",
-			Help:    "Duration of database queries.",
-			Buckets: prometheus.ExponentialBuckets(0.0001, 2.5, 10),
+			Name: "wallet_db_query_duration_seconds",
+			Help: "Duration of database queries.",
+			// 1ms .. 8s in ~2.5x steps, so a quantile resolves across the range
+			// queries actually take. The top bucket covers bulk COPYs, which
+			// would otherwise clip into +Inf.
+			Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8},
 		}, []string{"query_type", "table"}),
 		QueriesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "wallet_db_queries_total",

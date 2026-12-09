@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1655,11 +1656,68 @@ func Test_ingestLiveLedgers_batchReachesConfiguredCap(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("ingestLiveLedgers did not return after context cancellation")
 	}
+
+	// With the pipeline stopped the histograms are stable, and with the mean
+	// batch above 1 the amortised metrics differ from the raw ones, so the
+	// identities below pin the share arithmetic rather than a degenerate
+	// batch-of-1 run.
+	perLedgerPersist := histogramOf(t, m.Ingestion.PhaseDurationPerLedger.WithLabelValues("insert_into_db"))
+	perLedgerProcess := histogramOf(t, m.Ingestion.PhaseDurationPerLedger.WithLabelValues("process_ledger"))
+	perLedgerClassify := histogramOf(t, m.Ingestion.PhaseDurationPerLedger.WithLabelValues("prepare_classification"))
+	rawPersist := histogramOf(t, m.Ingestion.PhaseDuration.WithLabelValues("insert_into_db"))
+	freshness := histogramOf(t, m.Ingestion.Freshness)
+	total := histogramOf(t, m.Ingestion.Duration)
+
+	var ledgers dto.Metric
+	require.NoError(t, m.Ingestion.LedgersProcessed.Write(&ledgers))
+	ledgersProcessed := uint64(ledgers.GetCounter().GetValue())
+	require.Positive(t, ledgersProcessed)
+
+	// One observation per ledger, on every per-ledger series.
+	assert.Equal(t, ledgersProcessed, freshness.GetSampleCount(), "freshness observes once per ledger")
+	assert.Equal(t, ledgersProcessed, perLedgerPersist.GetSampleCount(), "per-ledger insert_into_db observes once per ledger")
+
+	// The raw series observes once per commit, and a commit's per-ledger
+	// shares add up to that commit, so the two series have equal sums while
+	// the raw one has fewer observations once commits coalesce.
+	commits := histogramOf(t, m.Ingestion.PersistBatchSize).GetSampleCount()
+	assert.Equal(t, commits, rawPersist.GetSampleCount(), "raw insert_into_db observes once per commit")
+	assert.Less(t, rawPersist.GetSampleCount(), perLedgerPersist.GetSampleCount(),
+		"coalesced commits must give fewer raw observations than ledgers")
+	assert.InDelta(t, rawPersist.GetSampleSum(), perLedgerPersist.GetSampleSum(), 1e-3,
+		"a commit's per-ledger shares must add up to the commit")
+
+	// Duration observes process + classifyShare + persistShare per ledger, the
+	// same three terms the per-ledger phase series observe separately.
+	assert.InDelta(t, total.GetSampleSum(),
+		perLedgerProcess.GetSampleSum()+perLedgerClassify.GetSampleSum()+perLedgerPersist.GetSampleSum(), 1e-3,
+		"per-ledger phase shares must sum to the per-ledger duration")
+
+	// Freshness spans fetch completion to commit, so per ledger it is at
+	// least the ledger's own processing plus its share of the commit.
+	assert.GreaterOrEqual(t, freshness.GetSampleSum(), perLedgerProcess.GetSampleSum()+perLedgerPersist.GetSampleSum(),
+		"freshness cannot be shorter than the stages it spans")
+}
+
+// histogramOf snapshots a histogram collector (or a HistogramVec child) into
+// its protobuf form for assertions on sample count and sum.
+func histogramOf(t *testing.T, o prometheus.Observer) *dto.Histogram {
+	t.Helper()
+	metric, ok := o.(prometheus.Metric)
+	require.True(t, ok, "observer %T does not expose its metric", o)
+	var mt dto.Metric
+	require.NoError(t, metric.Write(&mt))
+	return mt.GetHistogram()
 }
 
 // oneLedger wraps a single ledger's persist payload as the batch slice
 // persistLedgerData and persistLedgerDataWithRetry consume.
 func oneLedger(seq uint32, buffer *indexer.IndexerBuffer) []processedLedger {
+	// The process stage prebuilds the COPY rows before handing a buffer to
+	// persist; a test faking that handoff must do the same.
+	if err := buffer.BuildCopyRows(); err != nil {
+		panic(err)
+	}
 	return []processedLedger{{seq: seq, buffer: buffer}}
 }
 
@@ -1705,11 +1763,8 @@ func Test_persistBatch_observesInsertIntoDBOncePerBatch(t *testing.T) {
 	}
 
 	before := sampleCount()
-	batch := []processedLedger{
-		{seq: 100, buffer: indexer.NewIndexerBuffer()},
-		{seq: 101, buffer: indexer.NewIndexerBuffer()},
-	}
-	_, err = svc.persistBatch(ctx, batch, nil)
+	batch := append(oneLedger(100, indexer.NewIndexerBuffer()), oneLedger(101, indexer.NewIndexerBuffer())...)
+	_, _, err = svc.persistBatch(ctx, batch, nil)
 	require.NoError(t, err)
 	assert.Equal(t, before+1, sampleCount(), "a %d-ledger batch must observe insert_into_db once", len(batch))
 }
@@ -2878,10 +2933,7 @@ func Test_persistLedgerData_ClassificationPlan(t *testing.T) {
 			[]xdr.ContractEvent{{Type: xdr.ContractEventTypeContract, ContractId: &eventContractID}},
 		)
 
-		batch := []processedLedger{
-			{seq: 100, buffer: headBuffer},
-			{seq: 101, buffer: midBuffer},
-		}
+		batch := append(oneLedger(100, headBuffer), oneLedger(101, midBuffer)...)
 		plan, err := svc.prepareBatchClassificationPlan(ctx, batch)
 		require.NoError(t, err)
 
@@ -3181,16 +3233,21 @@ func Test_persistLedgerData_Batch(t *testing.T) {
 		return ctx, svc, pool
 	}
 
-	// batchItem builds one ledger's persist payload carrying a transaction
-	// and an operation with ledger-derived TOIDs, so PKs never collide
-	// across the batch.
+	// batchItem builds one ledger's persist payload carrying a transaction,
+	// an operation and a state change with ledger-derived TOIDs, so PKs never
+	// collide across the batch.
 	batchItem := func(seq uint32) processedLedger {
 		toID := int64(seq) << 32
 		tx := createTestTransaction(fmt.Sprintf("%064x", seq), toID)
 		op := createTestOperation(toID + 1)
+		sc := createTestStateChange(toID, testAddr1, toID+1)
 		buffer := indexer.NewIndexerBuffer()
 		buffer.PushTransaction(testAddr1, &tx)
 		buffer.PushOperation(testAddr1, &op, &tx)
+		buffer.PushStateChange(&tx, &op, sc)
+		// The process stage prebuilds the COPY rows before handing a buffer to
+		// persist; a test faking that handoff must do the same.
+		require.NoError(t, buffer.BuildCopyRows())
 		return processedLedger{seq: seq, buffer: buffer}
 	}
 
@@ -3201,11 +3258,20 @@ func Test_persistLedgerData_Batch(t *testing.T) {
 		err := svc.persistLedgerData(ctx, []processedLedger{batchItem(100), batchItem(101), batchItem(102)}, nil)
 		require.NoError(t, err)
 
-		var txCount, opCount int
+		var txCount, opCount, scCount int
 		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM transactions`).Scan(&txCount))
 		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM operations`).Scan(&opCount))
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM state_changes`).Scan(&scCount))
 		assert.Equal(t, 3, txCount)
 		assert.Equal(t, 3, opCount)
+		assert.Equal(t, 3, scCount)
+
+		// The persist path only writes the rows; the state-change counter is
+		// the persist stage's post-commit business, so no observation may
+		// happen under the state_changes sibling's lock.
+		assert.Zero(t, testutil.ToFloat64(svc.appMetrics.Ingestion.StateChangesTotal.WithLabelValues(
+			string(types.StateChangeReasonCredit), string(types.StateChangeCategoryBalance))),
+			"persistLedgerData must not record state-change metrics")
 
 		var cursor string
 		require.NoError(t, pool.QueryRow(ctx,
@@ -3220,8 +3286,8 @@ func Test_persistLedgerData_Batch(t *testing.T) {
 		items := []processedLedger{batchItem(100), batchItem(101), batchItem(102)}
 
 		// Pre-insert a row with ledger 102's transaction PK so the
-		// transactions sibling fails only on the batch's last ledger, after
-		// the earlier ledgers streamed successfully.
+		// transactions sibling's COPY for the batch fails on a row of the
+		// batch's last ledger.
 		last := items[2].buffer.GetTransactions()[0]
 		_, err := pool.Exec(ctx,
 			`INSERT INTO transactions (hash, to_id, fee_charged, result_code, ledger_number, ledger_created_at)
@@ -3288,6 +3354,86 @@ func Test_persistLedgerData_Batch(t *testing.T) {
 	})
 }
 
+// Test_persistProcessedLedgers_recordsStateChangeMetricsAfterCommit pins where the state-change
+// counter is observed: the persist stage's post-commit loop, once per committed state change.
+// Folding the counts under the state_changes sibling's lock would put that work inside the
+// persist transaction, which every other ledger of the batch waits behind.
+func Test_persistProcessedLedgers_recordsStateChangeMetricsAfterCommit(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	ctx := context.Background()
+
+	pool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	const ledgerSeq = uint32(100)
+	setupDBCursors(t, ctx, pool, ledgerSeq-1, ledgerSeq-1)
+
+	m := metrics.NewMetrics(prometheus.NewRegistry())
+	models, err := data.NewModels(pool, m.DB)
+	require.NoError(t, err)
+
+	mockTokenIngestionService := NewTokenIngestionServiceMock(t)
+	mockTokenIngestionService.On("ProcessTrustlineChanges",
+		mock.Anything, mock.Anything, mock.Anything,
+	).Return(nil).Maybe()
+	mockTokenIngestionService.On("ProcessSACBalanceChanges",
+		mock.Anything, mock.Anything, mock.Anything,
+	).Return(nil).Maybe()
+	mockTokenIngestionService.On("ProcessNativeAndPoolChanges",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+	).Return(nil).Maybe()
+
+	svc, err := NewIngestService(IngestServiceConfig{
+		IngestionMode:         IngestionModeLive,
+		Models:                models,
+		RPCService:            &RPCServiceMock{},
+		LedgerBackend:         &LedgerBackendMock{},
+		TokenIngestionService: mockTokenIngestionService,
+		Metrics:               m,
+		NetworkPassphrase:     network.TestNetworkPassphrase,
+		Archive:               &HistoryArchiveMock{},
+	})
+	require.NoError(t, err)
+
+	toID := int64(ledgerSeq) << 32
+	tx := createTestTransaction(fmt.Sprintf("%064x", ledgerSeq), toID)
+	op := createTestOperation(toID + 1)
+	sc1 := createTestStateChange(toID, testAddr1, toID+1)
+	sc2 := createTestStateChange(toID, testAddr2, toID+1)
+	sc2.StateChangeID = 2 // distinct from sc1's within the same operation
+
+	buffer := indexer.NewIndexerBuffer()
+	buffer.PushTransaction(testAddr1, &tx)
+	buffer.PushOperation(testAddr1, &op, &tx)
+	buffer.PushStateChange(&tx, &op, sc1)
+	buffer.PushStateChange(&tx, &op, sc2)
+	// The process stage prebuilds the COPY rows before handing a buffer to
+	// persist; a test faking that handoff must do the same.
+	require.NoError(t, buffer.BuildCopyRows())
+
+	processed := make(chan processedLedger, 1)
+	processed <- processedLedger{seq: ledgerSeq, buffer: buffer}
+	close(processed)
+
+	freeBuffers := make(chan *indexer.IndexerBuffer, 1)
+	var latestIngested atomic.Uint32
+	noopCheckLockSession := func(context.Context) error { return nil }
+	require.NoError(t, svc.persistProcessedLedgers(ctx, processed, freeBuffers, noopCheckLockSession, &latestIngested))
+
+	assert.Equal(t, 2.0, testutil.ToFloat64(svc.appMetrics.Ingestion.StateChangesTotal.WithLabelValues(
+		string(types.StateChangeReasonCredit), string(types.StateChangeCategoryBalance))),
+		"each committed state change must be counted exactly once")
+
+	var scCount int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM state_changes`).Scan(&scCount))
+	assert.Equal(t, 2, scCount, "the counted state changes must also be durable")
+
+	assert.Equal(t, ledgerSeq, latestIngested.Load())
+	assert.Len(t, freeBuffers, 1, "the buffer returns to the rotation only after its batch persists")
+}
+
 func Test_persistLedgerData_SiblingFailureRollsBackEverything(t *testing.T) {
 	dbt := dbtest.Open(t)
 	defer dbt.Close()
@@ -3328,11 +3474,12 @@ func Test_persistLedgerData_SiblingFailureRollsBackEverything(t *testing.T) {
 	require.NoError(t, err)
 	ingestSvc := svc
 
-	tx := createTestTransaction("collision-hash", 100)
+	tx := createTestTransaction(fmt.Sprintf("%064x", ledgerSeq), 100)
 	op := createTestOperation(101)
 	buffer := indexer.NewIndexerBuffer()
 	buffer.PushTransaction(testAddr1, &tx)
 	buffer.PushOperation(testAddr1, &op, &tx)
+	require.NoError(t, buffer.BuildCopyRows())
 
 	// Pre-insert a row with the transaction's exact primary key (to_id, ledger_created_at) so
 	// the transactions sibling's COPY fails after the other siblings have streamed their rows.

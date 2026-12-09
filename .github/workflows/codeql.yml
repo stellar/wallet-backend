@@ -10,6 +10,10 @@ on:
   schedule:
     - cron: '37 2 * * 2'
 
+# This workflow does not use the Actions cache. Block all cache access to
+# prevent cache poisoning.
+cache-mode: none
+
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})

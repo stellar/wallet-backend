@@ -91,7 +91,7 @@ Legend:
 | `transactions_accounts` | `ledger_created_at` | 1 day | `account_id` | `ledger_created_at DESC, tx_to_id DESC` | None | Links each transaction to every account that took part in it |
 | `operations` | `ledger_created_at` | 1 day | Not set | `ledger_created_at DESC, id DESC` | `bloom(operation_type)` | One row per operation: type, XDR, result code, success flag |
 | `operations_accounts` | `ledger_created_at` | 1 day | `account_id` | `ledger_created_at DESC, operation_id DESC` | None | Links each operation to every account that took part in it |
-| `state_changes` | `ledger_created_at` | 1 day | `account_id` | `ledger_created_at DESC, to_id DESC, operation_id DESC, state_change_id DESC` | `bloom(state_change_category)`, `bloom(state_change_reason)` | One row per change to an account: balances, signers, thresholds, flags, trustlines, data entries, allowances |
+| `state_changes` | `ledger_created_at` | 1 day | `account_id` | `ledger_created_at DESC, to_id DESC, operation_id DESC, state_change_id DESC` | `bloom(ledger_created_at, to_id)`, `bloom(ledger_created_at, operation_id)`, `bloom(state_change_category)`, `bloom(state_change_reason)` | One row per change to an account: balances, signers, thresholds, flags, trustlines, data entries, allowances |
 
 The chunk interval in the migrations is 1 day. On every start, the live ingester sets it again from `CHUNK_INTERVAL` (default `1 day`), which affects chunks created after that point.
 
@@ -154,6 +154,8 @@ The balance and pool tables take upserts and deletes on most ledgers, so their s
 | `autovacuum_vacuum_cost_delay` | 0 | All five |
 
 `trustline_assets` and `contract_tokens` keep the PostgreSQL defaults.
+
+The five history hypertables set `autovacuum_vacuum_insert_scale_factor = 100` and `autovacuum_vacuum_insert_threshold = 2000000000`, so inserts alone never start a vacuum on a chunk. Compression rewrites each chunk soon after it closes, which would discard that vacuum's work. Autoanalyze and anti-wraparound vacuum are unchanged.
 
 ## Protocol tables
 
@@ -231,7 +233,7 @@ Ingestion writes the lookup row in the same database transaction as the `transac
 | `contract_tokens_contract_id_key` | `contract_tokens` | `contract_id` (unique) | One row per contract ID |
 | `trustline_assets_code_issuer_key` | `trustline_assets` | `code, issuer` (unique) | One row per classic asset |
 
-Category and reason filters on an account's state changes use `idx_state_changes_account_id` and then filter. Compressed chunks prune on the bloom sparse indexes. Every other primary key serves lookups by that key.
+Category and reason filters on an account's state changes use `idx_state_changes_account_id` and then filter. Compressed chunks prune on the bloom sparse indexes. The two composite blooms on `state_changes` serve the lookups by transaction and by operation, which carry no `account_id`; they apply to chunks compressed after migration `2026-12-09.0`. Every other primary key serves lookups by that key.
 
 ## Foreign keys and constraints
 

@@ -90,7 +90,7 @@ Recorded on `serve` only. `endpoint` is the chi route pattern, or `unmatched` fo
 
 ### GraphQL
 
-`operation_name` is the first root field of the query (`accountByAddress`, `transactionByHash`, `operationById`), never the client-supplied operation name. It is `<unnamed>` when no root field is found. `operation_type` is `query`.
+`operation_name` is the first root field of the query (`transactionByHash`, `operationById`), never the client-supplied operation name. When that field selects an object-typed sub-field, the first one is appended after a dot, so the four account queries are separate series: `accountByAddress.balances`, `accountByAddress.transactions`, `accountByAddress.operations` and `accountByAddress.stateChanges`. Both parts are schema field names. It is `<unnamed>` when no root field is found. `operation_type` is `query`.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -189,6 +189,8 @@ Recorded on `ingest`. The lag gauge updates once per second in live mode only.
 | `wallet_ingestion_duration_seconds` | histogram | none | Time to process and persist one ledger. Excludes the fetch |
 | `wallet_ingestion_persist_batch_size` | histogram | none | Ledgers coalesced into one commit set. 1 while the pipeline keeps pace; larger means the persist stage is amortizing a backlog |
 | `wallet_ingestion_phase_duration_seconds` | histogram | `phase` | Time per live phase: `process_ledger` per ledger, `prepare_classification` and `insert_into_db` once per batch at the batch's full wall time, so with batches larger than 1 the phases do not sum to `wallet_ingestion_duration_seconds`, which records a per-ledger share. `insert_into_db` includes failed attempts and retry backoff |
+| `wallet_ingestion_phase_duration_per_ledger_seconds` | histogram | `phase` | Each live phase's share per ledger: `process_ledger` is the ledger's own time, `prepare_classification` and `insert_into_db` are the batch's time divided by the ledgers in the batch. One observation per ledger, and the three shares sum to `wallet_ingestion_duration_seconds` |
+| `wallet_ingestion_freshness_seconds` | histogram | none | Time from the end of a ledger's fetch to the commit that made it readable, including the time it waited between stages. One observation per ledger |
 | `wallet_ingestion_ledger_fetch_duration_seconds` | histogram | none | Time to fetch one ledger, including retries and waiting at the tip. At the tip its floor is the ledger close interval, not I/O latency |
 | `wallet_ingestion_ledgers_total` | counter | none | Ledgers ingested |
 | `wallet_ingestion_transactions_total` | counter | none | Transactions ingested |

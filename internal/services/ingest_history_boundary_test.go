@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
@@ -164,7 +165,7 @@ func Test_recordBatchPersisted_BoundaryFollowsTheBatch(t *testing.T) {
 	}
 	freeBuffers := make(chan *indexer.IndexerBuffer, len(batch))
 	var latest atomic.Uint32
-	require.NoError(t, svc.recordBatchPersisted(ctx, batch, 0, 0, freeBuffers, &latest))
+	require.NoError(t, svc.recordBatchPersisted(ctx, batch, time.Now(), 0, 0, freeBuffers, &latest))
 
 	assert.Equal(t, uint32(144), svc.protocolCursors.historyBoundary["testproto"])
 	row, err := models.DataMigrations.Get(ctx, testprotoHistory)
