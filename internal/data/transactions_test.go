@@ -11,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/toid"
+	"github.com/stellar/go-stellar-sdk/xdr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/stellar/wallet-backend/internal/db/dbtest"
 	"github.com/stellar/wallet-backend/internal/indexer/types"
 	"github.com/stellar/wallet-backend/internal/metrics"
+	"github.com/stellar/wallet-backend/internal/utils"
 )
 
 // generateTestTransactions creates n test transactions for benchmarking.
@@ -778,4 +780,102 @@ func TestTransactionModel_BatchGetByAccountAddress_MemoFilterPlanStopsAtFullPage
 			}
 		})
 	}
+}
+
+func TestTransactionModel_BatchUpdateMemo(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	ctx := context.Background()
+	pool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
+	require.NoError(t, err)
+	defer pool.Close()
+	m := &TransactionModel{DB: pool, Metrics: metrics.NewMetrics(prometheus.NewRegistry()).DB}
+
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	newTx := func(toID int64, createdAt time.Time, memo *xdr.Memo) *types.Transaction {
+		tx := &types.Transaction{
+			Hash:            types.HashBytea(fmt.Sprintf("%064x", toID)),
+			ToID:            toID,
+			FeeCharged:      100,
+			ResultCode:      "TransactionResultCodeTxSuccess",
+			LedgerNumber:    uint32(toID),
+			LedgerCreatedAt: createdAt,
+		}
+		if memo != nil {
+			memoType, value := utils.EncodeMemo(*memo)
+			tx.MemoType, tx.Memo = &memoType, value
+		}
+		return tx
+	}
+
+	// Each memo is written once by the live insert path (to_id 100+i) and once by
+	// BatchUpdateMemo over a row inserted without one (to_id 1+i), at times inside the batch.
+	memos := []struct {
+		name     string
+		memo     xdr.Memo
+		wantNull bool // whether the memo column is NULL
+	}{
+		{name: "none", memo: xdr.Memo{Type: xdr.MemoTypeMemoNone}, wantNull: true},
+		{name: "empty_text", memo: xdr.MemoText("")},
+		{name: "text", memo: xdr.MemoText("hello")},
+	}
+	var txs []*types.Transaction
+	var batch []TransactionMemo
+	for i, tc := range memos {
+		createdAt := base.Add(time.Duration(i+1) * time.Hour)
+		txs = append(txs, newTx(int64(100+i), createdAt, &tc.memo), newTx(int64(1+i), createdAt, nil))
+		memoType, value := utils.EncodeMemo(tc.memo)
+		batch = append(batch, TransactionMemo{ToID: int64(1 + i), LedgerCreatedAt: createdAt, MemoType: memoType, Memo: value})
+	}
+	// The batch spans [base+1h, base+3h]. Rows before and after it are not listed; row 12
+	// is listed with a time inside the batch but stored after it.
+	txs = append(txs,
+		newTx(10, base, nil),
+		newTx(11, base.Add(4*time.Hour), nil),
+		newTx(12, base.Add(5*time.Hour), nil))
+	batch = append(batch, TransactionMemo{ToID: 12, LedgerCreatedAt: base.Add(2 * time.Hour), MemoType: int16(xdr.MemoTypeMemoText), Memo: []byte("outside")})
+
+	insertTx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = m.BatchCopy(ctx, insertTx, txs)
+	require.NoError(t, err)
+	require.NoError(t, insertTx.Commit(ctx))
+
+	updateTx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer updateTx.Rollback(ctx) //nolint:errcheck // already committed
+	require.NoError(t, m.BatchUpdateMemo(ctx, updateTx, batch))
+	var nestloop string
+	require.NoError(t, updateTx.QueryRow(ctx, "SHOW enable_nestloop").Scan(&nestloop))
+	assert.Equal(t, "on", nestloop, "nested loops are back on for the rest of the transaction")
+	require.NoError(t, updateTx.Commit(ctx))
+
+	type memoRow struct {
+		MemoType *int16 `db:"memo_type"`
+		Memo     []byte `db:"memo"`
+		MemoNull bool   `db:"memo_null"`
+	}
+	read := func(t *testing.T, toID int64) memoRow {
+		t.Helper()
+		row, err := db.QueryOne[memoRow](ctx, pool, `SELECT memo_type, memo, memo IS NULL AS memo_null FROM transactions WHERE to_id = $1`, toID)
+		require.NoError(t, err)
+		return row
+	}
+
+	for i, tc := range memos {
+		t.Run(tc.name, func(t *testing.T) {
+			live, updated := read(t, int64(100+i)), read(t, int64(1+i))
+			require.NotNil(t, updated.MemoType)
+			assert.Equal(t, int16(tc.memo.Type), *updated.MemoType)
+			assert.Equal(t, tc.wantNull, updated.MemoNull)
+			assert.Equal(t, live, updated, "stored as the live insert stores it")
+		})
+	}
+	t.Run("rows_outside_the_batch_range_are_untouched", func(t *testing.T) {
+		for _, toID := range []int64{10, 11, 12} {
+			row := read(t, toID)
+			assert.Nil(t, row.MemoType, "row %d", toID)
+			assert.True(t, row.MemoNull, "row %d", toID)
+		}
+	})
 }
