@@ -295,3 +295,87 @@ func Test_LockChunksForWrite(t *testing.T) {
 	assert.NoError(t, LockChunksForWrite(ctx, afterRelease, tables, day1, day1), "the lock ends with the holder's transaction")
 	require.NoError(t, afterRelease.Rollback(ctx))
 }
+
+// Chunks are half-open [range_start, range_end), so a write locks a chunk only when its
+// time range overlaps the chunk's.
+func Test_LockChunksForWrite_chunkBoundaries(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	ctx := context.Background()
+	pool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	_, err = pool.Exec(ctx, `
+		CREATE TABLE lock_probe (ts TIMESTAMPTZ NOT NULL)
+		WITH (tsdb.hypertable, tsdb.partition_column = 'ts', tsdb.chunk_interval = '1 day')`)
+	require.NoError(t, err)
+	// Chunks for days 1-3, each [midnight, next midnight).
+	day1 := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	day2 := day1.Add(24 * time.Hour)
+	day3 := day2.Add(24 * time.Hour)
+	_, err = pool.Exec(ctx, `INSERT INTO lock_probe VALUES ($1), ($2), ($3)`,
+		day1.Add(12*time.Hour), day2.Add(12*time.Hour), day3.Add(12*time.Hour))
+	require.NoError(t, err)
+
+	// chunkKey is the lock key of the chunk starting at rangeStart.
+	chunkKey := func(t *testing.T, rangeStart time.Time) int64 {
+		t.Helper()
+		var key int64
+		err := pool.QueryRow(ctx, `
+			SELECT hashtextextended('data-migration-write:' || chunk_schema || '.' || chunk_name, 0)
+			FROM timescaledb_information.chunks
+			WHERE hypertable_name = 'lock_probe' AND range_start = $1`, rangeStart).Scan(&key)
+		require.NoError(t, err)
+		return key
+	}
+
+	testCases := []struct {
+		name     string
+		from, to time.Time
+		want     []time.Time // range starts of the chunks locked
+	}{
+		{
+			name: "from_at_a_chunk_end_leaves_that_chunk",
+			from: day2, to: day2.Add(6 * time.Hour),
+			want: []time.Time{day2},
+		},
+		{
+			name: "to_at_a_chunk_start_locks_that_chunk",
+			from: day1.Add(18 * time.Hour), to: day2,
+			want: []time.Time{day1, day2},
+		},
+		{
+			name: "from_and_to_at_a_chunk_boundary",
+			from: day2, to: day2,
+			want: []time.Time{day2},
+		},
+		{
+			name: "spans_two_chunks",
+			from: day2.Add(12 * time.Hour), to: day3.Add(12 * time.Hour),
+			want: []time.Time{day2, day3},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := make([]int64, 0, len(tc.want))
+			for _, start := range tc.want {
+				want = append(want, chunkKey(t, start))
+			}
+
+			tx, err := pool.Begin(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback(ctx) //nolint:errcheck // rolled back only to release the locks
+			require.NoError(t, LockChunksForWrite(ctx, tx, []string{"lock_probe"}, tc.from, tc.to))
+
+			// A bigint advisory key is held as classid (high 32 bits) and objid (low 32 bits).
+			var held []int64
+			err = tx.QueryRow(ctx, `
+				SELECT coalesce(array_agg(classid::bigint << 32 | objid::bigint), '{}')
+				FROM pg_locks
+				WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted`).Scan(&held)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, want, held)
+		})
+	}
+}
