@@ -101,7 +101,7 @@ func (m *SACBalanceModel) GetByAccount(ctx context.Context, accountAddress strin
 	}
 
 	start := time.Now()
-	balances, err := db.QueryMany[SACBalance](ctx, m.DB, query, args...)
+	balances, err := db.QueryMany[SACBalance](ctx, db.QuerierFrom(ctx, m.DB), query, args...)
 	duration := time.Since(start).Seconds()
 	m.Metrics.QueryDuration.WithLabelValues("GetByAccount", "sac_balances").Observe(duration)
 	m.Metrics.QueriesTotal.WithLabelValues("GetByAccount", "sac_balances").Inc()
@@ -170,9 +170,9 @@ func (m *SACBalanceModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, upserts 
 
 		// The WHERE clause compares only the tracked values, so the update fires
 		// only when one of them differs and last_modified_ledger records the last
-		// ledger that changed one. Re-observing a balance with identical values is
-		// a pure no-op: no new tuple version, no dead tuple, no WAL, no index
-		// churn.
+		// ledger that changed one. Re-observing a balance with identical values writes
+		// no new tuple version, no dead tuple and no index
+		// churn; PostgreSQL still locks the row.
 		const upsertQuery = `
 			INSERT INTO sac_balances (
 				account_id, contract_id, balance, is_authorized, is_clawback_enabled, last_modified_ledger

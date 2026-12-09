@@ -63,11 +63,9 @@ func calculateContractID(networkPassphrase string, fromAddress xdr.ContractIdPre
 // operation, as a signing account or as a custom account. Returns ErrNotSorobanOperation
 // for non-Soroban operations.
 //
-// The participants are added to the accumulator the caller passes in: one set per
-// operation instead of one per processor, with no Union merges. The accumulator must be
-// thread-unsafe; it is built and consumed within a single indexer worker goroutine (see
-// Indexer.ProcessLedgerTransactions), so a thread-safe set's mutex would be overhead on
-// the hot path.
+// The participants are added to the caller's set. Callers use a thread-unsafe set
+// because it never leaves one indexer worker goroutine (see
+// Indexer.ProcessLedgerTransactions).
 func participantsForSorobanOp(op *TransactionOperationWrapper, participants set.Set[string]) error {
 	if !op.Transaction.IsSorobanTx() {
 		return ErrNotSorobanOperation
@@ -78,7 +76,7 @@ func participantsForSorobanOp(op *TransactionOperationWrapper, participants set.
 		return nil
 	}
 
-	changes, err := op.Transaction.GetOperationChanges(op.Index)
+	changes, err := op.Changes()
 	if err != nil {
 		return fmt.Errorf("getting operation changes: %w", err)
 	}

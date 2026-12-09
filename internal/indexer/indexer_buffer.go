@@ -114,7 +114,9 @@ type IndexerBuffer struct {
 	transactionAccountRows [][]any
 	operationRows          [][]any
 	operationAccountRows   [][]any
-	stateChangeRows        [][]any
+	// copyRowsBuilt is true from BuildCopyRows until the next Clear.
+	copyRowsBuilt   bool
+	stateChangeRows [][]any
 	// addressByteaMemo caches strkey→BYTEA conversions for every builder that
 	// touches addresses (state_changes and both account-link tables). Entries are
 	// content-addressed like parsedAssetsByString, so the memo stays warm across
@@ -159,7 +161,8 @@ func NewIndexerBuffer() *IndexerBuffer {
 // backing arrays are reused). It runs on the process stage so the persist
 // stage's COPYs stream pre-encodable tuples instead of building rows on the
 // connection's critical path. The transaction and operation rows come from the
-// sorted getters, so every table's rows are already in primary-key order.
+// sorted getters, so each of those tables' rows are in primary-key order
+// within the ledger.
 func (b *IndexerBuffer) BuildCopyRows() error {
 	txs := b.GetTransactions()
 	ops := b.GetOperations()
@@ -184,8 +187,14 @@ func (b *IndexerBuffer) BuildCopyRows() error {
 		b.participantsByOpID, "operation_id", b.addressByteaMemo); err != nil {
 		return fmt.Errorf("building operations_accounts COPY rows: %w", err)
 	}
+	b.copyRowsBuilt = true
 	return nil
 }
+
+// CopyRowsBuilt reports whether BuildCopyRows has run since the last Clear.
+// The persist stage streams only the prebuilt rows, so a buffer that reports
+// false would write no history for its ledger.
+func (b *IndexerBuffer) CopyRowsBuilt() bool { return b.copyRowsBuilt }
 
 // GetTransactionCopyRows returns the buffer's prebuilt transactions COPY rows;
 // callers must not modify them. Valid until Clear().
@@ -614,6 +623,7 @@ func (b *IndexerBuffer) Clear() {
 	b.operationRows = b.operationRows[:0]
 	b.operationAccountRows = b.operationAccountRows[:0]
 	b.stateChangeRows = b.stateChangeRows[:0]
+	b.copyRowsBuilt = false
 
 	// addressByteaMemo is content-addressed, so it stays warm across ledgers
 	// like parsedAssetsByString; it only drops — wholesale — once it outgrows

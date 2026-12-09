@@ -8,9 +8,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// dedupeParticipantsReference is the map-based implementation dedupeParticipants
-// replaced, kept as a differential oracle: both must always keep the same set of
-// account IDs, whatever order each returns them in.
+// dedupeParticipantsReference is a map-based differential oracle for
+// dedupeParticipants: both must always keep the same set of account IDs,
+// whatever order each returns them in.
 func dedupeParticipantsReference(in []xdr.AccountId) (out []xdr.AccountId) {
 	set := map[string]xdr.AccountId{}
 	for _, id := range in {

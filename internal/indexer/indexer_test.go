@@ -147,7 +147,7 @@ func TestIndexer_NewIndexer(t *testing.T) {
 	networkPassphrase := network.TestNetworkPassphrase
 	pool := pond.NewPool(runtime.NumCPU())
 
-	indexer, err := NewIndexer(networkPassphrase, pool, nil)
+	indexer, err := NewIndexer(networkPassphrase, pool, nil, true)
 
 	require.NoError(t, err)
 	require.NotNil(t, indexer)
@@ -246,7 +246,6 @@ func TestIndexer_ProcessLedgerTransactions(t *testing.T) {
 					Index:          0,
 					Transaction:    &testTx,
 					Operation:      createAccountOp,
-					Network:        network.TestNetworkPassphrase,
 					LedgerSequence: 12345,
 				},
 				Participants: set.NewSet("alice"),
@@ -353,7 +352,6 @@ func TestIndexer_ProcessLedgerTransactions(t *testing.T) {
 					Index:          0,
 					Transaction:    &testTx,
 					Operation:      createAccountOp,
-					Network:        network.TestNetworkPassphrase,
 					LedgerSequence: 12345,
 				},
 				Participants: set.NewSet("alice"),
@@ -370,7 +368,6 @@ func TestIndexer_ProcessLedgerTransactions(t *testing.T) {
 					Index:          0,
 					Transaction:    &testTx2,
 					Operation:      paymentOp,
-					Network:        network.TestNetworkPassphrase,
 					LedgerSequence: 12345,
 				},
 				Participants: set.NewSet("charlie"),
@@ -635,7 +632,6 @@ func TestIndexer_ProcessLedgerTransactions(t *testing.T) {
 					Index:          0,
 					Transaction:    &testTx,
 					Operation:      createAccountOp,
-					Network:        network.TestNetworkPassphrase,
 					LedgerSequence: 12345,
 				},
 				Participants: set.NewSet("alice"),
@@ -696,7 +692,6 @@ func TestIndexer_ProcessLedgerTransactions(t *testing.T) {
 					Index:          0,
 					Transaction:    &testTx,
 					Operation:      createAccountOp,
-					Network:        network.TestNetworkPassphrase,
 					LedgerSequence: 12345,
 				},
 				Participants: set.NewSet("alice"),
@@ -824,7 +819,7 @@ func TestIndexer_ProcessLedgerTransactions_FeePhaseBalances(t *testing.T) {
 		},
 	}
 
-	indexer, err := NewIndexer(network.TestNetworkPassphrase, pond.NewPool(runtime.NumCPU()), nil)
+	indexer, err := NewIndexer(network.TestNetworkPassphrase, pond.NewPool(runtime.NumCPU()), nil, true)
 	require.NoError(t, err)
 	buffer := NewIndexerBuffer()
 	_, err = indexer.ProcessLedgerTransactions(context.Background(), []ingest.LedgerTransaction{feeTx}, buffer)
@@ -850,7 +845,6 @@ func TestIndexer_getTransactionStateChanges(t *testing.T) {
 					Index:          0,
 					Transaction:    &testTx,
 					Operation:      createAccountOp,
-					Network:        network.TestNetworkPassphrase,
 					LedgerSequence: 12345,
 				},
 				Participants: set.NewSet("alice"),
@@ -962,7 +956,6 @@ func TestIndexer_getTransactionStateChanges(t *testing.T) {
 					Index:          0,
 					Transaction:    &testTx,
 					Operation:      createAccountOp,
-					Network:        network.TestNetworkPassphrase,
 					LedgerSequence: 12345,
 				},
 				Participants: set.NewSet("alice"),
@@ -1043,7 +1036,6 @@ func TestIndexer_getTransactionStateChanges(t *testing.T) {
 					Index:          0,
 					Transaction:    &testTx,
 					Operation:      createAccountOp,
-					Network:        network.TestNetworkPassphrase,
 					LedgerSequence: 12345,
 				},
 				Participants: set.NewSet("alice"),
@@ -1681,7 +1673,7 @@ func TestProcessLedgerTransactions_ContractDataChangesMatchReaderExtraction(t *t
 	require.NoError(t, err)
 	require.NotEmpty(t, paths, "no ledger fixtures under testdata/ — regenerate per the loadLedgerFixture recipe")
 
-	idx, err := NewIndexer(network.PublicNetworkPassphrase, pond.NewPool(runtime.NumCPU()), nil)
+	idx, err := NewIndexer(network.PublicNetworkPassphrase, pond.NewPool(runtime.NumCPU()), nil, true)
 	require.NoError(t, err)
 
 	totalChanges := 0
@@ -1772,6 +1764,39 @@ func mustContractAddress(t *testing.T, contractID xdr.ContractId) string {
 	return addr
 }
 
+func TestProcessLedgerTransactions_ContractDataCollectionIsLiveOnly(t *testing.T) {
+	ctx := context.Background()
+
+	paths, err := filepath.Glob("testdata/*.xdr.gz")
+	require.NoError(t, err)
+	require.NotEmpty(t, paths)
+
+	live, err := NewIndexer(network.PublicNetworkPassphrase, pond.NewPool(runtime.NumCPU()), nil, true)
+	require.NoError(t, err)
+	backfill, err := NewIndexer(network.PublicNetworkPassphrase, pond.NewPool(runtime.NumCPU()), nil, false)
+	require.NoError(t, err)
+
+	collected := 0
+	for _, path := range paths {
+		lcm := loadLedgerFixture(t, path)
+		transactions, _, refErr := extractContractDataChangesViaReader(ctx, network.PublicNetworkPassphrase, lcm)
+		require.NoError(t, refErr)
+
+		liveBuffer := NewIndexerBuffer()
+		_, procErr := live.ProcessLedgerTransactions(ctx, transactions, liveBuffer)
+		require.NoError(t, procErr)
+		collected += len(liveBuffer.GetContractDataChanges())
+
+		backfillBuffer := NewIndexerBuffer()
+		_, procErr = backfill.ProcessLedgerTransactions(ctx, transactions, backfillBuffer)
+		require.NoError(t, procErr)
+		assert.Empty(t, backfillBuffer.GetContractDataChanges(), "%s: backfill must not collect ContractData changes", filepath.Base(path))
+		assert.Len(t, backfillBuffer.GetStateChanges(), len(liveBuffer.GetStateChanges()), "%s: collection must not change any other output", filepath.Base(path))
+		assert.Len(t, backfillBuffer.GetOperations(), len(liveBuffer.GetOperations()), "%s: collection must not change any other output", filepath.Base(path))
+	}
+	require.Greater(t, collected, 0, "fixture corpus must produce ContractData changes when collection is on")
+}
+
 func TestTransactionContractDataChanges(t *testing.T) {
 	opContract := xdr.ContractId{0xaa}
 	afterContract := xdr.ContractId{0xbb}
@@ -1781,7 +1806,7 @@ func TestTransactionContractDataChanges(t *testing.T) {
 		tx := contractDataTx(false, opContract, &afterContract)
 		// Guard against a vacuous pass: the meta really does carry ContractData
 		// changes, so the nil result can only come from the success check.
-		require.True(t, ledgerEntryChangesContainContractData(tx.UnsafeMeta.MustV3().Operations[0].Changes))
+		require.Equal(t, xdr.LedgerEntryTypeContractData, tx.UnsafeMeta.MustV3().Operations[0].Changes[0].MustCreated().Data.Type)
 
 		got, err := transactionContractDataChanges(&tx, nil)
 		require.NoError(t, err)
@@ -1793,7 +1818,7 @@ func TestTransactionContractDataChanges(t *testing.T) {
 		tx.Envelope = xdr.TransactionEnvelope{Type: xdr.EnvelopeTypeEnvelopeTypeTxV0, V0: &xdr.TransactionV0Envelope{}}
 		// Guard against a vacuous pass: the meta really does carry ContractData
 		// changes, so the nil result can only come from the Soroban check.
-		require.True(t, ledgerEntryChangesContainContractData(tx.UnsafeMeta.MustV3().Operations[0].Changes))
+		require.Equal(t, xdr.LedgerEntryTypeContractData, tx.UnsafeMeta.MustV3().Operations[0].Changes[0].MustCreated().Data.Type)
 
 		got, err := transactionContractDataChanges(&tx, nil)
 		require.NoError(t, err)
@@ -1814,7 +1839,7 @@ func TestTransactionContractDataChanges(t *testing.T) {
 		wrapper := &processors.TransactionOperationWrapper{Index: 0, Transaction: &tx}
 
 		got, err := transactionContractDataChanges(&tx, map[int64]processors.OperationParticipants{
-			1: {OpWrapper: wrapper},
+			wrapper.ID(): {OpWrapper: wrapper},
 		})
 		require.NoError(t, err)
 		require.Len(t, got, 2)
@@ -1831,10 +1856,10 @@ func TestTransactionContractDataChanges(t *testing.T) {
 	t.Run("operation segment is served from the wrapper memo", func(t *testing.T) {
 		tx := contractDataTx(true, opContract, nil)
 		wrapperTx := contractDataTx(true, wrapperContract, nil)
-		wrapper := &processors.TransactionOperationWrapper{Index: 0, Transaction: &wrapperTx}
+		wrapper := &processors.TransactionOperationWrapper{Index: 0, Transaction: &wrapperTx, LedgerSequence: tx.Ledger.LedgerSequence()}
 
 		got, err := transactionContractDataChanges(&tx, map[int64]processors.OperationParticipants{
-			1: {OpWrapper: wrapper},
+			wrapper.ID(): {OpWrapper: wrapper},
 		})
 		require.NoError(t, err)
 		require.Len(t, got, 1)
@@ -1921,7 +1946,7 @@ func TestIndexer_ProcessLedgerTransactions_RealLedgerParallel(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, paths, "no ledger fixtures under testdata/ — regenerate per the loadLedgerFixture recipe")
 
-	idx, err := NewIndexer(network.PublicNetworkPassphrase, pond.NewPool(runtime.NumCPU()), nil)
+	idx, err := NewIndexer(network.PublicNetworkPassphrase, pond.NewPool(runtime.NumCPU()), nil, true)
 	require.NoError(t, err)
 
 	for _, path := range paths {
@@ -1979,7 +2004,6 @@ func TestIndexer_ProcessTransaction_EmitsChangesInOpOrder(t *testing.T) {
 			Index:          uint32(i - 1),
 			Transaction:    &testTx,
 			Operation:      createAccountOp,
-			Network:        network.TestNetworkPassphrase,
 			LedgerSequence: 12345,
 		}
 		opsParticipants[opID] = processors.OperationParticipants{

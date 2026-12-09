@@ -95,7 +95,7 @@ func (m *LiquidityPoolBalanceModel) GetByAccount(ctx context.Context, accountAdd
 	}
 
 	start := time.Now()
-	balances, err := db.QueryMany[LiquidityPoolBalance](ctx, m.DB, query, args...)
+	balances, err := db.QueryMany[LiquidityPoolBalance](ctx, db.QuerierFrom(ctx, m.DB), query, args...)
 	duration := time.Since(start).Seconds()
 	m.Metrics.QueryDuration.WithLabelValues("GetByAccount", "liquidity_pool_balances").Observe(duration)
 	m.Metrics.QueriesTotal.WithLabelValues("GetByAccount", "liquidity_pool_balances").Inc()
@@ -158,8 +158,8 @@ func (m *LiquidityPoolBalanceModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx
 
 		// The WHERE clause compares only the tracked value, so the update fires
 		// only when it differs and last_modified_ledger records the last ledger
-		// that changed it. Re-observing identical shares is a pure no-op: no new
-		// tuple version, no dead tuple, no WAL, no index churn.
+		// that changed it. Re-observing identical shares writes no new
+		// tuple version, no dead tuple and no index churn; PostgreSQL still locks the row.
 		const upsertQuery = `
 			INSERT INTO liquidity_pool_balances (
 				account_id, pool_id, shares, last_modified_ledger

@@ -35,6 +35,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -74,11 +75,12 @@ func (a *AddressBytea) Scan(value any) error {
 
 // Value implements driver.Valuer - converts StrKey string to 33-byte []byte.
 //
-// Muxed addresses (M...) carry a 40-byte payload — a 32-byte ed25519 key followed by an
-// 8-byte multiplexing id (SEP-23). They are reduced to their base account here: the id is
+// Muxed addresses carry a 40-byte payload: a 32-byte key followed by an 8-byte multiplexing
+// id (SEP-23). A muxed account (M...) wraps an ed25519 key and a muxed contract (W...,
+// CAP-84) wraps a contract id. Both are reduced to their base address here: the id is
 // off-chain routing metadata, not part of the stored key. This is a storage-layer backstop;
-// ingestion is expected to normalize muxed addresses to their base account before this point
-// (see the SEP-41 processor and the classic path's MuxedAccount.ToAccountId()). Any other
+// ingestion is expected to normalize muxed addresses to their base address before this point
+// (see StorableAddressString and the classic path's MuxedAccount.ToAccountId()). Any other
 // payload length is rejected rather than silently truncated, so a malformed address surfaces
 // as an error instead of corrupt data. That covers signer keys too: signer columns store
 // them via SignerKeyBytea, so a signed-payload key (P...) reaching an account column is a
@@ -91,14 +93,18 @@ func (a AddressBytea) Value() (driver.Value, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decoding stellar address %s: %w", a, err)
 	}
-	if versionByte == strkey.VersionByteMuxedAccount {
-		// Guard the payload length before slicing, since the decoder may not enforce
-		// it: a muxed payload must be exactly 40 bytes (32-byte ed25519 key + 8-byte id).
+	if versionByte == strkey.VersionByteMuxedAccount || versionByte == strkey.VersionByteMuxedContract {
+		// Defence in depth before slicing: the decoder already rejects a muxed payload
+		// that is not exactly 40 bytes (32-byte key + 8-byte id).
 		if len(rawBytes) != 40 {
 			return nil, fmt.Errorf("stellar muxed address %s has a %d-byte payload; expected 40 bytes", a, len(rawBytes))
 		}
-		versionByte = strkey.VersionByteAccountID
-		rawBytes = rawBytes[:32] // keep the ed25519 key; drop the trailing 8-byte id
+		if versionByte == strkey.VersionByteMuxedAccount {
+			versionByte = strkey.VersionByteAccountID
+		} else {
+			versionByte = strkey.VersionByteContract
+		}
+		rawBytes = rawBytes[:32] // keep the key; drop the trailing 8-byte id
 	}
 	if len(rawBytes) != 32 {
 		return nil, fmt.Errorf("stellar address %s has a %d-byte key payload; the account_id column stores only 32-byte account/contract keys", a, len(rawBytes))
@@ -115,13 +121,14 @@ func (a AddressBytea) String() string {
 }
 
 // StorableAddressString converts an ScAddress to the strkey form an AddressBytea column
-// stores, reporting ok=false for any kind other than account, contract or muxed account.
+// stores, reporting ok=false for any kind other than account, contract, muxed account or
+// muxed contract.
 //
-// A muxed account reduces to its base G-address: the multiplexing id is off-chain routing
-// metadata, not account identity. Returning the M-form would let one account enter a
-// participant set as two distinct strings, which AddressBytea.Value() then collapses to one
-// key. Claimable-balance and liquidity-pool addresses have no account row to key on, so
-// callers skip them.
+// A muxed account reduces to its base G-address and a muxed contract (CAP-84) to its base
+// C-address: the multiplexing id is off-chain routing metadata, not identity. Returning the
+// M- or W-form would let one holder enter a participant set as two distinct strings, which
+// AddressBytea.Value() then collapses to one key. Claimable-balance and liquidity-pool
+// addresses have no account row to key on, so callers skip them.
 func StorableAddressString(addr xdr.ScAddress) (string, bool, error) {
 	switch addr.Type {
 	case xdr.ScAddressTypeScAddressTypeAccount, xdr.ScAddressTypeScAddressTypeContract:
@@ -130,6 +137,13 @@ func StorableAddressString(addr xdr.ScAddress) (string, bool, error) {
 		addrStr, err := strkey.Encode(strkey.VersionByteAccountID, muxed.Ed25519[:])
 		if err != nil {
 			return "", false, fmt.Errorf("encoding muxed account base address: %w", err)
+		}
+		return addrStr, true, nil
+	case xdr.ScAddressTypeScAddressTypeMuxedContract:
+		muxed := addr.MustMuxedContract()
+		addrStr, err := strkey.Encode(strkey.VersionByteContract, muxed.ContractId[:])
+		if err != nil {
+			return "", false, fmt.Errorf("encoding muxed contract base address: %w", err)
 		}
 		return addrStr, true, nil
 	default:
@@ -354,6 +368,24 @@ func (h HashBytea) Value() (driver.Value, error) {
 // String returns the hash as a hex string.
 func (h HashBytea) String() string {
 	return string(h)
+}
+
+// LookupKey returns the hash's key in the transaction_hashes lookup table: the top 40 bits of the
+// hash as a non-negative prefix, and the top 20 of those bits as the bucket the table is segmented
+// by (1,048,576 buckets). Two different hashes can share a prefix, so a lookup always confirms the full hash against
+// transactions. data.sqlHashPrefix and data.sqlHashBucket compute the same two values in SQL when
+// the populator fills the table from existing transactions rows; the two must stay identical, and
+// TestHashBytea_LookupKeyMatchesSQL checks that they do.
+func (h HashBytea) LookupKey() (bucket int32, prefix int64, err error) {
+	bytes, err := hex.DecodeString(string(h))
+	if err != nil {
+		return 0, 0, fmt.Errorf("decoding hex hash %s: %w", h, err)
+	}
+	if len(bytes) != 32 {
+		return 0, 0, fmt.Errorf("invalid hash length: expected 32 bytes, got %d", len(bytes))
+	}
+	prefix = int64(binary.BigEndian.Uint64(bytes[:8]) >> 24)
+	return int32(prefix >> 20), prefix, nil
 }
 
 // XDRBytea represents XDR data stored as BYTEA in the database.
@@ -693,6 +725,18 @@ const (
 	StateChangeCategoryFlags                StateChangeCategory = "FLAGS"
 	StateChangeCategoryTrustline            StateChangeCategory = "TRUSTLINE"
 	StateChangeCategoryBalanceAuthorization StateChangeCategory = "BALANCE_AUTHORIZATION"
+
+	// Blend v2 lending categories. Each names the on-chain object an account
+	// position changes against, mirroring the core convention (category =
+	// object, reason = action).
+	StateChangeCategoryBlendSupply            StateChangeCategory = "BLEND_SUPPLY"
+	StateChangeCategoryBlendCollateral        StateChangeCategory = "BLEND_COLLATERAL"
+	StateChangeCategoryBlendDebt              StateChangeCategory = "BLEND_DEBT"
+	StateChangeCategoryBlendAuction           StateChangeCategory = "BLEND_AUCTION"
+	StateChangeCategoryBlendEmissions         StateChangeCategory = "BLEND_EMISSIONS"
+	StateChangeCategoryBlendBackstopEmissions StateChangeCategory = "BLEND_BACKSTOP_EMISSIONS"
+	StateChangeCategoryBlendBackstop          StateChangeCategory = "BLEND_BACKSTOP"
+	StateChangeCategoryBlendBackstopQueue     StateChangeCategory = "BLEND_BACKSTOP_QUEUE"
 )
 
 type StateChangeReason string
@@ -709,6 +753,16 @@ const (
 	StateChangeReasonUpdate StateChangeReason = "UPDATE"
 	StateChangeReasonSet    StateChangeReason = "SET"
 	StateChangeReasonClear  StateChangeReason = "CLEAR"
+
+	// Blend v2 lending reasons. Amount-bearing positions reuse CREDIT/DEBIT
+	// (and the queue ADD/REMOVE, defaulted debt BURN); the verbs below cover
+	// actions with no generic equivalent.
+	StateChangeReasonBorrow    StateChangeReason = "BORROW"
+	StateChangeReasonRepay     StateChangeReason = "REPAY"
+	StateChangeReasonFlashLoan StateChangeReason = "FLASH_LOAN"
+	StateChangeReasonBadDebt   StateChangeReason = "BAD_DEBT"
+	StateChangeReasonFill      StateChangeReason = "FILL"
+	StateChangeReasonClaim     StateChangeReason = "CLAIM"
 )
 
 // Flag bitmask constants for encoding/decoding authorization flags.
@@ -962,6 +1016,15 @@ const (
 	StateChangeOrdinalBaseBlend   int64 = 2 * StateChangeOrdinalNamespaceWidth
 )
 
+// StateChangeOrdinalBaseByProtocol maps a protocol ID to the emitter base its
+// processor writes under. Readers that scope a filter to one protocol's
+// state changes use it. A processor's StateChangeOrdinalBase must agree with
+// its entry here.
+var StateChangeOrdinalBaseByProtocol = map[string]int64{
+	"SEP41": StateChangeOrdinalBaseSEP41,
+	"BLEND": StateChangeOrdinalBaseBlend,
+}
+
 // Sub-namespace registry within the indexer's emitter namespace.
 //
 // The indexer is itself multi-stream: several processors (token transfers,
@@ -1010,20 +1073,12 @@ const (
 // actually handed to BatchCopy — so ordinals come out contiguous (1..N, no
 // gaps) per group within the stream's namespace.
 func AssignStateChangeOrdinals(changes []StateChange, base int64) {
-	// A counting map keeps the assignment linear in the slice: the indexer
-	// passes per-transaction streams of a handful of changes, but protocol
-	// processors pass a whole staged migration window at persist time, bounded
-	// only by the window, and that call runs inside the window's CAS-guarded
-	// transaction.
-	type ordinalKey struct {
-		toID        int64
-		operationID int64
-	}
-	counts := make(map[ordinalKey]int64, len(changes))
+	type ordinalKey struct{ toID, opID int64 }
+	next := make(map[ordinalKey]int64, len(changes))
 	for i := range changes {
-		key := ordinalKey{toID: changes[i].ToID, operationID: changes[i].OperationID}
-		counts[key]++
-		changes[i].StateChangeID = base + counts[key]
+		k := ordinalKey{changes[i].ToID, changes[i].OperationID}
+		next[k]++
+		changes[i].StateChangeID = base + next[k]
 	}
 }
 
@@ -1269,5 +1324,48 @@ type TrustlineRemovedChangeModel struct {
 
 // BalanceAuthorizationChangeModel maps to GraphQL BalanceAuthorizationChange: BALANCE_AUTHORIZATION × SET/CLEAR.
 type BalanceAuthorizationChangeModel struct {
+	StateChange
+}
+
+// Blend v2 state-change models. One per concrete GraphQL type; the category
+// names the on-chain object and the reason the action (see the schema docs).
+
+// BlendSupplyChangeModel maps to BlendSupplyChange in the GraphQL schema.
+type BlendSupplyChangeModel struct {
+	StateChange
+}
+
+// BlendCollateralChangeModel maps to BlendCollateralChange in the GraphQL schema.
+type BlendCollateralChangeModel struct {
+	StateChange
+}
+
+// BlendDebtChangeModel maps to BlendDebtChange in the GraphQL schema.
+type BlendDebtChangeModel struct {
+	StateChange
+}
+
+// BlendAuctionChangeModel maps to BlendAuctionChange in the GraphQL schema.
+type BlendAuctionChangeModel struct {
+	StateChange
+}
+
+// BlendEmissionsClaimChangeModel maps to BlendEmissionsClaimChange in the GraphQL schema.
+type BlendEmissionsClaimChangeModel struct {
+	StateChange
+}
+
+// BlendBackstopEmissionsClaimChangeModel maps to BlendBackstopEmissionsClaimChange in the GraphQL schema.
+type BlendBackstopEmissionsClaimChangeModel struct {
+	StateChange
+}
+
+// BlendBackstopChangeModel maps to BlendBackstopChange in the GraphQL schema.
+type BlendBackstopChangeModel struct {
+	StateChange
+}
+
+// BlendBackstopQueueChangeModel maps to BlendBackstopQueueChange in the GraphQL schema.
+type BlendBackstopQueueChangeModel struct {
 	StateChange
 }

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -373,7 +375,6 @@ func Test_ingestService_calculateBackfillGaps(t *testing.T) {
 				RPCService:        &mockRPCService,
 				LedgerBackend:     mockLedgerBackend,
 				Metrics:           m,
-				Network:           network.TestNetworkPassphrase,
 				NetworkPassphrase: network.TestNetworkPassphrase,
 				Archive:           mockArchive,
 			})
@@ -483,7 +484,6 @@ func Test_startBackfilling_Validation(t *testing.T) {
 				LedgerBackend:        mockLedgerBackend,
 				LedgerBackendFactory: mockBackendFactory,
 				Metrics:              m,
-				Network:              network.TestNetworkPassphrase,
 				NetworkPassphrase:    network.TestNetworkPassphrase,
 				Archive:              mockArchive,
 				BackfillBatchSize:    100,
@@ -718,7 +718,6 @@ func Test_ingestService_setupBatchBackend(t *testing.T) {
 				LedgerBackend:        &LedgerBackendMock{},
 				LedgerBackendFactory: tc.setupFactory(),
 				Metrics:              m,
-				Network:              network.TestNetworkPassphrase,
 				NetworkPassphrase:    network.TestNetworkPassphrase,
 				Archive:              &HistoryArchiveMock{},
 			})
@@ -791,7 +790,6 @@ func Test_ingestService_updateOldestCursor(t *testing.T) {
 				RPCService:        mockRPCService,
 				LedgerBackend:     &LedgerBackendMock{},
 				Metrics:           m,
-				Network:           network.TestNetworkPassphrase,
 				NetworkPassphrase: network.TestNetworkPassphrase,
 				Archive:           &HistoryArchiveMock{},
 			})
@@ -856,7 +854,6 @@ func Test_ingestService_initializeCursors(t *testing.T) {
 				RPCService:        mockRPCService,
 				LedgerBackend:     &LedgerBackendMock{},
 				Metrics:           m,
-				Network:           network.TestNetworkPassphrase,
 				NetworkPassphrase: network.TestNetworkPassphrase,
 				Archive:           &HistoryArchiveMock{},
 			})
@@ -915,7 +912,6 @@ func Test_ingestService_Run(t *testing.T) {
 				RPCService:        mockRPCService,
 				LedgerBackend:     &LedgerBackendMock{},
 				Metrics:           m,
-				Network:           network.TestNetworkPassphrase,
 				NetworkPassphrase: network.TestNetworkPassphrase,
 				Archive:           &HistoryArchiveMock{},
 			})
@@ -1051,7 +1047,6 @@ func Test_ingestService_flushBatchBufferWithRetry(t *testing.T) {
 				RPCService:        mockRPCService,
 				LedgerBackend:     &LedgerBackendMock{},
 				Metrics:           m,
-				Network:           network.TestNetworkPassphrase,
 				NetworkPassphrase: network.TestNetworkPassphrase,
 				Archive:           &HistoryArchiveMock{},
 			})
@@ -1082,6 +1077,15 @@ func Test_ingestService_flushBatchBufferWithRetry(t *testing.T) {
 					hashBytes).Scan(&txCount)
 				require.NoError(t, err)
 				assert.Equal(t, tc.wantTxCount, txCount, "transaction count mismatch")
+
+				// Ingestion writes each transaction's lookup row with it, so it is found by hash.
+				if tc.wantTxCount == len(tc.txHashes) {
+					for _, h := range tc.txHashes {
+						found, err := models.Transactions.GetByHash(ctx, h, "hash")
+						require.NoError(t, err)
+						assert.NotNil(t, found, "transaction %s must be found by hash after a flush", h)
+					}
+				}
 			}
 
 			// Verify operation count in database
@@ -1206,7 +1210,6 @@ func Test_ingestService_processBackfillBatchesParallel_PartialFailure(t *testing
 				LedgerBackend:        &LedgerBackendMock{},
 				LedgerBackendFactory: factory,
 				Metrics:              m,
-				Network:              network.TestNetworkPassphrase,
 				NetworkPassphrase:    network.TestNetworkPassphrase,
 				Archive:              &HistoryArchiveMock{},
 				BackfillBatchSize:    10,
@@ -1239,7 +1242,7 @@ func Test_ingestService_processBackfillBatchesParallel_PartialFailure(t *testing
 
 // Test_ingestService_startBackfilling_HistoricalMode_PartialFailure_CursorUpdate verifies
 // that the oldest_ingest_ledger cursor is updated to the minimum of successful batches
-// when some batches fail during historical backfill.
+// when some batches fail during historical backfill, and that the run returns an error.
 func Test_ingestService_startBackfilling_HistoricalMode_PartialFailure_CursorUpdate(t *testing.T) {
 	dbt := dbtest.Open(t)
 	defer dbt.Close()
@@ -1269,7 +1272,8 @@ func Test_ingestService_startBackfilling_HistoricalMode_PartialFailure_CursorUpd
 			batchSize:       10,
 			failBatchStart:  70, // Batch [70-79] fails
 			wantFinalOldest: 50, // Minimum of successful batches (50, 60, 80, 90)
-			wantError:       false,
+			wantError:       true,
+			wantErrContains: "1 of 5 backfill batches failed",
 		},
 		{
 			name:            "first_batch_fails_cursor_updates_to_second_batch",
@@ -1280,7 +1284,8 @@ func Test_ingestService_startBackfilling_HistoricalMode_PartialFailure_CursorUpd
 			batchSize:       10,
 			failBatchStart:  50, // Batch [50-59] fails
 			wantFinalOldest: 60, // Next successful batch
-			wantError:       false,
+			wantError:       true,
+			wantErrContains: "1 of 3 backfill batches failed",
 		},
 	}
 
@@ -1341,7 +1346,6 @@ func Test_ingestService_startBackfilling_HistoricalMode_PartialFailure_CursorUpd
 				LedgerBackend:        &LedgerBackendMock{},
 				LedgerBackendFactory: factory,
 				Metrics:              m,
-				Network:              network.TestNetworkPassphrase,
 				NetworkPassphrase:    network.TestNetworkPassphrase,
 				Archive:              &HistoryArchiveMock{},
 				BackfillBatchSize:    int(tc.batchSize),
@@ -1357,7 +1361,6 @@ func Test_ingestService_startBackfilling_HistoricalMode_PartialFailure_CursorUpd
 					assert.Contains(t, backfillErr.Error(), tc.wantErrContains)
 				}
 			} else {
-				// Historical mode should not return error even with partial failures
 				require.NoError(t, backfillErr)
 			}
 
@@ -1435,7 +1438,6 @@ func Test_ingestService_processBackfillBatches_PartialFailure_OnlySuccessfulBatc
 		LedgerBackend:             &LedgerBackendMock{},
 		LedgerBackendFactory:      factory,
 		Metrics:                   m,
-		Network:                   network.TestNetworkPassphrase,
 		NetworkPassphrase:         network.TestNetworkPassphrase,
 		Archive:                   &HistoryArchiveMock{},
 		BackfillBatchSize:         10,
@@ -1496,6 +1498,13 @@ func Test_ingestService_startBackfilling_HistoricalMode_AllBatchesFail_CursorUnc
 	initialLatest := uint32(100)
 	setupDBCursors(t, ctx, dbConnectionPool, initialLatest, initialOldest)
 
+	// Insert anchor transaction so GetOldestLedger() returns initialOldest and the range has a gap
+	_, err = dbConnectionPool.Exec(ctx,
+		`INSERT INTO transactions (hash, to_id, fee_charged, result_code, ledger_number, ledger_created_at)
+		VALUES ('anchor_hash', 1, 100, 'TransactionResultCodeTxSuccess', $1, NOW())`,
+		initialOldest)
+	require.NoError(t, err)
+
 	m := metrics.NewMetrics(prometheus.NewRegistry())
 
 	models, modelsErr := data.NewModels(dbConnectionPool, m.DB)
@@ -1516,7 +1525,6 @@ func Test_ingestService_startBackfilling_HistoricalMode_AllBatchesFail_CursorUnc
 		LedgerBackend:        &LedgerBackendMock{},
 		LedgerBackendFactory: factory,
 		Metrics:              m,
-		Network:              network.TestNetworkPassphrase,
 		NetworkPassphrase:    network.TestNetworkPassphrase,
 		Archive:              &HistoryArchiveMock{},
 		BackfillBatchSize:    10,
@@ -1526,8 +1534,8 @@ func Test_ingestService_startBackfilling_HistoricalMode_AllBatchesFail_CursorUnc
 	// Run backfilling with all batches failing
 	backfillErr := svc.startBackfilling(ctx, 50, 99)
 
-	// Historical mode should NOT return error even when all batches fail
-	require.NoError(t, backfillErr, "historical mode should not return error even when all batches fail")
+	// Failed batches leave ledgers missing, so the run reports them
+	require.ErrorContains(t, backfillErr, "5 of 5 backfill batches failed")
 
 	// Verify cursor remains unchanged
 	finalOldest, getErr := models.IngestStore.Get(ctx, "oldest_ingest_ledger")
@@ -1602,7 +1610,6 @@ func Test_ingestLiveLedgers_batchReachesConfiguredCap(t *testing.T) {
 		LedgerBackend:           mockBackend,
 		TokenIngestionService:   mockTokenIngestionService,
 		Metrics:                 m,
-		Network:                 network.TestNetworkPassphrase,
 		NetworkPassphrase:       network.TestNetworkPassphrase,
 		Archive:                 &HistoryArchiveMock{},
 		LivePersistMaxBatchSize: batchCap,
@@ -1654,12 +1661,16 @@ func Test_ingestLiveLedgers_batchReachesConfiguredCap(t *testing.T) {
 	// One observation per ledger, on every per-ledger series.
 	assert.Equal(t, ledgersProcessed, freshness.GetSampleCount(), "freshness observes once per ledger")
 	assert.Equal(t, ledgersProcessed, perLedgerPersist.GetSampleCount(), "per-ledger insert_into_db observes once per ledger")
-	assert.Equal(t, ledgersProcessed, rawPersist.GetSampleCount(), "raw insert_into_db observes once per ledger")
 
-	// The raw series records the full commit for each ledger the commit
-	// carried, so its sum is the per-ledger share sum weighted by batch size.
-	assert.Greater(t, rawPersist.GetSampleSum(), perLedgerPersist.GetSampleSum(),
-		"amortised persist sum must fall below the raw sum once commits coalesce")
+	// The raw series observes once per commit, and a commit's per-ledger
+	// shares add up to that commit, so the two series have equal sums while
+	// the raw one has fewer observations once commits coalesce.
+	commits := histogramOf(t, m.Ingestion.PersistBatchSize).GetSampleCount()
+	assert.Equal(t, commits, rawPersist.GetSampleCount(), "raw insert_into_db observes once per commit")
+	assert.Less(t, rawPersist.GetSampleCount(), perLedgerPersist.GetSampleCount(),
+		"coalesced commits must give fewer raw observations than ledgers")
+	assert.InDelta(t, rawPersist.GetSampleSum(), perLedgerPersist.GetSampleSum(), 1e-3,
+		"a commit's per-ledger shares must add up to the commit")
 
 	// Duration observes process + classifyShare + persistShare per ledger, the
 	// same three terms the per-ledger phase series observe separately.
@@ -1686,37 +1697,61 @@ func histogramOf(t *testing.T, o prometheus.Observer) *dto.Histogram {
 
 // oneLedger wraps a single ledger's persist payload as the batch slice
 // persistLedgerData and persistLedgerDataWithRetry consume.
-func oneLedger(seq uint32, buffer *indexer.IndexerBuffer) []persistItem {
-	return []persistItem{{processedLedger: processedLedger{seq: seq, buffer: buffer}}}
+func oneLedger(seq uint32, buffer *indexer.IndexerBuffer) []processedLedger {
+	// The process stage prebuilds the COPY rows before handing a buffer to
+	// persist; a test faking that handoff must do the same.
+	if err := buffer.BuildCopyRows(); err != nil {
+		panic(err)
+	}
+	return []processedLedger{{seq: seq, buffer: buffer}}
 }
 
-// Test_persistLedgerData_rejectsLedgerZero pins the batch entry guard. Ledger
-// 0 has no predecessor for the protocol CAS or the guarded cursor to expect,
-// and an unsigned zero would underflow into ledger 4294967295.
-func Test_persistLedgerData_rejectsLedgerZero(t *testing.T) {
-	items := []persistItem{
-		{processedLedger: processedLedger{seq: 1, buffer: indexer.NewIndexerBuffer()}},
-		{processedLedger: processedLedger{seq: 0, buffer: indexer.NewIndexerBuffer()}},
-	}
-	err := (&ingestService{}).persistLedgerData(context.Background(), items, nil)
-	assert.ErrorContains(t, err, "ledger sequence 0 is not persistable")
-}
+// Test_persistBatch_observesInsertIntoDBOncePerBatch pins insert_into_db to
+// one observation per persist commit carrying the batch's wall time. One
+// observation per ledger would dilute a slow batched commit into shares that
+// read as healthy exactly when persist has fallen behind.
+func Test_persistBatch_observesInsertIntoDBOncePerBatch(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	ctx := context.Background()
+	pool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
+	require.NoError(t, err)
+	defer pool.Close()
+	setupDBCursors(t, ctx, pool, 99, 99)
 
-// Test_persistSiblings_coversBulkCopyTables pins the persist path's sibling set
-// to data.BulkCopyTables, the list startup reconciliation deletes orphans
-// from. A bulk table streamed by a sibling but absent from that list keeps its
-// rows above the cursor after a crash, and re-ingesting those ledgers collides
-// on primary keys COPY cannot resolve.
-func Test_persistSiblings_coversBulkCopyTables(t *testing.T) {
-	var stateChangesMu sync.Mutex
-	siblings := (&ingestService{}).persistSiblings(&stateChangesMu)
-	streamed := make(map[string]bool, len(siblings))
-	for _, sibling := range siblings {
-		streamed[sibling.name] = true
+	m := metrics.NewMetrics(prometheus.NewRegistry())
+	models, err := data.NewModels(pool, m.DB)
+	require.NoError(t, err)
+
+	mockTokenIngestionService := NewTokenIngestionServiceMock(t)
+	mockTokenIngestionService.On("ProcessTrustlineChanges", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockTokenIngestionService.On("ProcessSACBalanceChanges", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockTokenIngestionService.On("ProcessNativeAndPoolChanges",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	svc, err := NewIngestService(IngestServiceConfig{
+		IngestionMode:         IngestionModeLive,
+		Models:                models,
+		RPCService:            &RPCServiceMock{},
+		LedgerBackend:         &LedgerBackendMock{},
+		TokenIngestionService: mockTokenIngestionService,
+		Metrics:               m,
+		NetworkPassphrase:     network.TestNetworkPassphrase,
+		Archive:               &HistoryArchiveMock{},
+	})
+	require.NoError(t, err)
+
+	sampleCount := func() uint64 {
+		var dm dto.Metric
+		require.NoError(t, m.Ingestion.PhaseDuration.WithLabelValues("insert_into_db").(prometheus.Histogram).Write(&dm))
+		return dm.GetHistogram().GetSampleCount()
 	}
-	for _, target := range data.BulkCopyTables {
-		assert.True(t, streamed[target.Table], "no persist sibling streams %s", target.Table)
-	}
+
+	before := sampleCount()
+	batch := append(oneLedger(100, indexer.NewIndexerBuffer()), oneLedger(101, indexer.NewIndexerBuffer())...)
+	_, _, err = svc.persistBatch(ctx, batch, nil)
+	require.NoError(t, err)
+	assert.Equal(t, before+1, sampleCount(), "a %d-ledger batch must observe insert_into_db once", len(batch))
 }
 
 func Test_persistLedgerDataWithRetry(t *testing.T) {
@@ -1774,7 +1809,6 @@ func Test_persistLedgerDataWithRetry(t *testing.T) {
 			LedgerBackend:         &LedgerBackendMock{},
 			TokenIngestionService: mockTokenIngestionService,
 			Metrics:               m,
-			Network:               network.TestNetworkPassphrase,
 			NetworkPassphrase:     network.TestNetworkPassphrase,
 			Archive:               &HistoryArchiveMock{},
 		})
@@ -1795,8 +1829,6 @@ func Test_persistLedgerDataWithRetry(t *testing.T) {
 
 		// Verify success
 		require.NoError(t, err)
-		assert.Equal(t, 0, buffer.GetNumberOfTransactions()) // No transactions in buffer
-		assert.Equal(t, 0, buffer.GetNumberOfOperations())
 
 		// Verify DB cursor was updated
 		finalCursor, err := models.IngestStore.Get(ctx, data.LatestLedgerCursorName)
@@ -1860,7 +1892,6 @@ func Test_persistLedgerDataWithRetry(t *testing.T) {
 			LedgerBackend:         &LedgerBackendMock{},
 			TokenIngestionService: mockTokenIngestionService,
 			Metrics:               m,
-			Network:               network.TestNetworkPassphrase,
 			NetworkPassphrase:     network.TestNetworkPassphrase,
 			Archive:               &HistoryArchiveMock{},
 		})
@@ -1951,7 +1982,6 @@ func Test_persistLedgerDataWithRetry(t *testing.T) {
 			LedgerBackend:         &LedgerBackendMock{},
 			TokenIngestionService: mockTokenIngestionService,
 			Metrics:               m,
-			Network:               network.TestNetworkPassphrase,
 			NetworkPassphrase:     network.TestNetworkPassphrase,
 			Archive:               &HistoryArchiveMock{},
 		})
@@ -1972,8 +2002,6 @@ func Test_persistLedgerDataWithRetry(t *testing.T) {
 
 		// Verify success after retry
 		require.NoError(t, err)
-		assert.Equal(t, 0, buffer.GetNumberOfTransactions())
-		assert.Equal(t, 0, buffer.GetNumberOfOperations())
 
 		// Verify DB cursor was updated
 		finalCursor, err := models.IngestStore.Get(ctx, data.LatestLedgerCursorName)
@@ -2027,7 +2055,6 @@ func Test_ingestService_processBackfillBatchesParallel_Success(t *testing.T) {
 		LedgerBackend:        &LedgerBackendMock{},
 		LedgerBackendFactory: factory,
 		Metrics:              m,
-		Network:              network.TestNetworkPassphrase,
 		NetworkPassphrase:    network.TestNetworkPassphrase,
 		Archive:              &HistoryArchiveMock{},
 		BackfillBatchSize:    10,
@@ -2157,7 +2184,6 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 			LedgerBackend:         &LedgerBackendMock{},
 			TokenIngestionService: mockTokenIngestionService,
 			Metrics:               m,
-			Network:               network.TestNetworkPassphrase,
 			NetworkPassphrase:     network.TestNetworkPassphrase,
 			Archive:               &HistoryArchiveMock{},
 			ProtocolProcessors:    processors,
@@ -2679,13 +2705,6 @@ func Test_getEffectiveProtocolContracts_RemovesContractsUpgradedAwayFromProtocol
 	assert.Empty(t, contracts)
 }
 
-// Test_getEffectiveProtocolContracts_NilClassificationKeepsCommitted pins the
-// mid-batch semantics: ledgers riding behind a batch head run with no
-// classification plan (classification == nil), and their buffered contracts
-// are pure re-observations — every binding was already seen committed, the
-// batch cut guarantees it. Committed membership must stand untouched;
-// dropping a re-observed contract here silently discards that ledger's
-// events for it.
 // Test_getEffectiveProtocolContracts_ReObservationKeepsMembership pins the case
 // a re-observed contract must survive. Any instance change (TTL bump, restore,
 // storage write) buffers a committed contract again with its binding unchanged;
@@ -2896,7 +2915,6 @@ func Test_persistLedgerData_ClassificationPlan(t *testing.T) {
 			LedgerBackend:         &LedgerBackendMock{},
 			TokenIngestionService: mockTokenIngestionService,
 			Metrics:               m,
-			Network:               network.TestNetworkPassphrase,
 			NetworkPassphrase:     network.TestNetworkPassphrase,
 			Archive:               &HistoryArchiveMock{},
 			ProtocolProcessors:    processors,
@@ -3062,18 +3080,11 @@ func Test_persistLedgerData_ClassificationPlan(t *testing.T) {
 			[]xdr.ContractEvent{{Type: xdr.ContractEventTypeContract, ContractId: &eventContractID}},
 		)
 
-		batch := []processedLedger{
-			{seq: 100, buffer: headBuffer},
-			{seq: 101, buffer: midBuffer},
-		}
+		batch := append(oneLedger(100, headBuffer), oneLedger(101, midBuffer)...)
 		plan, err := svc.prepareBatchClassificationPlan(ctx, batch)
 		require.NoError(t, err)
 
-		items := make([]persistItem, len(batch))
-		for i, pl := range batch {
-			items[i].processedLedger = pl
-		}
-		require.NoError(t, svc.persistLedgerData(ctx, items, plan))
+		require.NoError(t, svc.persistLedgerData(ctx, batch, plan))
 
 		// Both ledgers staged; the mid-batch ledger (the last ProcessLedger
 		// call) still saw c3 as a testproto contract.
@@ -3144,31 +3155,43 @@ func Test_ingestService_ingestLiveLedgers_LagReadDoesNotBlockConsumer(t *testing
 		LedgerBackend:         mockBackend,
 		TokenIngestionService: mockTokenIngestionService,
 		Metrics:               m,
-		Network:               network.TestNetworkPassphrase,
 		NetworkPassphrase:     network.TestNetworkPassphrase,
 		Archive:               &HistoryArchiveMock{},
 	})
 	require.NoError(t, err)
 
-	noopCheckLockSession := func(context.Context) error { return nil }
-	done := make(chan error, 1)
-	go func() { done <- svc.ingestLiveLedgers(ctx, startLedger, noopCheckLockSession) }()
-
-	// The consumer must keep draining and advancing the cursor despite the blocked lag read.
-	require.Eventually(t, func() bool {
-		var s string
-		if qErr := pool.QueryRow(context.Background(),
-			`SELECT value FROM ingest_store WHERE key = $1`, data.LatestLedgerCursorName).Scan(&s); qErr != nil {
-			return false
+	// The lock probe is the shutdown path under test: a cancelled context fails
+	// the real probe too (the connection refuses the query), so the probe here
+	// cancels the pipeline once the consumer has advanced past the blocked lag
+	// read and returns that failure, exactly as the real probe would.
+	var probeCalls int
+	cancellingCheckLockSession := func(probeCtx context.Context) error {
+		probeCalls++
+		if probeCalls == 3 {
+			cancel()
 		}
-		v, err := strconv.ParseUint(s, 10, 32)
-		require.NoError(t, err)
-		return uint32(v) >= startLedger+2
-	}, 5*time.Second, 20*time.Millisecond, "consumer cursor should advance past the blocked lag read")
+		return probeCtx.Err()
+	}
+	done := make(chan error, 1)
+	go func() { done <- svc.ingestLiveLedgers(ctx, startLedger, cancellingCheckLockSession) }()
 
-	cancel()
 	select {
-	case <-done:
+	case runErr := <-done:
+		// The consumer must have kept draining and advancing the cursor despite
+		// the blocked lag read.
+		var s string
+		require.NoError(t, pool.QueryRow(context.Background(),
+			`SELECT value FROM ingest_store WHERE key = $1`, data.LatestLedgerCursorName).Scan(&s))
+		v, parseErr := strconv.ParseUint(s, 10, 32)
+		require.NoError(t, parseErr)
+		assert.GreaterOrEqual(t, uint32(v), startLedger+1, "consumer cursor should advance past the blocked lag read")
+
+		// A shutdown must surface as cancellation, not as a lost advisory lock,
+		// and must not count as an ingestion error.
+		require.ErrorIs(t, runErr, context.Canceled)
+		assert.NotContains(t, runErr.Error(), "advisory lock")
+		assert.Equal(t, 0.0, testutil.ToFloat64(
+			svc.appMetrics.Ingestion.ErrorsTotal.WithLabelValues("ingest_live")))
 	case <-time.After(5 * time.Second):
 		t.Fatal("ingestLiveLedgers did not return after context cancellation")
 	}
@@ -3209,7 +3232,6 @@ func Test_ingestService_ingestLiveLedgers_DeadLockSessionExitsFatally(t *testing
 		RPCService:        &RPCServiceMock{},
 		LedgerBackend:     mockBackend,
 		Metrics:           m,
-		Network:           network.TestNetworkPassphrase,
 		NetworkPassphrase: network.TestNetworkPassphrase,
 		Archive:           &HistoryArchiveMock{},
 	})
@@ -3294,7 +3316,6 @@ func Test_ingestService_ingestLiveLedgers_StageErrorStopsPipeline(t *testing.T) 
 		LedgerBackend:         mockBackend,
 		TokenIngestionService: mockTokenIngestionService,
 		Metrics:               m,
-		Network:               network.TestNetworkPassphrase,
 		NetworkPassphrase:     network.TestNetworkPassphrase,
 		Archive:               &HistoryArchiveMock{},
 		IsPermanentFetchError: func(err error) bool { return errors.Is(err, permanentFetchErr) },
@@ -3351,7 +3372,6 @@ func Test_persistLedgerData_Batch(t *testing.T) {
 			LedgerBackend:         &LedgerBackendMock{},
 			TokenIngestionService: mockTokenIngestionService,
 			Metrics:               m,
-			Network:               network.TestNetworkPassphrase,
 			NetworkPassphrase:     network.TestNetworkPassphrase,
 			Archive:               &HistoryArchiveMock{},
 			ProtocolProcessors:    processors,
@@ -3363,7 +3383,7 @@ func Test_persistLedgerData_Batch(t *testing.T) {
 	// batchItem builds one ledger's persist payload carrying a transaction,
 	// an operation and a state change with ledger-derived TOIDs, so PKs never
 	// collide across the batch.
-	batchItem := func(seq uint32) persistItem {
+	batchItem := func(seq uint32) processedLedger {
 		toID := int64(seq) << 32
 		tx := createTestTransaction(fmt.Sprintf("%064x", seq), toID)
 		op := createTestOperation(toID + 1)
@@ -3375,14 +3395,14 @@ func Test_persistLedgerData_Batch(t *testing.T) {
 		// The process stage prebuilds the COPY rows before handing a buffer to
 		// persist; a test faking that handoff must do the same.
 		require.NoError(t, buffer.BuildCopyRows())
-		return persistItem{processedLedger: processedLedger{seq: seq, buffer: buffer}}
+		return processedLedger{seq: seq, buffer: buffer}
 	}
 
 	t.Run("one commit set persists every ledger and the cursor lands on the last", func(t *testing.T) {
 		ctx, svc, pool := setupTest(t)
 		setupDBCursors(t, ctx, pool, 99, 99)
 
-		err := svc.persistLedgerData(ctx, []persistItem{batchItem(100), batchItem(101), batchItem(102)}, nil)
+		err := svc.persistLedgerData(ctx, []processedLedger{batchItem(100), batchItem(101), batchItem(102)}, nil)
 		require.NoError(t, err)
 
 		var txCount, opCount, scCount int
@@ -3410,11 +3430,11 @@ func Test_persistLedgerData_Batch(t *testing.T) {
 		ctx, svc, pool := setupTest(t)
 		setupDBCursors(t, ctx, pool, 99, 99)
 
-		items := []persistItem{batchItem(100), batchItem(101), batchItem(102)}
+		items := []processedLedger{batchItem(100), batchItem(101), batchItem(102)}
 
 		// Pre-insert a row with ledger 102's transaction PK so the
-		// transactions sibling fails only on the batch's last ledger, after
-		// the earlier ledgers streamed successfully.
+		// transactions sibling's COPY for the batch fails on a row of the
+		// batch's last ledger.
 		last := items[2].buffer.GetTransactions()[0]
 		_, err := pool.Exec(ctx,
 			`INSERT INTO transactions (hash, to_id, fee_charged, result_code, ledger_number, ledger_created_at)
@@ -3471,7 +3491,7 @@ func Test_persistLedgerData_Batch(t *testing.T) {
 			[]xdr.ContractEvent{{Type: xdr.ContractEventTypeContract, ContractId: &contractID}},
 		)
 
-		require.NoError(t, svc.persistLedgerData(ctx, []persistItem{head, mid}, plan))
+		require.NoError(t, svc.persistLedgerData(ctx, []processedLedger{head, mid}, plan))
 
 		// ProcessLedger ran last for the mid-batch ledger; its membership must
 		// include the head-classified contract.
@@ -3519,7 +3539,6 @@ func Test_persistProcessedLedgers_recordsStateChangeMetricsAfterCommit(t *testin
 		LedgerBackend:         &LedgerBackendMock{},
 		TokenIngestionService: mockTokenIngestionService,
 		Metrics:               m,
-		Network:               network.TestNetworkPassphrase,
 		NetworkPassphrase:     network.TestNetworkPassphrase,
 		Archive:               &HistoryArchiveMock{},
 	})
@@ -3596,7 +3615,6 @@ func Test_persistLedgerData_SiblingFailureRollsBackEverything(t *testing.T) {
 		LedgerBackend:         &LedgerBackendMock{},
 		TokenIngestionService: mockTokenIngestionService,
 		Metrics:               m,
-		Network:               network.TestNetworkPassphrase,
 		NetworkPassphrase:     network.TestNetworkPassphrase,
 		Archive:               &HistoryArchiveMock{},
 	})
@@ -3632,6 +3650,147 @@ func Test_persistLedgerData_SiblingFailureRollsBackEverything(t *testing.T) {
 		`SELECT value FROM ingest_store WHERE key = $1`, data.LatestLedgerCursorName).Scan(&cursor))
 	assert.Equal(t, strconv.FormatUint(uint64(ledgerSeq-1), 10), cursor,
 		"the coordinating transaction (and its cursor update) must roll back with the siblings")
+}
+
+// Test_persistLedgerData_FKParentsCommitWithTheirChildren drives the real
+// token ingestion service through persistLedgerData and checks that each
+// balance table and its foreign-key parent land together with the cursor.
+// It proves the coordinating transaction writes valid parent/child pairs;
+// keeping those tables off the siblings is pinned by Test_persistSiblings_Set.
+func Test_persistLedgerData_FKParentsCommitWithTheirChildren(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	ctx := context.Background()
+
+	pool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	const ledgerSeq = uint32(100)
+	setupDBCursors(t, ctx, pool, ledgerSeq-1, ledgerSeq-1)
+
+	m := metrics.NewMetrics(prometheus.NewRegistry())
+	models, err := data.NewModels(pool, m.DB)
+	require.NoError(t, err)
+
+	svc, err := NewIngestService(IngestServiceConfig{
+		IngestionMode: IngestionModeLive,
+		Models:        models,
+		RPCService:    &RPCServiceMock{},
+		LedgerBackend: &LedgerBackendMock{},
+		TokenIngestionService: NewTokenIngestionService(TokenIngestionServiceConfig{
+			TrustlineBalanceModel:     models.TrustlineBalance,
+			NativeBalanceModel:        models.NativeBalance,
+			SACBalanceModel:           models.SACBalance,
+			LiquidityPoolModel:        models.LiquidityPool,
+			LiquidityPoolBalanceModel: models.LiquidityPoolBalance,
+			NetworkPassphrase:         network.TestNetworkPassphrase,
+		}),
+		Metrics:           m,
+		NetworkPassphrase: network.TestNetworkPassphrase,
+		Archive:           &HistoryArchiveMock{},
+	})
+	require.NoError(t, err)
+
+	tx := createTestTransaction(strings.Repeat("cd", 32), 100)
+	op := createTestOperation(101)
+	buffer := indexer.NewIndexerBuffer()
+	buffer.PushTransaction(testAddr1, &tx)
+	buffer.PushOperation(testAddr1, &op, &tx)
+
+	// Both parents are new to this ledger: neither trustline_assets nor
+	// liquidity_pools holds a row before the persist.
+	poolID := strings.Repeat("ab", 32)
+	buffer.PushTrustlineChange(types.TrustlineChange{
+		AccountID: testAddr1, Asset: "USDC:" + testAddr2, OperationID: op.ID,
+		LedgerNumber: ledgerSeq, Operation: types.TrustlineOpAdd, Balance: 10, Limit: 100,
+	})
+	buffer.PushLiquidityPoolChange(types.LiquidityPoolChange{
+		PoolID: poolID, OperationID: op.ID, LedgerNumber: ledgerSeq, Operation: types.LiquidityPoolOpAdd,
+		AssetA: "native", ReserveA: 5, AssetB: "USDC:" + testAddr2, ReserveB: 7,
+	})
+	buffer.PushLiquidityPoolShareChange(types.LiquidityPoolShareChange{
+		AccountID: testAddr1, PoolID: poolID, OperationID: op.ID,
+		LedgerNumber: ledgerSeq, Operation: types.LiquidityPoolShareOpAdd, Shares: 3,
+	})
+
+	err = svc.persistLedgerData(ctx, oneLedger(ledgerSeq, buffer), nil)
+	require.NoError(t, err)
+
+	count := func(query string, args ...any) int {
+		var n int
+		require.NoError(t, pool.QueryRow(ctx, query, args...).Scan(&n))
+		return n
+	}
+	assetID := data.DeterministicAssetID("USDC", testAddr2)
+	assert.Equal(t, 1, count(`SELECT count(*) FROM trustline_assets WHERE id = $1`, assetID))
+	assert.Equal(t, 1, count(`SELECT count(*) FROM trustline_balances WHERE asset_id = $1`, assetID))
+	assert.Equal(t, 1, count(`SELECT count(*) FROM liquidity_pools WHERE pool_id = $1`, poolID))
+	assert.Equal(t, 1, count(`SELECT count(*) FROM liquidity_pool_balances WHERE pool_id = $1`, poolID))
+
+	var cursor string
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT value FROM ingest_store WHERE key = $1`, data.LatestLedgerCursorName).Scan(&cursor))
+	assert.Equal(t, strconv.FormatUint(uint64(ledgerSeq), 10), cursor)
+}
+
+// Test_persistLedgerData_FKViolationCommitsNothing pins that a deferred
+// foreign-key violation is caught before the commit barrier: the batch rolls
+// back whole with a permanent 23503, not ErrPartialPersist after the siblings
+// have committed.
+func Test_persistLedgerData_FKViolationCommitsNothing(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	ctx := context.Background()
+
+	pool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	const ledgerSeq = uint32(100)
+	setupDBCursors(t, ctx, pool, ledgerSeq-1, ledgerSeq-1)
+
+	m := metrics.NewMetrics(prometheus.NewRegistry())
+	models, err := data.NewModels(pool, m.DB)
+	require.NoError(t, err)
+
+	// A trustline balance whose trustline_assets parent was never written.
+	mockTokenIngestionService := NewTokenIngestionServiceMock(t)
+	mockTokenIngestionService.On("ProcessTrustlineChanges", mock.Anything, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			upsertErr := models.TrustlineBalance.BatchUpsert(args.Get(0).(context.Context), args.Get(1).(pgx.Tx), []data.TrustlineBalance{{
+				AccountID: types.AddressBytea(testAddr1), AssetID: uuid.New(), Balance: 1, Limit: 10, LedgerNumber: ledgerSeq,
+			}}, nil)
+			require.NoError(t, upsertErr, "the deferred FK must not fire at insert time")
+		}).Return(nil)
+	mockTokenIngestionService.On("ProcessSACBalanceChanges", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockTokenIngestionService.On("ProcessNativeAndPoolChanges",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	svc, err := NewIngestService(IngestServiceConfig{
+		IngestionMode:         IngestionModeLive,
+		Models:                models,
+		RPCService:            &RPCServiceMock{},
+		LedgerBackend:         &LedgerBackendMock{},
+		TokenIngestionService: mockTokenIngestionService,
+		Metrics:               m,
+		NetworkPassphrase:     network.TestNetworkPassphrase,
+		Archive:               &HistoryArchiveMock{},
+	})
+	require.NoError(t, err)
+
+	tx := createTestTransaction(strings.Repeat("ef", 32), 100)
+	buffer := indexer.NewIndexerBuffer()
+	buffer.PushTransaction(testAddr1, &tx)
+
+	err = svc.persistLedgerData(ctx, oneLedger(ledgerSeq, buffer), nil)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrPartialPersist)
+	assert.True(t, isPermanentPersistError(err), "a foreign-key violation is permanent: %v", err)
+
+	var txCount int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM transactions`).Scan(&txCount))
+	assert.Zero(t, txCount, "no sibling may commit when the coordinator's foreign keys fail")
 }
 
 // Test_prepareBatchClassificationPlan_MergesBatchInputs pins the property that
@@ -3732,15 +3891,89 @@ func Test_prepareBatchClassificationPlan_LastBindingWins(t *testing.T) {
 		"the superseded binding must stay classified for the ledger that saw it")
 }
 
-// Test_persistSiblings_Order pins the commit order persistLedgerData relies
-// on: every bulk-COPY table first, in data.BulkCopyTables order, then the two
-// mutable current-state groups last, right before the coordinating commit.
-func Test_persistSiblings_Order(t *testing.T) {
+// Test_prepareBatchClassificationPlan_SupersededBindingIsClaimed pins the
+// validator-side half of the rebind rule: the earlier ledger of the batch
+// stages its protocol events against the superseded binding, so that binding
+// must reach the validators as a contract candidate too, or Apply never writes
+// the contract_tokens row those events' current-state rows reference.
+func Test_prepareBatchClassificationPlan_SupersededBindingIsClaimed(t *testing.T) {
+	ctx := context.Background()
+
+	var w1Raw, w2Raw, cRaw [32]byte
+	w1Raw[0], w2Raw[0], cRaw[0] = 0xB4, 0xB5, 0xD3
+	w1 := types.HashBytea(hex.EncodeToString(w1Raw[:]))
+	w2 := types.HashBytea(hex.EncodeToString(w2Raw[:]))
+	contractID := types.HashBytea(hex.EncodeToString(cRaw[:]))
+
+	first := indexer.NewIndexerBuffer()
+	first.PushProtocolContracts(data.ProtocolContracts{ContractID: contractID, WasmHash: w1})
+	second := indexer.NewIndexerBuffer()
+	second.PushProtocolContracts(data.ProtocolContracts{ContractID: contractID, WasmHash: w2})
+
+	wasmsMock := data.NewProtocolWasmsModelMock(t)
+	wasmsMock.On("GetClassifiedByHashes", mock.Anything, mock.Anything, mock.Anything).
+		Return(map[types.HashBytea]string{w1: "A"}, nil).Once()
+
+	rv := newRecordingValidator("A")
+	svc := &ingestService{
+		models:             &data.Models{ProtocolWasms: wasmsMock},
+		appMetrics:         metrics.NewMetrics(prometheus.NewRegistry()),
+		protocolValidators: []ProtocolValidator{rv},
+		wasmSpecExtractor:  NewWasmSpecExtractorMock(t),
+		rpcService:         &RPCServiceMock{},
+	}
+
+	plan, err := svc.prepareBatchClassificationPlan(ctx, []processedLedger{
+		{seq: 100, buffer: first},
+		{seq: 101, buffer: second},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	assert.ElementsMatch(t, []ContractCandidate{
+		{ContractID: contractID, WasmHash: w1, KnownProtocolID: "A"},
+		{ContractID: contractID, WasmHash: w2},
+	}, rv.lastContracts, "the validator must see the superseded binding as a candidate")
+}
+
+// Test_persistSiblings_Set pins the sibling set to exactly the bulk-COPY
+// tables, the list startup reconciliation deletes orphans from: a table
+// streamed by a sibling but absent from it keeps rows above the cursor after
+// a crash, and re-ingesting collides on primary keys COPY cannot resolve.
+// Current state never rides a sibling; it commits with the cursor.
+func Test_persistSiblings_Set(t *testing.T) {
 	var mu sync.Mutex
 	siblings := (&ingestService{}).persistSiblings(&mu)
 	names := make([]string, len(siblings))
 	for i, s := range siblings {
 		names[i] = s.name
 	}
-	require.Equal(t, append(data.BulkCopyTableNames(), "balances", "trustlines"), names)
+	require.ElementsMatch(t, data.BulkCopyTableNames(), names)
+	// The pool floor is the barrier's held connections (every sibling plus the
+	// coordinator) plus the advisory-lock session. Tie it to the sibling list so
+	// adding a sibling cannot leave the floor stale, which wedges silently.
+	require.EqualValues(t, len(siblings)+2, db.MinIngestMaxConns)
+}
+
+func Test_collectsContractData(t *testing.T) {
+	needsContractData := NewProtocolProcessorMock(t)
+	needsContractData.On("RequiresContractData").Return(true).Maybe()
+	eventsOnly := NewProtocolProcessorMock(t)
+	eventsOnly.On("RequiresContractData").Return(false).Maybe()
+
+	tests := []struct {
+		name       string
+		mode       string
+		processors []ProtocolProcessor
+		want       bool
+	}{
+		{name: "live with a ContractData consumer", mode: IngestionModeLive, processors: []ProtocolProcessor{eventsOnly, needsContractData}, want: true},
+		{name: "live with no ContractData consumer", mode: IngestionModeLive, processors: []ProtocolProcessor{eventsOnly}, want: false},
+		{name: "live with no protocol processors", mode: IngestionModeLive, want: false},
+		{name: "backfill with a ContractData consumer", mode: IngestionModeBackfill, processors: []ProtocolProcessor{needsContractData}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, collectsContractData(tc.mode, tc.processors))
+		})
+	}
 }

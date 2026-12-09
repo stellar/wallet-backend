@@ -18,12 +18,12 @@ import (
 	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
 	"github.com/stellar/go-stellar-sdk/support/log"
 
-	"github.com/stellar/wallet-backend/internal/apptracker"
 	"github.com/stellar/wallet-backend/internal/data"
 	"github.com/stellar/wallet-backend/internal/db"
 	"github.com/stellar/wallet-backend/internal/metrics"
 	httphandler "github.com/stellar/wallet-backend/internal/serve/httphandler"
 	"github.com/stellar/wallet-backend/internal/services"
+	"github.com/stellar/wallet-backend/internal/services/blend"   // also registers BLEND validator + processor via init()
 	_ "github.com/stellar/wallet-backend/internal/services/sep41" // registers SEP-41 validator + processor via init()
 )
 
@@ -52,9 +52,7 @@ type Configs struct {
 	StartLedger         int
 	EndLedger           int
 	LogLevel            logrus.Level
-	AppTracker          apptracker.AppTracker
 	RPCURL              string
-	Network             string
 	NetworkPassphrase   string
 	GetLedgersLimit     int
 	AdminPort           int
@@ -71,7 +69,7 @@ type Configs struct {
 	// Defaults to 250. Lower values reduce RAM usage at cost of more DB transactions.
 	BackfillBatchSize int
 	// BackfillDBInsertBatchSize is the number of ledgers to process before flushing to DB.
-	// Defaults to 50. Lower values reduce RAM usage at cost of more DB transactions.
+	// Defaults to 100. Lower values reduce RAM usage at cost of more DB transactions.
 	BackfillDBInsertBatchSize int
 	// LivePersistMaxBatchSize caps how many consecutive ledgers live
 	// ingestion coalesces into one persist commit when persist falls behind.
@@ -93,11 +91,22 @@ type Configs struct {
 	// 0 means unlimited (TimescaleDB default). Set to a small value (e.g. 10) during
 	// backfill to prevent long-running jobs from blocking their next scheduled start.
 	MaxChunksToCompress int
+	// TransactionHashesMaintenanceInterval controls how often the lookup table's maintenance
+	// jobs run; each run recompresses the whole table. Uses PostgreSQL INTERVAL syntax. The
+	// default is "1 day", which keeps the rows written between runs in the low hundreds of millions
+	// up to 10,000 transactions per second.
+	TransactionHashesMaintenanceInterval string
+	// TransactionHashesMaintenanceWorkers is how many maintenance jobs share the lookup table's
+	// chunks, each a TimescaleDB background worker. Must be at least 1.
+	TransactionHashesMaintenanceWorkers int
 	// DB pool tuning — all default to db.Default* constants when zero.
 	DBMaxConns        int
 	DBMinConns        int
 	DBMaxConnLifetime time.Duration
 	DBMaxConnIdleTime time.Duration
+	// BlendPriceInterval is the wait between Blend v2 oracle price snapshot passes.
+	// 0 disables the snapshot task. Only takes effect in live ingestion mode.
+	BlendPriceInterval time.Duration
 }
 
 func (c Configs) BuildPoolConfig() db.PoolConfig {
@@ -135,10 +144,9 @@ func Ingest(cfg Configs) error {
 	//     (context.WithoutCancel in persistLedgerData), so a batch never
 	//     half-commits on shutdown.
 	// Ingestion is idempotent and gap-driven: a rolled-back batch re-fetches
-	// and re-ingests on the next startup, and sibling rows a crash strands
-	// above the committed cursor are removed by startup reconciliation
-	// (DeleteRowsAboveLedger). Cleanup (deferred below) then drains the
-	// servers and tears down the remaining resources in order.
+	// and re-ingests on the next startup (crash recovery: see
+	// persistLedgerData). Cleanup (deferred below) then drains the servers and
+	// tears down the remaining resources in order.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -176,6 +184,18 @@ func isCleanShutdown(ctx context.Context, err error, ingestionMode string) bool 
 	return errors.Is(err, context.Canceled)
 }
 
+// backfillWorkerCount returns how many backfill workers run: the configured count (one per CPU
+// by default), lowered so that every worker gets at least one of each setting the workers
+// share. Memory then follows those settings and not the CPU count.
+func backfillWorkerCount(cfg Configs) int {
+	workers := min(services.BackfillWorkerCount(cfg.BackfillWorkers), max(1, cfg.BackfillDBInsertBatchSize))
+	if cfg.LedgerBackendType == LedgerBackendTypeDatastore {
+		ds := cfg.Datastore.withDefaults()
+		workers = min(workers, int(ds.BufferSize), int(ds.NumWorkers))
+	}
+	return workers
+}
+
 // setupDeps builds the ingest service and its dependencies. The returned
 // cleanup func releases resources owned at this layer (ledger backend, wasm
 // spec extractor, DB pool) and must be called by the caller after Run
@@ -199,6 +219,9 @@ func setupDeps(ctx context.Context, cfg Configs) (services.IngestService, func()
 	if cfg.IngestionMode == services.IngestionModeLive {
 		if err := configureHypertableSettings(ctx, dbConnectionPool, cfg.ChunkInterval, cfg.RetentionPeriod, data.OldestLedgerCursorName, cfg.CompressionScheduleInterval, cfg.CompressAfter, cfg.MaxChunksToCompress); err != nil {
 			return nil, nil, fmt.Errorf("configuring hypertable settings: %w", err)
+		}
+		if err := configureTransactionHashesMaintenance(ctx, dbConnectionPool, cfg.TransactionHashesMaintenanceInterval, cfg.TransactionHashesMaintenanceWorkers); err != nil {
+			return nil, nil, fmt.Errorf("configuring transaction_hashes maintenance: %w", err)
 		}
 	}
 
@@ -224,6 +247,26 @@ func setupDeps(ctx context.Context, cfg Configs) (services.IngestService, func()
 	contractMetadataService, err := services.NewContractMetadataService(rpcService)
 	if err != nil {
 		return nil, nil, fmt.Errorf("instantiating contract metadata service: %w", err)
+	}
+
+	// The Blend v2 oracle price snapshot task. Live-only: backfill replays historical
+	// ledgers and has no use for a periodic wall-clock snapshot of current prices.
+	var postLockTasks []func(context.Context)
+	if cfg.IngestionMode == services.IngestionModeLive && cfg.BlendPriceInterval > 0 {
+		blendPrices, err := blend.NewPriceSnapshotService(blend.PriceSnapshotConfig{
+			OraclePrices:      models.Blend.OraclePrices,
+			Metadata:          contractMetadataService,
+			Interval:          cfg.BlendPriceInterval,
+			NetworkPassphrase: cfg.NetworkPassphrase,
+			RPC:               rpcService,
+			Metrics:           m.BlendPrices,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("instantiating blend price snapshot service: %w", err)
+		}
+		// Started by the ingest service only after it acquires the live
+		// advisory lock — a lock-losing instance must not snapshot prices.
+		postLockTasks = append(postLockTasks, blendPrices.Run)
 	}
 
 	// Build a single ProtocolDeps to pass through both the validator and
@@ -275,9 +318,24 @@ func setupDeps(ctx context.Context, cfg Configs) (services.IngestService, func()
 		MetricsService:            m.Ingestion,
 	})
 
-	// Create a factory function for parallel backfill (each batch needs its own backend)
+	// Create a factory function for parallel backfill (each batch needs its own backend).
+	// The batches run concurrently, one per backfill worker, so the workers share the
+	// configured datastore buffer, download workers and ledgers buffered before a database
+	// flush instead of each taking the full amount.
+	backfillWorkers := backfillWorkerCount(cfg)
+	perWorkerCfg := cfg
+	perWorkerCfg.Datastore = cfg.Datastore.splitAcross(backfillWorkers)
+	perWorkerCfg.BackfillDBInsertBatchSize = cfg.BackfillDBInsertBatchSize / backfillWorkers
+	if cfg.IngestionMode == services.IngestionModeBackfill {
+		if requested := services.BackfillWorkerCount(cfg.BackfillWorkers); backfillWorkers < requested {
+			log.Ctx(ctx).Infof("backfill: running %d workers instead of %d so that each gets a share of DATASTORE_BUFFER_SIZE, DATASTORE_NUM_WORKERS and BACKFILL_DB_INSERT_BATCH_SIZE; raise those to run more workers",
+				backfillWorkers, requested)
+		}
+		log.Ctx(ctx).Infof("backfill: %d workers, each with a datastore buffer of %d files, %d download workers and a database flush every %d ledgers",
+			backfillWorkers, perWorkerCfg.Datastore.BufferSize, perWorkerCfg.Datastore.NumWorkers, perWorkerCfg.BackfillDBInsertBatchSize)
+	}
 	ledgerBackendFactory := func(ctx context.Context) (ledgerbackend.LedgerBackend, error) {
-		return NewLedgerBackend(ctx, cfg)
+		return NewLedgerBackend(ctx, perWorkerCfg)
 	}
 
 	// Resolve protocol processors and validators from the registries.
@@ -312,16 +370,16 @@ func setupDeps(ctx context.Context, cfg Configs) (services.IngestService, func()
 		TokenIngestionService:     tokenIngestionService,
 		CheckpointService:         checkpointService,
 		Metrics:                   m,
-		Network:                   cfg.Network,
 		NetworkPassphrase:         cfg.NetworkPassphrase,
 		Archive:                   archive,
-		BackfillWorkers:           cfg.BackfillWorkers,
+		BackfillWorkers:           backfillWorkers,
 		BackfillBatchSize:         cfg.BackfillBatchSize,
-		BackfillDBInsertBatchSize: cfg.BackfillDBInsertBatchSize,
+		BackfillDBInsertBatchSize: perWorkerCfg.BackfillDBInsertBatchSize,
 		LivePersistMaxBatchSize:   cfg.LivePersistMaxBatchSize,
 		ProtocolProcessors:        protocolProcessors,
 		ProtocolValidators:        protocolValidators,
 		WasmSpecExtractor:         wasmExtractor,
+		PostLockTasks:             postLockTasks,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("instantiating ingest service: %w", err)
@@ -382,7 +440,6 @@ func startServers(cfg Configs, models *data.Models, rpcService services.RPCServi
 	healthHandler := httphandler.HealthHandler{
 		Models:     models,
 		RPCService: rpcService,
-		AppTracker: cfg.AppTracker,
 	}
 	mux.Handle("/ingest-metrics", promhttp.HandlerFor(m.Registry(), promhttp.HandlerOpts{}))
 	mux.Handle("/health", http.HandlerFunc(healthHandler.GetHealth))

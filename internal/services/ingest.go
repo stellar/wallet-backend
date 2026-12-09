@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,7 +50,6 @@ type IngestServiceConfig struct {
 	Metrics       *metrics.Metrics
 
 	// === Stellar Network ===
-	Network           string
 	NetworkPassphrase string
 	Archive           historyarchive.ArchiveInterface
 	RPCService        RPCService
@@ -68,6 +68,12 @@ type IngestServiceConfig struct {
 	// === Live Mode Dependencies ===
 	TokenIngestionService TokenIngestionService
 	CheckpointService     CheckpointService
+	// PostLockTasks are long-lived background tasks started only after live
+	// ingestion acquires its advisory lock, so an instance that loses the
+	// lock never runs them (e.g. the Blend price snapshot task, which would
+	// otherwise duplicate RPC load and writes). Each runs in its own
+	// goroutine for the life of the ingestion context.
+	PostLockTasks []func(context.Context)
 
 	// === Protocol Processors ===
 	ProtocolProcessors []ProtocolProcessor // nil means no protocol state production
@@ -90,10 +96,10 @@ type IngestServiceConfig struct {
 	LivePersistMaxBatchSize   int
 }
 
-// generateAdvisoryLockID creates a deterministic advisory lock ID based on the network name.
-// This ensures different networks (mainnet, testnet) get separate locks while being consistent across restarts.
-func generateAdvisoryLockID(network string) int {
-	return advisoryLockID("wallet-backend-ingest-" + network)
+// generateAdvisoryLockID derives the live-ingest advisory lock ID from the network passphrase,
+// so each network gets its own lock and the ID is stable across restarts.
+func generateAdvisoryLockID(networkPassphrase string) int {
+	return advisoryLockID("wallet-backend-ingest-" + networkPassphrase)
 }
 
 type IngestService interface {
@@ -116,6 +122,7 @@ type ingestService struct {
 	isPermanentFetchError     func(error) bool
 	tokenIngestionService     TokenIngestionService
 	checkpointService         CheckpointService
+	postLockTasks             []func(context.Context)
 	appMetrics                *metrics.Metrics
 	networkPassphrase         string
 	ledgerIndexer             *indexer.Indexer
@@ -136,6 +143,15 @@ type ingestService struct {
 	protocolCursors *protocolCursorSnapshot
 }
 
+// BackfillWorkerCount resolves the configured backfill worker count: 0 or less means one per
+// CPU the Go runtime may use (GOMAXPROCS, which follows the container CPU limit).
+func BackfillWorkerCount(configured int) int {
+	if configured > 0 {
+		return configured
+	}
+	return runtime.GOMAXPROCS(0)
+}
+
 func NewIngestService(cfg IngestServiceConfig) (*ingestService, error) {
 	// Create worker pool for the ledger indexer (parallel transaction processing within a
 	// ledger). This is CPU-bound XDR decode/processing work, not RPC-bound, so it's sized off
@@ -146,11 +162,7 @@ func NewIngestService(cfg IngestServiceConfig) (*ingestService, error) {
 	cfg.Metrics.RegisterPoolMetrics("ledger_indexer", ledgerIndexerPool)
 
 	// Create backfill pool with bounded size to control memory usage.
-	// Default to GOMAXPROCS if not specified, for the same reason as above.
-	backfillWorkers := cfg.BackfillWorkers
-	if backfillWorkers <= 0 {
-		backfillWorkers = runtime.GOMAXPROCS(0)
-	}
+	backfillWorkers := BackfillWorkerCount(cfg.BackfillWorkers)
 
 	// A batch cap below 1 cannot hold even a single ledger; clamp so the
 	// zero value means unbatched persists.
@@ -171,7 +183,7 @@ func NewIngestService(cfg IngestServiceConfig) (*ingestService, error) {
 		return nil, fmt.Errorf("building protocol processor map: %w", err)
 	}
 
-	ledgerIndexer, err := indexer.NewIndexer(cfg.NetworkPassphrase, ledgerIndexerPool, cfg.Metrics.Ingestion)
+	ledgerIndexer, err := indexer.NewIndexer(cfg.NetworkPassphrase, ledgerIndexerPool, cfg.Metrics.Ingestion, collectsContractData(cfg.IngestionMode, cfg.ProtocolProcessors))
 	if err != nil {
 		return nil, fmt.Errorf("creating ledger indexer: %w", err)
 	}
@@ -179,13 +191,14 @@ func NewIngestService(cfg IngestServiceConfig) (*ingestService, error) {
 	return &ingestService{
 		ingestionMode:             cfg.IngestionMode,
 		models:                    cfg.Models,
-		advisoryLockID:            generateAdvisoryLockID(cfg.Network),
+		advisoryLockID:            generateAdvisoryLockID(cfg.NetworkPassphrase),
 		rpcService:                cfg.RPCService,
 		ledgerBackend:             cfg.LedgerBackend,
 		ledgerBackendFactory:      cfg.LedgerBackendFactory,
 		isPermanentFetchError:     cfg.IsPermanentFetchError,
 		tokenIngestionService:     cfg.TokenIngestionService,
 		checkpointService:         cfg.CheckpointService,
+		postLockTasks:             cfg.PostLockTasks,
 		appMetrics:                cfg.Metrics,
 		networkPassphrase:         cfg.NetworkPassphrase,
 		ledgerIndexer:             ledgerIndexer,
@@ -234,6 +247,13 @@ func (m *ingestService) Close() {
 	}
 }
 
+// collectsContractData reports whether the indexer should gather each Soroban
+// transaction's ContractData changes: only live ingestion with at least one
+// protocol processor that reads them at persist time.
+func collectsContractData(mode string, protocolProcessors []ProtocolProcessor) bool {
+	return mode == IngestionModeLive && slices.ContainsFunc(protocolProcessors, ProtocolProcessor.RequiresContractData)
+}
+
 // processLedger processes a single ledger - gets the transactions and
 // processes them using indexer processors. Everything downstream stages need,
 // including the ledger's ContractData changes, lands in the buffer.
@@ -274,14 +294,17 @@ func (m *ingestService) insertIntoDB(ctx context.Context, dbTx pgx.Tx, buffer in
 	return nil
 }
 
-// insertTransactions batch inserts transactions into the database.
+// insertTransactions batch inserts transactions and their transaction_hashes lookup rows into the
+// database, in the same database transaction so the two commit together.
 func (m *ingestService) insertTransactions(ctx context.Context, pgxTx pgx.Tx, txs []*types.Transaction) error {
 	if len(txs) == 0 {
 		return nil
 	}
-	_, err := m.models.Transactions.BatchCopy(ctx, pgxTx, txs)
-	if err != nil {
+	if _, err := m.models.Transactions.BatchCopy(ctx, pgxTx, txs); err != nil {
 		return fmt.Errorf("batch inserting transactions: %w", err)
+	}
+	if _, err := m.models.Transactions.BatchCopyHashes(ctx, pgxTx, txs); err != nil {
+		return fmt.Errorf("batch inserting transaction hashes: %w", err)
 	}
 	return nil
 }

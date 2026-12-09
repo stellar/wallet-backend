@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -21,23 +22,39 @@ type TransactionModel struct {
 	Metrics *metrics.DBMetrics
 }
 
+// GetByHash returns the transaction with the given hash, or nil when no committed transaction has
+// it. The hash goes through transaction_hashes to find the close times of its candidate rows,
+// then reads transactions within that one second, so the read is planned and run on one chunk
+// of transactions instead of every chunk (see transactionInSecondQuery).
 func (m *TransactionModel) GetByHash(ctx context.Context, hash string, columns string) (*types.Transaction, error) {
-	columns = prepareColumnsWithID(columns, types.Transaction{}, "", "to_id", "ledger_created_at")
-	var queryBuilder strings.Builder
-	fmt.Fprintf(&queryBuilder, `SELECT %s FROM transactions WHERE hash = $1`, columns)
-	appendIngestCursorBound(&queryBuilder, "to_id")
+	bucket, prefix, hashBytes, err := hashLookupArgs(hash)
+	if err != nil {
+		return nil, fmt.Errorf("getting transaction %s: %w", hash, err)
+	}
+	columns = prepareColumnsWithID(columns, types.Transaction{}, "t", "to_id", "ledger_created_at")
 
-	query := queryBuilder.String()
 	start := time.Now()
-	transaction, err := db.QueryOne[types.Transaction](ctx, m.DB, query, types.HashBytea(hash))
-	duration := time.Since(start).Seconds()
-	m.Metrics.QueryDuration.WithLabelValues("GetByHash", "transactions").Observe(duration)
-	m.Metrics.QueriesTotal.WithLabelValues("GetByHash", "transactions").Inc()
+	defer func() {
+		m.Metrics.QueryDuration.WithLabelValues("GetByHash", "transactions").Observe(time.Since(start).Seconds())
+		m.Metrics.QueriesTotal.WithLabelValues("GetByHash", "transactions").Inc()
+	}()
+	closeTimes, err := lookupCloseTimes(ctx, m.DB, bucket, prefix)
 	if err != nil {
 		m.Metrics.QueryErrors.WithLabelValues("GetByHash", "transactions", utils.GetDBErrorType(err)).Inc()
 		return nil, fmt.Errorf("getting transaction %s: %w", hash, err)
 	}
-	return &transaction, nil
+	for _, closeTime := range closeTimes {
+		transaction, err := db.QueryOne[types.Transaction](ctx, m.DB, transactionInSecondQuery(columns, closeTime), hashBytes)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue // a different hash shares the prefix
+		}
+		if err != nil {
+			m.Metrics.QueryErrors.WithLabelValues("GetByHash", "transactions", utils.GetDBErrorType(err)).Inc()
+			return nil, fmt.Errorf("getting transaction %s: %w", hash, err)
+		}
+		return &transaction, nil
+	}
+	return nil, nil
 }
 
 // BatchGetByAccountAddress gets the transactions that are associated with a single account address.
@@ -145,21 +162,32 @@ func (m *TransactionModel) BatchGetByAccountAddress(ctx context.Context, account
 //   - Lower 12 bits = operation index (1-4095, or 0 for transaction itself)
 //   - Clearing these bits yields the transaction's to_id
 //
+// Callers supply each operation's ledger_created_at (an operation shares its transaction's
+// ledger), so the LATERAL matches the complete transactions primary key (to_id, ledger_created_at)
+// and runs as one per-key probe with runtime chunk exclusion. The LIMIT 1 keeps the planner from
+// flattening the subquery into a join that decompresses the whole hypertable (see
+// BatchGetByStateChangeIDs).
+//
+// The probe reads transactions only and does not check that the operation row exists. Callers
+// pass the IDs of operations they already loaded.
+//
 // See SEP-35: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0035.md
-func (m *TransactionModel) BatchGetByOperationIDs(ctx context.Context, operationIDs []int64, columns string) ([]*types.TransactionWithOperationID, error) {
-	columns = prepareColumnsWithID(columns, types.Transaction{}, "transactions", "to_id", "ledger_created_at")
-	// Join operations to transactions using TOID encoding:
-	// An operation ID's lower 12 bits encode the operation index within the transaction.
-	// Masking these bits (id &~ 0xFFF) gives the transaction's to_id.
+func (m *TransactionModel) BatchGetByOperationIDs(ctx context.Context, operationIDs []int64, ledgerCreatedAts []time.Time, columns string) ([]*types.TransactionWithOperationID, error) {
+	if len(operationIDs) != len(ledgerCreatedAts) {
+		return nil, fmt.Errorf("operationIDs and ledgerCreatedAts must be parallel arrays of equal length, got %d and %d", len(operationIDs), len(ledgerCreatedAts))
+	}
+	columns = prepareColumnsWithID(columns, types.Transaction{}, "t", "to_id", "ledger_created_at")
 	query := fmt.Sprintf(`
-		SELECT %s, o.id as operation_id
-		FROM operations o
-		INNER JOIN transactions
-		ON (o.id & (~x'FFF'::bigint)) = transactions.to_id
-		WHERE o.id = ANY($1)`, columns)
+		SELECT %s, k.operation_id
+		FROM UNNEST($1::bigint[], $2::timestamptz[]) AS k(operation_id, ledger_created_at)
+		CROSS JOIN LATERAL (
+			SELECT %s FROM transactions t
+			WHERE t.to_id = (k.operation_id & (~x'FFF'::bigint)) AND t.ledger_created_at = k.ledger_created_at
+			LIMIT 1
+		) t`, columns, columns)
 	start := time.Now()
 	// QueryManyPtrs uses RowToAddrOfStructByNameLax: struct may have more fields than selected columns (dynamic `columns` param)
-	transactions, err := db.QueryManyPtrs[types.TransactionWithOperationID](ctx, m.DB, query, operationIDs)
+	transactions, err := db.QueryManyPtrs[types.TransactionWithOperationID](ctx, m.DB, query, operationIDs, ledgerCreatedAts)
 	duration := time.Since(start).Seconds()
 	m.Metrics.QueryDuration.WithLabelValues("BatchGetByOperationIDs", "transactions").Observe(duration)
 	m.Metrics.BatchSize.WithLabelValues("BatchGetByOperationIDs", "transactions").Observe(float64(len(operationIDs)))

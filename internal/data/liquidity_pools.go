@@ -82,9 +82,9 @@ func (m *LiquidityPoolModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, upser
 
 		// The WHERE clause compares only the tracked values, so the update fires
 		// only when one of them differs and last_modified_ledger records the last
-		// ledger that changed one. Re-observing a pool with identical reserves is
-		// a pure no-op: no new tuple version, no dead tuple, no WAL, no index
-		// churn.
+		// ledger that changed one. Re-observing a pool with identical reserves writes
+		// no new tuple version, no dead tuple and no index
+		// churn; PostgreSQL still locks the row.
 		const upsertQuery = `
 			INSERT INTO liquidity_pools (
 				pool_id, asset_a, amount_a, asset_b, amount_b, last_modified_ledger

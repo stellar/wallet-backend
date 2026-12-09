@@ -64,7 +64,7 @@ func (m *NativeBalanceModel) GetByAccount(ctx context.Context, accountAddress st
 		WHERE account_id = $1`
 
 	start := time.Now()
-	nb, err := db.QueryOne[NativeBalance](ctx, m.DB, query, types.AddressBytea(accountAddress))
+	nb, err := db.QueryOne[NativeBalance](ctx, db.QuerierFrom(ctx, m.DB), query, types.AddressBytea(accountAddress))
 	duration := time.Since(start).Seconds()
 	m.Metrics.QueryDuration.WithLabelValues("GetByAccount", "native_balances").Observe(duration)
 	m.Metrics.QueriesTotal.WithLabelValues("GetByAccount", "native_balances").Inc()
@@ -130,8 +130,8 @@ func (m *NativeBalanceModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, upser
 		// The WHERE clause compares only the tracked values, so the update fires
 		// only when one of them differs and last_modified_ledger records the last
 		// ledger that changed one. Re-observing an account with identical values
-		// is a pure no-op: no new tuple version, no dead tuple, no WAL, no index
-		// churn.
+		// writes no new tuple version, no dead tuple and no index
+		// churn; PostgreSQL still locks the row.
 		const upsertQuery = `
 			INSERT INTO native_balances (account_id, balance, minimum_balance, buying_liabilities, selling_liabilities, num_subentries, last_modified_ledger)
 			SELECT * FROM UNNEST($1::bytea[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::int[], $7::bigint[])

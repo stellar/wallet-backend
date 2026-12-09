@@ -128,7 +128,7 @@ func (p *ParticipantsProcessor) GetOperationsParticipants(transaction ingest.Led
 	ops := transaction.Envelope.Operations()
 	operationsParticipants := make(map[int64]OperationParticipants, len(ops))
 
-	// Every operation's wrapper points at the one transaction rather than copying it.
+	// Every operation's wrapper shares one transaction.
 	tx := &transaction
 
 	for opi, xdrOp := range ops {
@@ -138,7 +138,6 @@ func (p *ParticipantsProcessor) GetOperationsParticipants(transaction ingest.Led
 			Transaction:    tx,
 			Operation:      xdrOp,
 			LedgerSequence: ledgerSequence,
-			Network:        p.networkPassphrase,
 			LedgerClosed:   ledgerClosed,
 		}
 		opID := op.ID()
@@ -191,8 +190,7 @@ func (p *ParticipantsProcessor) GetOperationParticipants(op *TransactionOperatio
 		return participants, nil
 	}
 
-	// 2. Soroban participants, from the operation body and the executed meta, added
-	// into the same accumulator so the Soroban path allocates no set of its own.
+	// 2. Soroban participants, from the operation body and the executed meta.
 	if err := participantsForSorobanOp(op, participants); err != nil {
 		return nil, fmt.Errorf("getting soroban participants: %w", err)
 	}

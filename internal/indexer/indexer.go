@@ -17,6 +17,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/network"
 	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/support/log"
+	"github.com/stellar/go-stellar-sdk/toid"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/wallet-backend/internal/data"
@@ -92,6 +93,11 @@ type Indexer struct {
 	protocolContractsProcessor LedgerChangeProcessor[data.ProtocolContracts]
 	processors                 []OperationProcessorInterface
 	pool                       pond.Pool
+	// collectContractData gathers each Soroban transaction's ContractData
+	// changes into the ledger buffer for the live persist stage's protocol
+	// processors that require them. Every collected change pins its decoded
+	// ledger until it persists, so it stays off when nothing reads them.
+	collectContractData bool
 }
 
 // NewIndexer constructs an Indexer. The indexer captures raw WASM bytecode
@@ -104,7 +110,7 @@ type Indexer struct {
 // copied into a new processor fails fast at startup rather than surfacing as
 // a state_changes primary-key violation on the first ledger where two
 // processors emit for the same operation.
-func NewIndexer(networkPassphrase string, pool pond.Pool, ingestionMetrics *metrics.IngestionMetrics) (*Indexer, error) {
+func NewIndexer(networkPassphrase string, pool pond.Pool, ingestionMetrics *metrics.IngestionMetrics, collectContractData bool) (*Indexer, error) {
 	indexer := &Indexer{
 		participantsProcessor:      processors.NewParticipantsProcessor(networkPassphrase),
 		tokenTransferProcessor:     processors.NewTokenTransferProcessor(networkPassphrase, ingestionMetrics),
@@ -121,7 +127,8 @@ func NewIndexer(networkPassphrase string, pool pond.Pool, ingestionMetrics *metr
 			processors.NewContractDeployProcessor(networkPassphrase, ingestionMetrics),
 			contract_processors.NewSACEventsProcessor(networkPassphrase, ingestionMetrics),
 		},
-		pool: pool,
+		pool:                pool,
+		collectContractData: collectContractData,
 	}
 	if err := validateStateChangeSubBases(indexer.processors); err != nil {
 		return nil, fmt.Errorf("validating state_change_id sub-bases: %w", err)
@@ -368,15 +375,16 @@ func (i *Indexer) processTransaction(ctx context.Context, tx ingest.LedgerTransa
 		}
 	}
 
-	// Collect ContractData changes off the wrappers' memoized change slices, so
-	// the persist stage reads them from the ledger buffer instead of rebuilding
-	// (and re-sorting) every operation's changes via tx.GetChanges on the serial
-	// persist goroutine.
-	contractDataChanges, cdErr := transactionContractDataChanges(&tx, opsParticipants)
-	if cdErr != nil {
-		return nil, fmt.Errorf("collecting contract data changes: %w", cdErr)
+	// Collect ContractData changes from the wrappers' memoized change slices
+	// into the buffer for the persist stage. Live ingestion only: see
+	// collectContractData.
+	if i.collectContractData {
+		contractDataChanges, cdErr := transactionContractDataChanges(&tx, opsParticipants)
+		if cdErr != nil {
+			return nil, fmt.Errorf("collecting contract data changes: %w", cdErr)
+		}
+		result.ContractDataChanges = contractDataChanges
 	}
-	result.ContractDataChanges = contractDataChanges
 
 	// Collect state changes, dropping those whose operation is missing. Empty-AccountID entries
 	// are already filtered (and IDs assigned per processor stream) by getTransactionStateChanges.
@@ -462,8 +470,7 @@ var errBadMetaVersion = errors.New("TransactionMeta.V=2 is required in protocol 
 // hash is the only thing that identifies which envelope belongs to which meta.
 // Hashing is essentially this function's whole cost — it marshals every
 // envelope's signature payload — and each envelope is independent of the rest,
-// so it runs across pool's workers rather than on the caller's goroutine, where
-// at loadtest ledger sizes it was the pipeline's largest serial stretch.
+// so it runs across the pool's workers.
 func GetLedgerTransactions(ctx context.Context, networkPassphrase string, ledgerMeta xdr.LedgerCloseMeta, pool pond.Pool) ([]ingest.LedgerTransaction, error) {
 	envelopes := ledgerMeta.TransactionEnvelopes()
 
@@ -487,14 +494,13 @@ func GetLedgerTransactions(ctx context.Context, networkPassphrase string, ledger
 	// transaction hash covers the signature payload but not the signatures, so
 	// one ledger can hold the same transaction body signed two different ways
 	// as two distinct envelopes sharing a hash. Merged loadtest ledgers do
-	// repeat transactions, so this is load-bearing rather than theoretical.
+	// repeat transactions, so this case occurs in practice.
 	envelopeByHash := make(map[xdr.Hash]int, len(envelopes))
 	for i, hash := range hashes {
 		envelopeByHash[hash] = i
 	}
 
-	// Hoisted out of the loop: both return their struct by value, so reading
-	// them per transaction copied the whole ledger header and V2 body each time.
+	// Both accessors return their struct by value; read them once per ledger.
 	ledgerVersion := uint32(ledgerMeta.LedgerHeaderHistoryEntry().Header.LedgerVersion)
 	metaV2, hasMetaV2 := ledgerMeta.GetV2()
 
@@ -544,10 +550,8 @@ func hashEnvelopes(ctx context.Context, networkPassphrase string, envelopes []xd
 	// every transaction in the process.
 	networkID := xdr.Hash(network.ID(networkPassphrase))
 
-	// One chunk per worker, but never more than the machine can actually run at
-	// once: an unbounded pool reports its concurrency as unlimited, which would
-	// otherwise make a chunk — and a buffer — per transaction and defeat the
-	// reuse this is built around.
+	// Cap at GOMAXPROCS: an unbounded pool reports unlimited concurrency, which
+	// would make one chunk and one buffer per transaction.
 	chunkCount := min(pool.MaxConcurrency(), runtime.GOMAXPROCS(0), len(envelopes))
 	chunkSize := (len(envelopes) + chunkCount - 1) / chunkCount
 
@@ -582,10 +586,8 @@ func hashEnvelopes(ctx context.Context, networkPassphrase string, envelopes []xd
 }
 
 // hashEnvelope computes one transaction's network-specific hash. It mirrors
-// network.HashTransactionInEnvelope, but marshals through the caller's buffer
-// and a precomputed network id rather than allocating a fresh buffer and
-// re-hashing the passphrase for every transaction, and it tags the envelope's
-// transaction in place rather than by value.
+// network.HashTransactionInEnvelope, using the caller's buffer and a
+// precomputed network ID, and tags the envelope's transaction in place.
 func hashEnvelope(buf *xdr.EncodingBuffer, networkID xdr.Hash, envelope *xdr.TransactionEnvelope) (xdr.Hash, error) {
 	var tagged xdr.TransactionSignaturePayloadTaggedTransaction
 	//exhaustive:ignore
@@ -828,47 +830,11 @@ func appendIfContractDataChange(out *map[string][]ingest.Change, change ingest.C
 	return nil
 }
 
-// ledgerEntryChangesContainContractData reports whether any element of the
-// group references a ContractData entry or key. It lets the transaction-level
-// segments of transactionContractDataChanges skip the Change build (and its
-// per-change ledger-key sort) entirely — for almost every transaction those
-// segments hold only fee-account entries.
-func ledgerEntryChangesContainContractData(changes xdr.LedgerEntryChanges) bool {
-	for _, c := range changes {
-		switch c.Type {
-		case xdr.LedgerEntryChangeTypeLedgerEntryCreated:
-			if c.MustCreated().Data.Type == xdr.LedgerEntryTypeContractData {
-				return true
-			}
-		case xdr.LedgerEntryChangeTypeLedgerEntryUpdated:
-			if c.MustUpdated().Data.Type == xdr.LedgerEntryTypeContractData {
-				return true
-			}
-		case xdr.LedgerEntryChangeTypeLedgerEntryRemoved:
-			if c.MustRemoved().Type == xdr.LedgerEntryTypeContractData {
-				return true
-			}
-		case xdr.LedgerEntryChangeTypeLedgerEntryState:
-			if c.MustState().Data.Type == xdr.LedgerEntryTypeContractData {
-				return true
-			}
-		case xdr.LedgerEntryChangeTypeLedgerEntryRestored:
-			if c.MustRestored().Data.Type == xdr.LedgerEntryTypeContractData {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // transactionContractDataChanges returns tx's ContractData changes grouped by
 // the owning contract's C-address strkey — the same sequence
-// collectContractDataChanges derives from tx.GetChanges() — while serving
-// every operation segment from the wrappers' memoized Changes() slices, so
-// each operation's meta is materialized and ledger-key-sorted once for the
-// whole pipeline instead of a second time here. Only the small
-// transaction-level segments are built in place, and only when their raw
-// change groups mention a ContractData entry at all.
+// collectContractDataChanges derives from tx.GetChanges(). Operation segments
+// come from the wrappers' memoized Changes(); only the small transaction-level
+// segments are built here.
 //
 // Composition mirrors ingest.LedgerTransaction.GetChanges per meta version:
 // transaction-level changes before, each operation's changes in operation
@@ -912,9 +878,6 @@ func transactionContractDataChanges(tx *ingest.LedgerTransaction, opsParticipant
 
 	var out map[string][]ingest.Change
 	txLevel := func(ledgerEntryChanges xdr.LedgerEntryChanges) error {
-		if !ledgerEntryChangesContainContractData(ledgerEntryChanges) {
-			return nil
-		}
 		changes := ingest.GetChangesFromLedgerEntryChanges(ledgerEntryChanges)
 		for i := range changes {
 			changes[i].Reason = ingest.LedgerEntryChangeReasonTransaction
@@ -933,21 +896,14 @@ func transactionContractDataChanges(tx *ingest.LedgerTransaction, opsParticipant
 		return nil, err
 	}
 
-	// Wrapper indices count the envelope's operations while opCount counts the
-	// meta's, one per operation for a successful transaction; the loop below only
-	// ever asks for indices below opCount, so a wrapper outside that range is
-	// unreachable either way.
-	wrappersByIndex := make([]*processors.TransactionOperationWrapper, opCount)
-	for _, opParticipants := range opsParticipants {
-		if idx := opParticipants.OpWrapper.Index; idx < uint32(opCount) {
-			wrappersByIndex[idx] = opParticipants.OpWrapper
-		}
-	}
+	// opsParticipants is keyed by operation ID, the same toid the wrapper's ID()
+	// derives from its position.
 	for opIdx := 0; opIdx < opCount; opIdx++ {
 		var changes []ingest.Change
 		var chErr error
-		if wrapper := wrappersByIndex[opIdx]; wrapper != nil {
-			changes, chErr = wrapper.Changes()
+		opID := toid.New(int32(ledgerSeq), int32(tx.Index), int32(opIdx+1)).ToInt64()
+		if opParticipants, ok := opsParticipants[opID]; ok && opParticipants.OpWrapper != nil {
+			changes, chErr = opParticipants.OpWrapper.Changes()
 		} else {
 			// Every operation normally has a wrapper — its source account is
 			// always a participant — so this is a correctness backstop for an

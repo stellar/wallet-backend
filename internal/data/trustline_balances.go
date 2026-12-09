@@ -98,7 +98,7 @@ func (m *TrustlineBalanceModel) GetByAccount(ctx context.Context, accountAddress
 	}
 
 	start := time.Now()
-	balances, err := db.QueryMany[TrustlineBalance](ctx, m.DB, query, args...)
+	balances, err := db.QueryMany[TrustlineBalance](ctx, db.QuerierFrom(ctx, m.DB), query, args...)
 	duration := time.Since(start).Seconds()
 	m.Metrics.QueryDuration.WithLabelValues("GetByAccount", "trustline_balances").Observe(duration)
 	m.Metrics.QueriesTotal.WithLabelValues("GetByAccount", "trustline_balances").Inc()
@@ -169,8 +169,8 @@ func (m *TrustlineBalanceModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, up
 		// The WHERE clause compares only the tracked values, so the update fires
 		// only when one of them differs and last_modified_ledger records the last
 		// ledger that changed one. Re-observing a trustline with identical values
-		// is a pure no-op: no new tuple version, no dead tuple, no WAL, no index
-		// churn.
+		// writes no new tuple version, no dead tuple and no index
+		// churn; PostgreSQL still locks the row.
 		const upsertQuery = `
 			INSERT INTO trustline_balances (
 				account_id, asset_id, balance, trust_limit,

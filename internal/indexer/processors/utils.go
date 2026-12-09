@@ -3,12 +3,11 @@
 package processors
 
 import (
-	"encoding/hex"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pkg/errors"
-	"github.com/stellar/go-stellar-sdk/hash"
 	"github.com/stellar/go-stellar-sdk/ingest"
 	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/toid"
@@ -20,14 +19,6 @@ import (
 // PoolIDToString converts a pool ID to its string representation
 func PoolIDToString(id xdr.PoolId) string {
 	return xdr.Hash(id).HexString()
-}
-
-// formatPrefix adds an underscore suffix to a prefix if it's not empty
-func formatPrefix(p string) string {
-	if p != "" {
-		p += "_"
-	}
-	return p
 }
 
 // AddLiquidityPoolAssetDetails adds liquidity pool asset details to the result map
@@ -43,38 +34,6 @@ func AddLiquidityPoolAssetDetails(result map[string]interface{}, lpp xdr.Liquidi
 	}
 	result["liquidity_pool_id"] = PoolIDToString(poolID)
 	return nil
-}
-
-// AddAccountAndMuxedAccountDetails adds account and muxed account details to the result map
-func AddAccountAndMuxedAccountDetails(result map[string]interface{}, a xdr.MuxedAccount, prefix string) error {
-	accountID := a.ToAccountId()
-	result[prefix] = accountID.Address()
-	prefix = formatPrefix(prefix)
-	if a.Type == xdr.CryptoKeyTypeKeyTypeMuxedEd25519 {
-		muxedAccountAddress, err := a.GetAddress()
-		if err != nil {
-			return fmt.Errorf("getting muxed account address: %w", err)
-		}
-		result[prefix+"muxed"] = muxedAccountAddress
-		muxedAccountID, err := a.GetId()
-		if err != nil {
-			return fmt.Errorf("getting muxed account ID: %w", err)
-		}
-		result[prefix+"muxed_id"] = muxedAccountID
-	}
-	return nil
-}
-
-// LedgerKeyToLedgerKeyHash converts a ledger key to its hash representation
-func LedgerKeyToLedgerKeyHash(ledgerKey xdr.LedgerKey) string {
-	ledgerKeyByte, err := ledgerKey.MarshalBinary()
-	if err != nil {
-		return ""
-	}
-	hashedLedgerKeyByte := hash.Hash(ledgerKeyByte)
-	ledgerKeyHash := hex.EncodeToString(hashedLedgerKeyByte[:])
-
-	return ledgerKeyHash
 }
 
 // AddAssetDetails adds asset details to the result map with an optional prefix
@@ -100,90 +59,29 @@ func AddAssetDetails(result map[string]interface{}, a xdr.Asset, prefix string) 
 	return nil
 }
 
-// addAuthFlagDetails adds account flag details to the result map
-func addAuthFlagDetails(result map[string]interface{}, f xdr.AccountFlags, prefix string) {
-	var (
-		n []int32
-		s []string
-	)
+// assetContractIDMemoMaxEntries bounds an assetContractIDMemo at roughly 15 MiB
+// (about 300 bytes per entry, measured). On overflow the memo clears and the
+// assets still in use re-warm on their next lookup.
+const assetContractIDMemoMaxEntries = 50_000
 
-	if f.IsAuthRequired() {
-		n = append(n, int32(xdr.AccountFlagsAuthRequiredFlag))
-		s = append(s, "auth_required")
-	}
-
-	if f.IsAuthRevocable() {
-		n = append(n, int32(xdr.AccountFlagsAuthRevocableFlag))
-		s = append(s, "auth_revocable")
-	}
-
-	if f.IsAuthImmutable() {
-		n = append(n, int32(xdr.AccountFlagsAuthImmutableFlag))
-		s = append(s, "auth_immutable")
-	}
-
-	if f.IsAuthClawbackEnabled() {
-		n = append(n, int32(xdr.AccountFlagsAuthClawbackEnabledFlag))
-		s = append(s, "auth_clawback_enabled")
-	}
-
-	result[prefix+"_flags"] = n
-	result[prefix+"_flags_s"] = s
-}
-
-// addTrustLineFlagDetails adds trustline flag details to the result map
-func addTrustLineFlagDetails(result map[string]interface{}, f xdr.TrustLineFlags, prefix string) {
-	var (
-		n []int32
-		s []string
-	)
-
-	if f.IsAuthorized() {
-		n = append(n, int32(xdr.TrustLineFlagsAuthorizedFlag))
-		s = append(s, "authorized")
-	}
-
-	if f.IsAuthorizedToMaintainLiabilitiesFlag() {
-		n = append(n, int32(xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag))
-		s = append(s, "authorized_to_maintain_liabilites")
-	}
-
-	if f.IsClawbackEnabledFlag() {
-		n = append(n, int32(xdr.TrustLineFlagsTrustlineClawbackEnabledFlag))
-		s = append(s, "clawback_enabled")
-	}
-
-	result[prefix+"_flags"] = n
-	result[prefix+"_flags_s"] = s
-}
-
-// AssetContractIDMemo caches asset→contract-ID derivations — each one a
-// SHA-256 over the asset's contract-ID preimage plus a strkey encode —
-// which processors otherwise recompute for the same few assets on every
-// event. Results are content-derived (the processor's network passphrase is
-// fixed at construction), so entries never invalidate and the memo is
-// bounded by the distinct assets a process sees. sync.Map because one
-// processor instance serves every indexer pool worker concurrently, and the
-// workload is read-mostly once warm.
-//
-// Entries are keyed by "<type>\x00<code>\x00<issuer>", which is the complete
-// identity of a Stellar asset: native is the only type with an empty code and
-// issuer, and the two credit widths are separated both by their type and by the
-// code length that implies it. The NUL delimiter is unambiguous because an
-// asset code is alphanumeric with its padding trimmed and an issuer is base32
-// strkey, so neither component can contain a NUL. No two distinct assets can
-// therefore share a key. Every accessor normalizes to the same three
-// components — the type spelled exactly as xdr.Asset.Extract spells it — so an
-// asset reaching the memo through different accessors lands on one entry.
-//
-// The zero value is ready to use.
-type AssetContractIDMemo struct {
-	m sync.Map // "<type>\x00<code>\x00<issuer>" → strkey-encoded contract ID
+// assetContractIDMemo caches asset→contract-ID derivations (a SHA-256 over the
+// asset's contract-ID preimage plus a strkey encode) per processor. Entries never
+// invalidate because the processor's network passphrase is fixed at construction.
+// sync.Map because the indexer pool workers share one processor instance. Keys are
+// "<type>\x00<code>\x00<issuer>", the complete identity of an asset; neither a
+// trimmed alphanumeric code nor a base32 issuer can contain NUL, so no two assets
+// share a key, and both accessors normalize to the same three components. Callers
+// pass only assets backed by ledger state or by an event the SDK verified against
+// its SAC, never an asset read from an unverified contract event. The zero value
+// is ready to use.
+type assetContractIDMemo struct {
+	m       sync.Map // "<type>\x00<code>\x00<issuer>" → strkey-encoded contract ID
+	entries atomic.Int64
 }
 
 // fromDetails returns the contract ID of the asset described by the extracted
 // asset detail strings.
-func (memo *AssetContractIDMemo) fromDetails(networkPassphrase string, assetType, assetCode, assetIssuer string) (string, error) {
+func (memo *assetContractIDMemo) fromDetails(networkPassphrase string, assetType, assetCode, assetIssuer string) (string, error) {
 	key := assetType + "\x00" + assetCode + "\x00" + assetIssuer
 	if id, ok := memo.m.Load(key); ok {
 		return id.(string), nil
@@ -192,26 +90,17 @@ func (memo *AssetContractIDMemo) fromDetails(networkPassphrase string, assetType
 	if err != nil {
 		return "", err
 	}
-	memo.m.Store(key, id)
-	return id, nil
-}
-
-// FromAsset returns the contract ID of an asset held as XDR. Extracting the
-// key components costs a strkey encode of the issuer on every call, hit or
-// miss, which is why callers already holding the code and issuer as strings go
-// through fromCreditAsset instead.
-func (memo *AssetContractIDMemo) FromAsset(networkPassphrase string, asset xdr.Asset) (string, error) {
-	var assetType, assetCode, assetIssuer string
-	if err := asset.Extract(&assetType, &assetCode, &assetIssuer); err != nil {
-		return "", fmt.Errorf("extracting asset details: %w", err)
+	if _, loaded := memo.m.LoadOrStore(key, id); !loaded && memo.entries.Add(1) > assetContractIDMemoMaxEntries {
+		memo.m.Clear()
+		memo.entries.Store(0)
 	}
-	return memo.fromDetails(networkPassphrase, assetType, assetCode, assetIssuer)
+	return id, nil
 }
 
 // fromCreditAsset returns the contract ID of an issued asset held as its code
 // and issuer, the shape token transfer events carry. The code length fixes the
 // asset type, the same way xdr.MustNewCreditAsset derives it from the code.
-func (memo *AssetContractIDMemo) fromCreditAsset(networkPassphrase string, assetCode, assetIssuer string) (string, error) {
+func (memo *assetContractIDMemo) fromCreditAsset(networkPassphrase string, assetCode, assetIssuer string) (string, error) {
 	assetType := "credit_alphanum4"
 	if len(assetCode) > 4 {
 		assetType = "credit_alphanum12"
@@ -349,10 +238,8 @@ func ConvertOperation(
 	opIndex uint32,
 	opResults []xdr.OperationResult,
 ) (*types.Operation, error) {
-	// The operation's XDR bytes are retained by the returned row, so one
-	// exact-size allocation is unavoidable — but the encoder and its growth
-	// copies are not: a pooled EncodingBuffer reuses the scratch across calls
-	// and pool workers, and MarshalBinary returns the owned copy.
+	// A pooled encoder reuses its scratch across calls and pool workers;
+	// MarshalBinary returns the owned, exact-size copy the row retains.
 	buf := operationXDRBuffers.Get().(*xdr.EncodingBuffer)
 	xdrBytes, err := buf.MarshalBinary(op)
 	operationXDRBuffers.Put(buf)
@@ -375,11 +262,13 @@ func ConvertOperation(
 	}
 
 	return &types.Operation{
-		ID:              opID,
-		OperationType:   types.OperationTypeFromXDR(op.Body.Type),
-		OperationXDR:    types.XDRBytea(xdrBytes),
-		ResultCode:      resultCode,
-		Successful:      successful,
+		ID:            opID,
+		OperationType: types.OperationTypeFromXDR(op.Body.Type),
+		OperationXDR:  types.XDRBytea(xdrBytes),
+		ResultCode:    resultCode,
+		// A failed transaction is rolled back whole, and core still reports op_success
+		// for its operations that did not fail themselves.
+		Successful:      successful && transaction.Result.Successful(),
 		LedgerCreatedAt: transaction.Ledger.ClosedAt(),
 		LedgerNumber:    transaction.Ledger.LedgerSequence(),
 	}, nil
@@ -387,8 +276,8 @@ func ConvertOperation(
 
 // deployerAddressString converts a create-contract preimage's deployer address to its strkey
 // form, reporting ok=false when it is a kind types.AddressBytea cannot store. Muxed deployers
-// reduce to their base account, mirroring the classic path's MuxedAccount.ToAccountId(), so
-// one account cannot produce duplicate rows that violate the operations_accounts primary key.
+// reduce to their base address, mirroring the classic path's MuxedAccount.ToAccountId(), so
+// one holder cannot produce duplicate rows that violate the operations_accounts primary key.
 func deployerAddressString(addr xdr.ScAddress) (string, bool, error) {
 	return types.StorableAddressString(addr) //nolint:wrapcheck // thin delegate; the callee wraps its errors
 }
