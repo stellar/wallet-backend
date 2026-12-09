@@ -256,8 +256,8 @@ func (m *IngestStoreModel) GetLedgerGaps(ctx context.Context, startLedger, endLe
 }
 
 // GetOldestLedger returns the ledger_number of the oldest transaction still in the table, or 0
-// when it is empty. The hypertable's default partition-column index
-// (transactions_ledger_created_at_idx) gives every uncompressed chunk an ordered path, so the
+// when it is empty. idx_transactions_ledger_created_at gives every uncompressed chunk an ordered
+// path, so the
 // planner serves this as an ordered ChunkAppend that opens the oldest chunk, takes one row and
 // stops instead of reading the first row of every chunk.
 // The sort key is ledger_created_at alone: stellar-core enforces strictly increasing ledger close

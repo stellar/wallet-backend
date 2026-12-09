@@ -364,8 +364,8 @@ func configureReconciliationJob(ctx context.Context, pool *pgxpool.Pool, retenti
 	).Scan(&jobID)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		// Runs every 1 hour: cheap enough (an ordered ChunkAppend LIMIT 1 backed by the
-		// hypertable's partition-column index, plus 1 row from ingest_store) to not need
+		// Runs every 1 hour: cheap enough (an ordered ChunkAppend LIMIT 1 backed by
+		// idx_transactions_ledger_created_at, plus 1 row from ingest_store) to not need
 		// coordination with the retention job's own schedule, and idempotent — a no-op
 		// once the cursor is already correct.
 		if _, err = pool.Exec(ctx, `
