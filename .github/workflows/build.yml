@@ -29,6 +29,10 @@ permissions:
   id-token: write
   contents: read
 
+# This workflow does not use the Actions cache. Block all cache access to
+# prevent cache poisoning.
+cache-mode: none
+
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
@@ -72,6 +76,8 @@ jobs:
         run: |
           set -eu
           export TAG="${ECR_REGISTRY}/${NAMESPACE}/wallet-backend:${SHA}"
+          # SHA builds report a dev version via `wallet-backend version`.
+          export VERSION="dev-${SHA::7}"
           make docker-build
           ecr-push "$TAG"
 

@@ -87,9 +87,8 @@ type ProtocolProcessor interface {
 	//   - migration engine: the CAS-guarded transaction itself — rows commit
 	//     atomically with the cursor;
 	//   - live ingestion: the state_changes sibling transaction, which commits
-	//     strictly before the cursor-carrying transaction — a committed cursor
-	//     still implies committed rows, and rows stranded above the cursor by
-	//     a crash are removed by startup reconciliation.
+	//     before the cursor-carrying transaction (crash window: see
+	//     persistLedgerData).
 	PersistHistory(ctx context.Context, dbTx pgx.Tx) error
 	// PersistCurrentState writes the protocol's current state accumulated by
 	// ProcessLedger since the last Reset, using the provided transaction. Called

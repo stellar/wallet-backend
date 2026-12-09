@@ -11,9 +11,7 @@ import (
 	"sort"
 
 	"github.com/stellar/go-stellar-sdk/amount"
-	"github.com/stellar/go-stellar-sdk/ingest"
 	"github.com/stellar/go-stellar-sdk/keypair"
-	"github.com/stellar/go-stellar-sdk/support/errors"
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
@@ -30,68 +28,36 @@ type EffectOutput struct {
 type EffectType int
 
 const (
-	EffectAccountThresholdsUpdated           EffectType = 4
-	EffectAccountHomeDomainUpdated           EffectType = 5
-	EffectAccountFlagsUpdated                EffectType = 6
-	EffectSignerCreated                      EffectType = 10
-	EffectSignerRemoved                      EffectType = 11
-	EffectSignerUpdated                      EffectType = 12
-	EffectTrustlineCreated                   EffectType = 20
-	EffectTrustlineRemoved                   EffectType = 21
-	EffectTrustlineUpdated                   EffectType = 22
-	EffectTrustlineFlagsUpdated              EffectType = 26
-	EffectDataCreated                        EffectType = 40
-	EffectDataRemoved                        EffectType = 41
-	EffectDataUpdated                        EffectType = 42
-	EffectAccountSponsorshipCreated          EffectType = 60
-	EffectAccountSponsorshipUpdated          EffectType = 61
-	EffectAccountSponsorshipRemoved          EffectType = 62
-	EffectTrustlineSponsorshipCreated        EffectType = 63
-	EffectTrustlineSponsorshipUpdated        EffectType = 64
-	EffectTrustlineSponsorshipRemoved        EffectType = 65
-	EffectDataSponsorshipCreated             EffectType = 66
-	EffectDataSponsorshipUpdated             EffectType = 67
-	EffectDataSponsorshipRemoved             EffectType = 68
-	EffectClaimableBalanceSponsorshipCreated EffectType = 69
-	EffectClaimableBalanceSponsorshipUpdated EffectType = 70
-	EffectClaimableBalanceSponsorshipRemoved EffectType = 71
-	EffectSignerSponsorshipCreated           EffectType = 72
-	EffectSignerSponsorshipUpdated           EffectType = 73
-	EffectSignerSponsorshipRemoved           EffectType = 74
-	EffectLiquidityPoolRevoked               EffectType = 95
+	EffectAccountThresholdsUpdated EffectType = 4
+	EffectAccountHomeDomainUpdated EffectType = 5
+	EffectAccountFlagsUpdated      EffectType = 6
+	EffectSignerCreated            EffectType = 10
+	EffectSignerRemoved            EffectType = 11
+	EffectSignerUpdated            EffectType = 12
+	EffectTrustlineCreated         EffectType = 20
+	EffectTrustlineRemoved         EffectType = 21
+	EffectTrustlineUpdated         EffectType = 22
+	EffectTrustlineFlagsUpdated    EffectType = 26
+	EffectDataCreated              EffectType = 40
+	EffectDataRemoved              EffectType = 41
+	EffectDataUpdated              EffectType = 42
 )
 
 // EffectTypeNames stores a map of effect type ID and names
 var EffectTypeNames = map[EffectType]string{
-	EffectAccountThresholdsUpdated:           "account_thresholds_updated",
-	EffectAccountHomeDomainUpdated:           "account_home_domain_updated",
-	EffectAccountFlagsUpdated:                "account_flags_updated",
-	EffectSignerCreated:                      "signer_created",
-	EffectSignerRemoved:                      "signer_removed",
-	EffectSignerUpdated:                      "signer_updated",
-	EffectTrustlineCreated:                   "trustline_created",
-	EffectTrustlineRemoved:                   "trustline_removed",
-	EffectTrustlineUpdated:                   "trustline_updated",
-	EffectTrustlineFlagsUpdated:              "trustline_flags_updated",
-	EffectDataCreated:                        "data_created",
-	EffectDataRemoved:                        "data_removed",
-	EffectDataUpdated:                        "data_updated",
-	EffectAccountSponsorshipCreated:          "account_sponsorship_created",
-	EffectAccountSponsorshipUpdated:          "account_sponsorship_updated",
-	EffectAccountSponsorshipRemoved:          "account_sponsorship_removed",
-	EffectTrustlineSponsorshipCreated:        "trustline_sponsorship_created",
-	EffectTrustlineSponsorshipUpdated:        "trustline_sponsorship_updated",
-	EffectTrustlineSponsorshipRemoved:        "trustline_sponsorship_removed",
-	EffectDataSponsorshipCreated:             "data_sponsorship_created",
-	EffectDataSponsorshipUpdated:             "data_sponsorship_updated",
-	EffectDataSponsorshipRemoved:             "data_sponsorship_removed",
-	EffectClaimableBalanceSponsorshipCreated: "claimable_balance_sponsorship_created",
-	EffectClaimableBalanceSponsorshipUpdated: "claimable_balance_sponsorship_updated",
-	EffectClaimableBalanceSponsorshipRemoved: "claimable_balance_sponsorship_removed",
-	EffectSignerSponsorshipCreated:           "signer_sponsorship_created",
-	EffectSignerSponsorshipUpdated:           "signer_sponsorship_updated",
-	EffectSignerSponsorshipRemoved:           "signer_sponsorship_removed",
-	EffectLiquidityPoolRevoked:               "liquidity_pool_revoked",
+	EffectAccountThresholdsUpdated: "account_thresholds_updated",
+	EffectAccountHomeDomainUpdated: "account_home_domain_updated",
+	EffectAccountFlagsUpdated:      "account_flags_updated",
+	EffectSignerCreated:            "signer_created",
+	EffectSignerRemoved:            "signer_removed",
+	EffectSignerUpdated:            "signer_updated",
+	EffectTrustlineCreated:         "trustline_created",
+	EffectTrustlineRemoved:         "trustline_removed",
+	EffectTrustlineUpdated:         "trustline_updated",
+	EffectTrustlineFlagsUpdated:    "trustline_flags_updated",
+	EffectDataCreated:              "data_created",
+	EffectDataRemoved:              "data_removed",
+	EffectDataUpdated:              "data_updated",
 }
 
 // Effects returns the operation effects
@@ -100,11 +66,7 @@ func Effects(operation *TransactionOperationWrapper) ([]EffectOutput, error) {
 		return []EffectOutput{}, nil
 	}
 
-	changes, err := operation.Changes()
-	if err != nil {
-		return nil, fmt.Errorf("getting operation changes: %w", err)
-	}
-
+	var err error
 	wrapper := &effectsWrapper{
 		effects:   []EffectOutput{},
 		operation: operation,
@@ -121,8 +83,6 @@ func Effects(operation *TransactionOperationWrapper) ([]EffectOutput, error) {
 		wrapper.addAllowTrustEffects()
 	case xdr.OperationTypeManageData:
 		err = wrapper.addManageDataEffects()
-	case xdr.OperationTypeBeginSponsoringFutureReserves, xdr.OperationTypeEndSponsoringFutureReserves, xdr.OperationTypeRevokeSponsorship:
-	// The effects of these operations are obtained  indirectly from the ledger entries
 	case xdr.OperationTypeSetTrustLineFlags:
 		wrapper.addSetTrustLineFlagsEffects()
 	default:
@@ -130,18 +90,6 @@ func Effects(operation *TransactionOperationWrapper) ([]EffectOutput, error) {
 	}
 	if err != nil {
 		return nil, err
-	}
-
-	// Effects generated for multiple operations. Keep the effect categories
-	// separated so they are "together" in case of different order or meta
-	// changes generate by core (unordered_map).
-
-	// Sponsorships
-	for _, change := range changes {
-		if err = wrapper.addLedgerEntrySponsorshipEffects(change); err != nil {
-			return nil, err
-		}
-		wrapper.addSignerSponsorshipEffects(change)
 	}
 
 	return wrapper.effects, nil
@@ -169,215 +117,6 @@ func (e *effectsWrapper) addUnmuxed(address *xdr.AccountId, effectType EffectTyp
 func (e *effectsWrapper) addMuxed(address *xdr.MuxedAccount, effectType EffectType, details map[string]interface{}) {
 	accID := address.ToAccountId()
 	e.add(accID.Address(), effectType, details)
-}
-
-var sponsoringEffectsTable = map[xdr.LedgerEntryType]struct {
-	created, updated, removed EffectType
-}{
-	xdr.LedgerEntryTypeAccount: {
-		created: EffectAccountSponsorshipCreated,
-		updated: EffectAccountSponsorshipUpdated,
-		removed: EffectAccountSponsorshipRemoved,
-	},
-	xdr.LedgerEntryTypeTrustline: {
-		created: EffectTrustlineSponsorshipCreated,
-		updated: EffectTrustlineSponsorshipUpdated,
-		removed: EffectTrustlineSponsorshipRemoved,
-	},
-	xdr.LedgerEntryTypeData: {
-		created: EffectDataSponsorshipCreated,
-		updated: EffectDataSponsorshipUpdated,
-		removed: EffectDataSponsorshipRemoved,
-	},
-	xdr.LedgerEntryTypeClaimableBalance: {
-		created: EffectClaimableBalanceSponsorshipCreated,
-		updated: EffectClaimableBalanceSponsorshipUpdated,
-		removed: EffectClaimableBalanceSponsorshipRemoved,
-	},
-
-	// We intentionally don't have Sponsoring effects for Offer
-	// entries because we don't generate creation effects for them.
-}
-
-// accountHasSponsoredSigner reports whether any of the entry's signers carries a
-// sponsor. It reads the sponsoring IDs in place, where AccountEntry.SponsorPerSigner
-// builds a map, so an account with no sponsored signers costs nothing.
-func accountHasSponsoredSigner(entry *xdr.LedgerEntry) bool {
-	if entry == nil {
-		return false
-	}
-	account := entry.Data.Account
-	if account == nil || account.Ext.V1 == nil || account.Ext.V1.Ext.V2 == nil {
-		return false
-	}
-	for _, sponsoringID := range account.Ext.V1.Ext.V2.SignerSponsoringIDs {
-		if sponsoringID != nil {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *effectsWrapper) addSignerSponsorshipEffects(change ingest.Change) {
-	if change.Type != xdr.LedgerEntryTypeAccount {
-		return
-	}
-
-	// Neither side sponsors a signer, so no transition can exist.
-	if !accountHasSponsoredSigner(change.Pre) && !accountHasSponsoredSigner(change.Post) {
-		return
-	}
-
-	preSigners := map[string]xdr.AccountId{}
-	postSigners := map[string]xdr.AccountId{}
-	if change.Pre != nil {
-		account := change.Pre.Data.MustAccount()
-		preSigners = account.SponsorPerSigner()
-	}
-	if change.Post != nil {
-		account := change.Post.Data.MustAccount()
-		postSigners = account.SponsorPerSigner()
-	}
-
-	var all []string
-	for signer := range preSigners {
-		all = append(all, signer)
-	}
-	for signer := range postSigners {
-		if _, ok := preSigners[signer]; ok {
-			continue
-		}
-		all = append(all, signer)
-	}
-	sort.Strings(all)
-
-	for _, signer := range all {
-		pre, foundPre := preSigners[signer]
-		post, foundPost := postSigners[signer]
-
-		switch {
-		case !foundPre && !foundPost:
-			continue
-		case !foundPre && foundPost:
-			srcAccount := change.Post.Data.MustAccount().AccountId
-			e.addUnmuxed(&srcAccount, EffectSignerSponsorshipCreated, map[string]interface{}{
-				"sponsor": post.Address(),
-				"signer":  signer,
-			})
-		case !foundPost && foundPre:
-			srcAccount := change.Pre.Data.MustAccount().AccountId
-			e.addUnmuxed(&srcAccount, EffectSignerSponsorshipRemoved, map[string]interface{}{
-				"former_sponsor": pre.Address(),
-				"signer":         signer,
-			})
-		case foundPre && foundPost:
-			formerSponsor := pre.Address()
-			newSponsor := post.Address()
-			if formerSponsor == newSponsor {
-				continue
-			}
-
-			srcAccount := change.Post.Data.MustAccount().AccountId
-			e.addUnmuxed(&srcAccount, EffectSignerSponsorshipUpdated, map[string]interface{}{
-				"former_sponsor": formerSponsor,
-				"new_sponsor":    newSponsor,
-				"signer":         signer,
-			})
-		}
-	}
-}
-
-func (e *effectsWrapper) addLedgerEntrySponsorshipEffects(change ingest.Change) error {
-	effectsForEntryType, found := sponsoringEffectsTable[change.Type]
-	if !found {
-		return nil
-	}
-
-	var (
-		effectType EffectType
-		details    map[string]interface{}
-	)
-
-	switch {
-	case (change.Pre == nil || change.Pre.SponsoringID() == nil) &&
-		(change.Post != nil && change.Post.SponsoringID() != nil):
-		effectType = effectsForEntryType.created
-		details = map[string]interface{}{
-			"sponsor": (*change.Post.SponsoringID()).Address(),
-		}
-	case (change.Pre != nil && change.Pre.SponsoringID() != nil) &&
-		(change.Post == nil || change.Post.SponsoringID() == nil):
-		effectType = effectsForEntryType.removed
-		details = map[string]interface{}{
-			"former_sponsor": (*change.Pre.SponsoringID()).Address(),
-		}
-	case (change.Pre != nil && change.Pre.SponsoringID() != nil) &&
-		(change.Post != nil && change.Post.SponsoringID() != nil):
-		preSponsor := (*change.Pre.SponsoringID()).Address()
-		postSponsor := (*change.Post.SponsoringID()).Address()
-		if preSponsor == postSponsor {
-			return nil
-		}
-		effectType = effectsForEntryType.updated
-		details = map[string]interface{}{
-			"new_sponsor":    postSponsor,
-			"former_sponsor": preSponsor,
-		}
-	default:
-		return nil
-	}
-
-	var (
-		accountID    *xdr.AccountId
-		muxedAccount *xdr.MuxedAccount
-	)
-
-	var data xdr.LedgerEntryData
-	if change.Post != nil {
-		data = change.Post.Data
-	} else {
-		data = change.Pre.Data
-	}
-
-	switch change.Type {
-	case xdr.LedgerEntryTypeAccount:
-		a := data.MustAccount().AccountId
-		accountID = &a
-	case xdr.LedgerEntryTypeTrustline:
-		tl := data.MustTrustLine()
-		accountID = &tl.AccountId
-		if tl.Asset.Type == xdr.AssetTypeAssetTypePoolShare {
-			details["asset_type"] = "liquidity_pool"
-			details["liquidity_pool_id"] = PoolIDToString(*tl.Asset.LiquidityPoolId)
-		} else {
-			details["asset"] = tl.Asset.ToAsset().StringCanonical()
-		}
-	case xdr.LedgerEntryTypeData:
-		sourceAccount := e.operation.SourceAccount()
-		muxedAccount = &sourceAccount
-		details["data_name"] = string(data.MustData().DataName)
-	case xdr.LedgerEntryTypeClaimableBalance:
-		sourceAccount := e.operation.SourceAccount()
-		muxedAccount = &sourceAccount
-		var err error
-		details["balance_id"], err = xdr.MarshalHex(data.MustClaimableBalance().BalanceId)
-		if err != nil {
-			return errors.Wrapf(err, "Invalid balanceId in change from op %d", e.operation.Index)
-		}
-	case xdr.LedgerEntryTypeLiquidityPool:
-		// liquidity pools cannot be sponsored
-		fallthrough
-	default:
-		return errors.Errorf("invalid sponsorship ledger entry type %v", change.Type.String())
-	}
-
-	if accountID != nil {
-		e.addUnmuxed(accountID, effectType, details)
-	} else {
-		e.addMuxed(muxedAccount, effectType, details)
-	}
-
-	return nil
 }
 
 func (e *effectsWrapper) addAccountCreatedEffects() {

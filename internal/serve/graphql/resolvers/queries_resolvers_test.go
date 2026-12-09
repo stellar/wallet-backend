@@ -47,11 +47,11 @@ func TestQueryResolver_TransactionByHash(t *testing.T) {
 		assert.Equal(t, uint32(1), tx.LedgerNumber)
 	})
 
-	t.Run("non-existent hash", func(t *testing.T) {
+	t.Run("non-existent hash returns null without an error", func(t *testing.T) {
 		ctx := getTestCtx("transactions", []string{"hash"})
 		tx, err := resolver.TransactionByHash(ctx, "0000000000000000000000000000000000000000000000000000000000000000")
 
-		require.Error(t, err)
+		require.NoError(t, err)
 		assert.Nil(t, tx)
 	})
 
@@ -96,6 +96,22 @@ func TestQueryResolver_Account(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, acc)
 	})
+
+	// An account is never muxed: both the M... account form and the W... contract form (CAP-84)
+	// are rejected as invalid addresses.
+	for name, address := range map[string]string{
+		"muxed account address":  "MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAAACJUQ",
+		"muxed contract address": "WA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAAAWWC",
+	} {
+		t.Run(name, func(t *testing.T) {
+			acc, err := resolver.AccountByAddress(testCtx, address)
+			require.Error(t, err)
+			assert.Nil(t, acc)
+			var gqlErr *gqlerror.Error
+			require.ErrorAs(t, err, &gqlErr)
+			assert.Equal(t, "INVALID_ADDRESS", gqlErr.Extensions["code"])
+		})
+	}
 }
 
 func TestQueryResolver_OperationByID(t *testing.T) {
@@ -123,11 +139,11 @@ func TestQueryResolver_OperationByID(t *testing.T) {
 		assert.Equal(t, uint32(1), op.LedgerNumber)
 	})
 
-	t.Run("non-existent ID", func(t *testing.T) {
+	t.Run("unknown ID returns null without an error", func(t *testing.T) {
 		ctx := getTestCtx("operations", []string{"id"})
 		op, err := resolver.OperationByID(ctx, 999)
 
-		require.Error(t, err)
+		require.NoError(t, err)
 		assert.Nil(t, op)
 	})
 
@@ -135,7 +151,7 @@ func TestQueryResolver_OperationByID(t *testing.T) {
 		ctx := getTestCtx("operations", []string{"id"})
 		op, err := resolver.OperationByID(ctx, 0)
 
-		require.Error(t, err)
+		require.NoError(t, err)
 		assert.Nil(t, op)
 	})
 
@@ -143,7 +159,7 @@ func TestQueryResolver_OperationByID(t *testing.T) {
 		ctx := getTestCtx("operations", []string{"id"})
 		op, err := resolver.OperationByID(ctx, -1)
 
-		require.Error(t, err)
+		require.NoError(t, err)
 		assert.Nil(t, op)
 	})
 }

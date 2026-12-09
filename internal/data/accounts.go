@@ -1,7 +1,5 @@
 // AccountModel provides data access methods for account-related queries
-// including fee bump eligibility checks and batch lookups for dataloaders. It
-// also holds the COPY helper shared by the transactions_accounts and
-// operations_accounts link tables.
+// including fee bump eligibility checks and batch lookups for dataloaders.
 package data
 
 import (

@@ -3,13 +3,13 @@ package cmd
 import (
 	"fmt"
 	"go/types"
+	"math"
 
 	"github.com/spf13/cobra"
 	"github.com/stellar/go-stellar-sdk/support/config"
 	"github.com/stellar/go-stellar-sdk/support/log"
 
 	"github.com/stellar/wallet-backend/cmd/utils"
-	"github.com/stellar/wallet-backend/internal/apptracker/sentry"
 	"github.com/stellar/wallet-backend/internal/ingest"
 	"github.com/stellar/wallet-backend/internal/services"
 )
@@ -18,22 +18,20 @@ type ingestCmd struct{}
 
 func (c *ingestCmd) Command() *cobra.Command {
 	cfg := ingest.Configs{}
-	var sentryDSN string
-	var stellarEnvironment string
 	var ledgerBackendType string
+	startLedgerOpt := utils.StartLedgerOption(&cfg.StartLedger)
+	endLedgerOpt := utils.EndLedgerOption(&cfg.EndLedger)
 	cfgOpts := config.ConfigOptions{
 		utils.DatabaseURLOption(&cfg.DatabaseURL),
 		utils.LogLevelOption(&cfg.LogLevel),
-		utils.SentryDSNOption(&sentryDSN),
-		utils.StellarEnvironmentOption(&stellarEnvironment),
-		utils.NetworkOption(&cfg.Network),
 		utils.RPCURLOption(&cfg.RPCURL),
-		utils.StartLedgerOption(&cfg.StartLedger),
-		utils.EndLedgerOption(&cfg.EndLedger),
+		startLedgerOpt,
+		endLedgerOpt,
 		utils.NetworkPassphraseOption(&cfg.NetworkPassphrase),
 		utils.IngestServerPortOption(&cfg.ServerPort),
 		utils.AdminPortOption(&cfg.AdminPort),
 		utils.GetLedgersLimitOption(&cfg.GetLedgersLimit),
+		utils.BlendPriceIntervalOption(&cfg.BlendPriceInterval),
 		{
 			Name:        "ingestion-mode",
 			Usage:       "What mode to run ingestion in - live or backfill",
@@ -44,7 +42,7 @@ func (c *ingestCmd) Command() *cobra.Command {
 		},
 		{
 			Name:        "backfill-workers",
-			Usage:       "Maximum concurrent workers for backfill processing. Defaults to number of CPUs. Lower values reduce RAM usage at cost of throughput.",
+			Usage:       "Maximum concurrent workers for backfill processing. Defaults to number of CPUs. Never more than the smallest of datastore-buffer-size, datastore-num-workers and backfill-db-insert-batch-size, which the workers share.",
 			OptType:     types.Int,
 			ConfigKey:   &cfg.BackfillWorkers,
 			FlagDefault: 0,
@@ -52,7 +50,7 @@ func (c *ingestCmd) Command() *cobra.Command {
 		},
 		{
 			Name:        "backfill-batch-size",
-			Usage:       "Number of ledgers per batch during backfill. Defaults to 250. Lower values reduce RAM usage at cost of more DB transactions.",
+			Usage:       "Number of ledgers per batch during backfill. Defaults to 250. It limits RAM usage only when it is smaller than each worker's share of datastore-buffer-size.",
 			OptType:     types.Int,
 			ConfigKey:   &cfg.BackfillBatchSize,
 			FlagDefault: 250,
@@ -60,7 +58,7 @@ func (c *ingestCmd) Command() *cobra.Command {
 		},
 		{
 			Name:        "backfill-db-insert-batch-size",
-			Usage:       "Number of ledgers to process before flushing buffer to DB during backfill. Defaults to 100. Lower values reduce RAM usage at cost of more DB transactions.",
+			Usage:       "Number of ledgers buffered before flushing to DB during backfill. This is the total, shared across the backfill workers. Defaults to 100. Lower values reduce RAM usage at cost of more DB transactions.",
 			OptType:     types.Int,
 			ConfigKey:   &cfg.BackfillDBInsertBatchSize,
 			FlagDefault: 100,
@@ -68,7 +66,7 @@ func (c *ingestCmd) Command() *cobra.Command {
 		},
 		{
 			Name:        "live-persist-max-batch-size",
-			Usage:       "Maximum consecutive ledgers coalesced into one persist commit when live ingestion falls behind. The default 1 persists every ledger in its own commit — right for networks whose close time comfortably exceeds the persist time; raise it on high-TPL/short-block deployments to amortize inserts across a backlog at the cost of coarser crash recovery and visibility latency under load. Peak buffer memory is roughly twice this value — check headroom before raising it under GOMEMLIMIT.",
+			Usage:       "Maximum consecutive ledgers coalesced into one persist commit when live ingestion falls behind. The default 1 persists every ledger in its own commit — right for networks whose close time comfortably exceeds the persist time; raise it on high-TPL/short-block deployments to amortize inserts across a backlog at the cost of coarser crash recovery and visibility latency under load. The pipeline holds up to 2× this value + 1 ledger buffers at peak — check memory headroom before raising it under GOMEMLIMIT.",
 			OptType:     types.Int,
 			ConfigKey:   &cfg.LivePersistMaxBatchSize,
 			FlagDefault: 1,
@@ -92,10 +90,10 @@ func (c *ingestCmd) Command() *cobra.Command {
 		},
 		{
 			Name:        "ledger-backend-type",
-			Usage:       "Type of ledger backend to use for fetching ledgers. Options: 'rpc' or 'datastore' (default)",
+			Usage:       "Where ledgers are read from. 'rpc' (default) streams them from the RPC at rpc-url; 'datastore' reads them from the S3 data lake at datastore-bucket-path.",
 			OptType:     types.String,
 			ConfigKey:   &ledgerBackendType,
-			FlagDefault: string(ingest.LedgerBackendTypeDatastore),
+			FlagDefault: string(ingest.LedgerBackendTypeRPC),
 			Required:    false,
 		},
 		{
@@ -132,10 +130,26 @@ func (c *ingestCmd) Command() *cobra.Command {
 		},
 		{
 			Name:        "compression-max-chunks",
-			Usage:       "Maximum chunks compressed per job run (maxchunks_to_compress). 0 means unlimited (TimescaleDB default). Set to a small value (e.g. 10) during backfill to prevent job run overlap.",
+			Usage:       "Maximum chunks compressed per compression job run (maxchunks_to_compress). 0 leaves the job's current setting unchanged. Set to a small value (e.g. 10) during backfill to prevent job run overlap.",
 			OptType:     types.Int,
 			ConfigKey:   &cfg.MaxChunksToCompress,
 			FlagDefault: 0,
+			Required:    false,
+		},
+		{
+			Name:        "tx-hash-maintenance-interval",
+			Usage:       "How often the transaction_hashes maintenance jobs run. A run deletes the lookup rows of 30-day periods that closed before both the oldest retained transaction and the retention cutoff (no retention policy: no delete), then recompresses the whole lookup table. Set it so the rows written between runs stay in the low hundreds of millions. A daily run keeps the rowstore parts of the 1,024 chunks bounded without tuning: about 4 minutes and 2 GB of WAL on one worker at today's mainnet rate, about 55 minutes on eight workers at 10,000 transactions per second (864 million rows a day). Uses PostgreSQL INTERVAL syntax.",
+			OptType:     types.String,
+			ConfigKey:   &cfg.TransactionHashesMaintenanceInterval,
+			FlagDefault: "1 day",
+			Required:    false,
+		},
+		{
+			Name:        "tx-hash-maintenance-workers",
+			Usage:       "How many transaction_hashes maintenance jobs run at once, each over its own share of the chunks; a run finishes about that many times faster. Use 8 at 10,000 transactions per second. Each job is one TimescaleDB background worker and counts against timescaledb.max_background_workers.",
+			OptType:     types.Int,
+			ConfigKey:   &cfg.TransactionHashesMaintenanceWorkers,
+			FlagDefault: 1,
 			Required:    false,
 		},
 	}
@@ -154,21 +168,50 @@ func (c *ingestCmd) Command() *cobra.Command {
 				return fmt.Errorf("setting values of config options: %w", err)
 			}
 
-			// Convert ledger backend type string to typed value
 			switch ledgerBackendType {
 			case string(ingest.LedgerBackendTypeRPC):
 				cfg.LedgerBackendType = ingest.LedgerBackendTypeRPC
 			case string(ingest.LedgerBackendTypeDatastore):
 				cfg.LedgerBackendType = ingest.LedgerBackendTypeDatastore
+				if cfg.Datastore.BucketPath == "" {
+					return fmt.Errorf("--datastore-bucket-path (DATASTORE_BUCKET_PATH) is required when --ledger-backend-type=datastore")
+				}
 			default:
 				return fmt.Errorf("invalid ledger-backend-type '%s', must be 'rpc' or 'datastore'", ledgerBackendType)
 			}
 
-			appTracker, err := sentry.NewSentryTracker(sentryDSN, stellarEnvironment, 5)
-			if err != nil {
-				return fmt.Errorf("initializing app tracker: %w", err)
+			switch cfg.IngestionMode {
+			case services.IngestionModeLive:
+				// Live mode resumes from the stored cursor; a start or end ledger would be
+				// silently ignored, so reject any explicitly supplied value, including 0.
+				if config.IsExplicitlySet(startLedgerOpt) || config.IsExplicitlySet(endLedgerOpt) {
+					return fmt.Errorf("--start-ledger and --end-ledger apply to --ingestion-mode=backfill only; live mode resumes from the stored cursor")
+				}
+				if cfg.TransactionHashesMaintenanceInterval == "" {
+					return fmt.Errorf("--tx-hash-maintenance-interval must not be empty")
+				}
+				if cfg.TransactionHashesMaintenanceWorkers < 1 {
+					return fmt.Errorf("--tx-hash-maintenance-workers must be at least 1 (got %d)", cfg.TransactionHashesMaintenanceWorkers)
+				}
+			case services.IngestionModeBackfill:
+				if cfg.StartLedger <= 0 || cfg.EndLedger < cfg.StartLedger {
+					return fmt.Errorf("--ingestion-mode=backfill needs --start-ledger > 0 and --end-ledger >= --start-ledger (got %d..%d)", cfg.StartLedger, cfg.EndLedger)
+				}
+				if cfg.EndLedger >= math.MaxUint32 {
+					return fmt.Errorf("--end-ledger %d must be below %d", cfg.EndLedger, uint32(math.MaxUint32))
+				}
+				if cfg.BackfillBatchSize <= 0 || cfg.BackfillBatchSize > math.MaxUint32 {
+					return fmt.Errorf("--backfill-batch-size must be between 1 and %d (got %d)", uint32(math.MaxUint32), cfg.BackfillBatchSize)
+				}
+				if cfg.BackfillDBInsertBatchSize <= 0 || cfg.BackfillDBInsertBatchSize > math.MaxUint32 {
+					return fmt.Errorf("--backfill-db-insert-batch-size must be between 1 and %d (got %d)", uint32(math.MaxUint32), cfg.BackfillDBInsertBatchSize)
+				}
+				if cfg.BackfillWorkers < 0 {
+					return fmt.Errorf("--backfill-workers must be 0 (one per CPU) or positive (got %d)", cfg.BackfillWorkers)
+				}
+			default:
+				return fmt.Errorf("invalid ingestion-mode '%s', must be 'live' or 'backfill'", cfg.IngestionMode)
 			}
-			cfg.AppTracker = appTracker
 			return nil
 		},
 		RunE: func(_ *cobra.Command, _ []string) error {
