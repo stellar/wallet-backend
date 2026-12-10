@@ -369,13 +369,14 @@ func ClaimableEmissions(accrued, userIndex, emisIndex, tokenBalance, scalar *big
 	return new(big.Int).Add(accrued, toAccrue)
 }
 
-// EarnedInterest is a user's floating interest earned on a reserve since
-// the current supply position was opened: the current underlying value of
-// their supply+collateral bTokens, minus netSupplied (their net principal
-// deposited into that position, tracked by blend_positions and reset to 0
-// when the position is fully exited — see ParseDecimalToBigInt for how that
-// column reaches a *big.Int). May be slightly negative from netSupplied dust
-// truncation on a partial withdrawal.
+// EarnedInterest is the interest held in what a user still supplies to a
+// reserve: the current underlying value of their supply+collateral bTokens,
+// minus netSupplied (blend_positions.net_supplied, the cost basis of those
+// tokens). A withdrawal removes the same share of the cost basis as it removes
+// of the position, so interest that left with a withdrawal is not counted and
+// a fully exited position has a cost basis of 0. See ParseDecimalToBigInt for
+// how that column reaches a *big.Int. May be off by a few smallest units from
+// truncation.
 func EarnedInterest(supplyB, collatB, bRate, netSupplied *big.Int) *big.Int {
 	total := new(big.Int).Add(supplyB, collatB)
 	return new(big.Int).Sub(Underlying(total, bRate), netSupplied)
@@ -420,13 +421,13 @@ func USDValue(amount *big.Int, tokenDecimals int32, price *big.Int, priceDecimal
 }
 
 // ParseDecimalToBigInt parses a base-10 decimal string — as stored in
-// blend_positions.net_supplied/net_borrowed (Postgres NUMERIC columns;
-// migration-time auction adjustments divide by 1e12 server-side and can
-// leave a fractional remainder, e.g. "1100.0000000000000000") — into a
-// *big.Int, truncating any fractional part toward zero. Truncating (not
-// rounding) is deliberate: b/dToken raw amounts have no sub-stroop
-// precision, so a fractional remainder here is unrepresentable dust, not a
-// real quantity to round into existence. Returns an error for an empty
+// blend_positions.net_supplied/net_borrowed (TEXT columns holding whole
+// numbers; the parser also accepts a fractional form such as
+// "1100.0000000000000000") — into a *big.Int, truncating any fractional
+// part toward zero. Truncating (not rounding) is deliberate: b/dToken raw
+// amounts have no sub-stroop precision, so a fractional remainder here is
+// unrepresentable dust, not a real quantity to round into existence.
+// Returns an error for an empty
 // string or anything that doesn't parse as a decimal number — callers must
 // decide what "no value" means for their own column rather than have this
 // function silently assume 0.

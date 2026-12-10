@@ -308,30 +308,32 @@ type BlendReservePosition struct {
 	// holding. 0 when no active stream (unconfigured or expired), null when the
 	// stream is active but the reserve or BLND price is unavailable.
 	EmissionsBorrowApr *float64 `json:"emissionsBorrowApr,omitempty"`
-	// Interest earned on the supply side of this reserve since the current position
-	// was opened: the current underlying value of the account's supply+collateral
-	// bTokens (at projected, as-of-now rates) minus the net principal it deposited
-	// into that position. The cost basis resets to 0 when the account holds no
-	// supply and no collateral bTokens in the reserve at the end of a ledger, so a
-	// fully exited position reads 0 and a new deposit starts from 0. A full
-	// withdrawal and a new deposit in the same ledger count as one position, and
-	// moving funds between supply and collateral is not an exit. Token-denominated:
-	// a raw integer at the reserve asset's decimals (tokenDecimals), so multiply by
-	// priceUsd for a USD value. A liquidation reduces the cost basis by the seized
-	// collateral's underlying value at the reserve's rate when the fill is
-	// processed, so collateral lost to a fill cancels out instead of being reported
-	// as earned interest. May be slightly negative from cost-basis dust truncation
-	// on a partial withdrawal.
+	// Interest held in what the account still supplies to this reserve: the current
+	// underlying value of its supply+collateral bTokens (at projected, as-of-now
+	// rates) minus its cost basis, which is what it put into the tokens it still
+	// holds. A deposit adds its amount to the cost basis, and a withdrawal removes
+	// the same share of the cost basis as it removes of the position: deposit 100,
+	// let it grow to 110 and withdraw 60, and 60/110 of the cost basis leaves, so
+	// the cost basis is 45.45 and interestEarned is 4.55, not 10. Interest that left
+	// with a withdrawal is not included, and a full withdrawal leaves a cost basis
+	// of 0, so a fully exited reserve reads 0. Moving funds between supply and
+	// collateral counts as a withdrawal followed by a deposit of the amount moved.
+	// A liquidation removes the seized share of the cost basis; the filler's cost
+	// basis grows by the value it received. Current value minus interestEarned is
+	// the deposited principal still in. Token-denominated: a raw integer at the
+	// reserve asset's decimals (tokenDecimals), so multiply by priceUsd for a USD
+	// value. May be off by a few of the asset's smallest units from truncation.
 	InterestEarned string `json:"interestEarned"`
-	// Interest paid on the debt side of this reserve since the current borrow was
-	// opened, mirroring interestEarned: the current underlying value of the
-	// account's liability dTokens (at projected, as-of-now rates) minus its net
-	// borrowed principal (cost basis from borrow/repay history). The cost basis
-	// resets to 0 when the account holds no liability dTokens in the reserve at the
-	// end of a ledger, independently of the supply side, so a fully repaid debt
-	// reads 0 and a new borrow starts from 0. Token-denominated (raw integer at
-	// tokenDecimals; use priceUsd for USD). May be slightly negative from cost-basis
-	// dust truncation on a partial repayment.
+	// Interest owed on what the account still borrows from this reserve, mirroring
+	// interestEarned: the current underlying value of its liability dTokens (at
+	// projected, as-of-now rates) minus its cost basis, which is what it borrowed
+	// for the debt it still holds. A borrow adds its amount to the cost basis, and
+	// a repayment removes the same share of the cost basis as it removes of the
+	// debt, so interest already repaid is not included and a fully repaid debt
+	// reads 0. The debt side is independent of the supply side. A liquidation
+	// removes the share of the liability taken. Token-denominated (raw integer at
+	// tokenDecimals; use priceUsd for USD). May be off by a few of the asset's
+	// smallest units from truncation.
 	InterestPaid        string   `json:"interestPaid"`
 	EmissionsEarnedBlnd string   `json:"emissionsEarnedBlnd"`
 	EmissionsEarnedUsd  *float64 `json:"emissionsEarnedUsd,omitempty"`

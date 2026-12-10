@@ -447,10 +447,12 @@ func (d *blendAssembly) computeReserveRates(poolAddr string, reserve blenddata.R
 // is a plain UPDATE — see persistReserves' ResData-skip branch), so a position
 // can exist before its reserve does, until the data half arrives.
 //
-// A row whose token columns are all zero (a fully-exited position) still
-// produces an entry. Ingestion resets net_supplied/net_borrowed to 0 when a
-// side of the position is fully exited, so interestEarned/interestPaid read 0
-// for that side; the entry still carries any unclaimed emissions.
+// interestEarned/interestPaid are each side's current underlying value minus
+// its cost basis (net_supplied/net_borrowed). Ingestion keeps the cost basis
+// proportional: a withdrawal or repayment removes the same share of it as it
+// removes of the tokens, so a fully exited side has a cost basis of 0 and
+// reads 0. A row whose token columns are all zero (a fully exited position)
+// still produces an entry, which carries any unclaimed emissions.
 func (d *blendAssembly) buildReservePosition(p blenddata.Position) (*graphql1.BlendReservePosition, error) {
 	poolAddr := string(p.PoolContractID)
 	reserve, ok := d.reserveByPoolIndex[poolTokenKey(poolAddr, p.ReserveIndex)]
@@ -537,7 +539,7 @@ func (d *blendAssembly) buildReservePosition(p blenddata.Position) (*graphql1.Bl
 
 	interestEarned := blendrates.EarnedInterest(supplyB, collateralB, rr.PB, netSupplied)
 	// interestPaid mirrors EarnedInterest's shape for the debt side: current
-	// underlying liability minus net borrowed principal. rates.go has no
+	// underlying liability minus its cost basis. rates.go has no
 	// dedicated helper for this side (EarnedInterest is specifically the
 	// supply+collateral combination), so it's derived directly here.
 	interestPaid := new(big.Int).Sub(blendrates.Underlying(liabilityD, rr.PD), netBorrowed)
