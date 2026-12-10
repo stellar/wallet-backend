@@ -131,6 +131,26 @@ func latestBlendChange(ctx context.Context, t *testing.T, pool *pgxpool.Pool, ad
 	return parseBigIntStr(t, amount), ledger
 }
 
+// latestBlendChangeTokens returns the protocol tokens (key_value field "bTokens"
+// or "dTokens") minted or burnt by address's most recent Blend state change
+// with the given category and reason.
+func latestBlendChangeTokens(ctx context.Context, t *testing.T, pool *pgxpool.Pool, address, category, reason, field string) *big.Int {
+	t.Helper()
+	raw, err := indexertypes.AddressBytea(address).Value()
+	require.NoError(t, err)
+	accountID, ok := raw.([]byte)
+	require.True(t, ok)
+
+	var tokens string
+	err = pool.QueryRow(ctx,
+		`SELECT key_value->>$4 FROM state_changes
+		 WHERE account_id = $1 AND state_change_category = $2 AND state_change_reason = $3
+		 ORDER BY ledger_number DESC LIMIT 1`,
+		accountID, category, reason, field).Scan(&tokens)
+	require.NoErrorf(t, err, "reading %s of %s's latest %s/%s state change", field, address, category, reason)
+	return parseBigIntStr(t, tokens)
+}
+
 // ============================================================================
 // BlendMigrationTestSuite
 // ============================================================================
@@ -400,9 +420,16 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	s.Assert().Greater(parseBigIntStr(s.T(), borrowerUSDC.CollateralBTokens).Sign(), 0)
 	s.Assert().Greater(parseBigIntStr(s.T(), borrowerXLM.LiabilityDTokens).Sign(), 0)
 
-	expectedBorrowerNetBorrowedXLM := big.NewInt(infrastructure.BlendBorrowerBorrowXLM - infrastructure.BlendBorrowerRepayXLM)
-	s.Assert().Zero(parseBlendDecimalToBigInt(s.T(), borrowerXLM.NetBorrowed).Cmp(expectedBorrowerNetBorrowedXLM),
-		"borrower's XLM net_borrowed should equal BorrowXLM - RepayXLM")
+	// The partial repayment removes its share of the cost basis: the dTokens
+	// left over the dTokens held before it.
+	liabilityAfter := parseBigIntStr(s.T(), borrowerXLM.LiabilityDTokens)
+	repaidDTokens := latestBlendChangeTokens(ctx, s.T(), pool, stack.Borrower.Address(), "BLEND_DEBT", "REPAY", "dTokens")
+	liabilityBefore := new(big.Int).Add(liabilityAfter, repaidDTokens)
+	expectedBorrowerNetBorrowedXLM := new(big.Int).Mul(big.NewInt(infrastructure.BlendBorrowerBorrowXLM), liabilityAfter)
+	expectedBorrowerNetBorrowedXLM.Quo(expectedBorrowerNetBorrowedXLM, liabilityBefore)
+	gotBorrowerNetBorrowedXLM := parseBlendDecimalToBigInt(s.T(), borrowerXLM.NetBorrowed)
+	s.Assert().LessOrEqualf(new(big.Int).Abs(new(big.Int).Sub(gotBorrowerNetBorrowedXLM, expectedBorrowerNetBorrowedXLM)).Int64(), int64(1),
+		"borrower's XLM net_borrowed should be BorrowXLM × %s/%s = %s, got %s", liabilityAfter, liabilityBefore, expectedBorrowerNetBorrowedXLM, gotBorrowerNetBorrowedXLM)
 
 	// blend_backstop_positions: whale.
 	backstopPositions, err := models.Blend.BackstopPositions.GetByAccount(ctx, stack.Whale.Address())
