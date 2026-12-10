@@ -43,13 +43,8 @@ func (m *PositionModelMock) BatchUpsertSnapshots(ctx context.Context, dbTx pgx.T
 	return args.Error(0)
 }
 
-func (m *PositionModelMock) BatchApplyNetDeltas(ctx context.Context, dbTx pgx.Tx, deltas []PositionNetDelta) error {
-	args := m.Called(ctx, dbTx, deltas)
-	return args.Error(0)
-}
-
-func (m *PositionModelMock) ApplyAuctionAdjustments(ctx context.Context, dbTx pgx.Tx, adjs []PositionAuctionAdjustment) error {
-	args := m.Called(ctx, dbTx, adjs)
+func (m *PositionModelMock) BatchApplyCostBasis(ctx context.Context, dbTx pgx.Tx, updates []PositionBasisUpdate) error {
+	args := m.Called(ctx, dbTx, updates)
 	return args.Error(0)
 }
 

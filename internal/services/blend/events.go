@@ -62,20 +62,26 @@ type EventRow struct {
 	Extra    map[string]any
 }
 
-// NetDeltaFold is a signed, additive cost-basis delta for one (user, asset),
-// ready to become a blend/data.PositionNetDelta once the processor fills in
-// Pool and LedgerNumber from the event's context.
+// NetDeltaFold is one event's effect on a (user, asset) position, for the
+// cost-basis fold. NetSuppliedDelta/NetBorrowedDelta are the signed underlying
+// amounts that moved, and BTokensDelta/DTokensDelta the signed protocol tokens
+// minted (positive) or burnt (negative) with them. The processor adds a
+// positive underlying amount to the cost basis; for a negative one it uses the
+// protocol tokens to remove the same share of the cost basis as left the
+// position. ZeroBorrowed marks a bad_debt, which clears the whole liability.
 type NetDeltaFold struct {
 	User             string
 	Asset            string
 	NetSuppliedDelta string
 	NetBorrowedDelta string
+	BTokensDelta     string
+	DTokensDelta     string
 	ZeroBorrowed     bool
 }
 
-// AuctionFold is a protocol-token cost-basis adjustment for one (user,
-// asset), ready to become a blend/data.PositionAuctionAdjustment once the
-// processor fills in Pool and LedgerNumber from the event's context.
+// AuctionFold is one auction fill's effect on a (user, asset) position, in
+// signed protocol tokens: negative for the account that lost the collateral or
+// the liability, positive for the filler that received it.
 type AuctionFold struct {
 	User            string
 	Asset           string
@@ -279,7 +285,7 @@ func decodeSupplyLike(symName string, topics []xdr.ScVal, data xdr.ScVal, poolID
 		Category: category, Reason: reason, Account: from, Token: asset, Amount: tokensIn, PoolID: poolID,
 		Extra: map[string]any{protocolField: minted},
 	}
-	fold := NetDeltaFold{User: from, Asset: asset, NetSuppliedDelta: tokensIn, NetBorrowedDelta: "0"}
+	fold := NetDeltaFold{User: from, Asset: asset, NetSuppliedDelta: tokensIn, NetBorrowedDelta: "0", BTokensDelta: minted}
 	return &DecodedEvent{Rows: []EventRow{row}, NetDeltas: []NetDeltaFold{fold}}, nil
 }
 
@@ -301,7 +307,7 @@ func decodeWithdrawLike(symName string, topics []xdr.ScVal, data xdr.ScVal, pool
 		Category: category, Reason: reason, Account: from, Token: asset, Amount: tokensOut, PoolID: poolID,
 		Extra: map[string]any{protocolField: burnt},
 	}
-	fold := NetDeltaFold{User: from, Asset: asset, NetSuppliedDelta: negateDecimalString(tokensOut), NetBorrowedDelta: "0"}
+	fold := NetDeltaFold{User: from, Asset: asset, NetSuppliedDelta: negateDecimalString(tokensOut), NetBorrowedDelta: "0", BTokensDelta: negateDecimalString(burnt)}
 	return &DecodedEvent{Rows: []EventRow{row}, NetDeltas: []NetDeltaFold{fold}}, nil
 }
 
@@ -319,15 +325,15 @@ func decodeBorrowLike(symName string, topics []xdr.ScVal, data xdr.ScVal, poolID
 		return nil, err
 	}
 
-	delta := amount
+	delta, tokensDelta := amount, protocolAmount
 	if !positive {
-		delta = negateDecimalString(amount)
+		delta, tokensDelta = negateDecimalString(amount), negateDecimalString(protocolAmount)
 	}
 	row := EventRow{
 		Category: types.StateChangeCategoryBlendDebt, Reason: reason, Account: from, Token: asset, Amount: amount, PoolID: poolID,
 		Extra: map[string]any{protocolField: protocolAmount},
 	}
-	fold := NetDeltaFold{User: from, Asset: asset, NetBorrowedDelta: delta, NetSuppliedDelta: "0"}
+	fold := NetDeltaFold{User: from, Asset: asset, NetBorrowedDelta: delta, NetSuppliedDelta: "0", DTokensDelta: tokensDelta}
 	return &DecodedEvent{Rows: []EventRow{row}, NetDeltas: []NetDeltaFold{fold}}, nil
 }
 
@@ -360,7 +366,7 @@ func decodeFlashLoan(topics []xdr.ScVal, data xdr.ScVal, poolID string) (*Decode
 		Category: types.StateChangeCategoryBlendDebt, Reason: types.StateChangeReasonFlashLoan, Account: from, Token: asset, Amount: tokensOut, PoolID: poolID,
 		Extra: map[string]any{"contract": contract, "dTokens": minted},
 	}
-	fold := NetDeltaFold{User: from, Asset: asset, NetBorrowedDelta: tokensOut, NetSuppliedDelta: "0"}
+	fold := NetDeltaFold{User: from, Asset: asset, NetBorrowedDelta: tokensOut, NetSuppliedDelta: "0", DTokensDelta: minted}
 	return &DecodedEvent{Rows: []EventRow{row}, NetDeltas: []NetDeltaFold{fold}}, nil
 }
 
@@ -388,7 +394,7 @@ func decodeBadDebt(topics []xdr.ScVal, data xdr.ScVal, poolID string) (*DecodedE
 		Category: types.StateChangeCategoryBlendDebt, Reason: types.StateChangeReasonBadDebt, Account: user, Token: asset, Amount: dTokens, PoolID: poolID,
 		Extra: map[string]any{"units": "d_tokens"},
 	}
-	fold := NetDeltaFold{User: user, Asset: asset, ZeroBorrowed: true, NetBorrowedDelta: "0", NetSuppliedDelta: "0"}
+	fold := NetDeltaFold{User: user, Asset: asset, ZeroBorrowed: true, NetBorrowedDelta: "0", NetSuppliedDelta: "0", DTokensDelta: negateDecimalString(dTokens)}
 	return &DecodedEvent{Rows: []EventRow{row}, NetDeltas: []NetDeltaFold{fold}}, nil
 }
 
@@ -583,7 +589,7 @@ func decodeWithdrawAmbiguous(topics []xdr.ScVal, data xdr.ScVal, poolID string, 
 		Category: types.StateChangeCategoryBlendSupply, Reason: types.StateChangeReasonDebit, Account: from, Token: addr1, Amount: tokensOut, PoolID: poolID,
 		Extra: map[string]any{"bTokens": burnt},
 	}
-	fold := NetDeltaFold{User: from, Asset: addr1, NetSuppliedDelta: negateDecimalString(tokensOut), NetBorrowedDelta: "0"}
+	fold := NetDeltaFold{User: from, Asset: addr1, NetSuppliedDelta: negateDecimalString(tokensOut), NetBorrowedDelta: "0", BTokensDelta: negateDecimalString(burnt)}
 	return &DecodedEvent{Rows: []EventRow{row}, NetDeltas: []NetDeltaFold{fold}}, nil
 }
 
