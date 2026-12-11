@@ -1172,7 +1172,7 @@ type netState struct {
 }
 
 // applyBasisChange simulates one column of blend_positions.BatchApplyCostBasis'
-// SQL with the reserve's rate at 1: trunc(stored × Factor + Add + AddTokens).
+// SQL with the reserve's rate at 1: round(stored × Factor + Add + AddTokens).
 func applyBasisChange(t *testing.T, stored *big.Int, c blenddata.BasisChange) *big.Int {
 	t.Helper()
 	parse := func(v string) *big.Rat {
@@ -1183,7 +1183,17 @@ func applyBasisChange(t *testing.T, stored *big.Int, c blenddata.BasisChange) *b
 	v := new(big.Rat).Mul(new(big.Rat).SetInt(stored), parse(c.Factor))
 	v.Add(v, parse(c.Add))
 	v.Add(v, parse(c.AddTokens))
-	return new(big.Int).Quo(v.Num(), v.Denom()) // Quo truncates toward zero, like trunc()
+	// round() on a numeric rounds half away from zero: add a half toward the
+	// value's sign, then truncate (Quo truncates toward zero).
+	half := big.NewRat(1, 2)
+	if v.Sign() < 0 {
+		half.Neg(half)
+	}
+	v.Add(v, half)
+	rounded := new(big.Int).Quo(v.Num(), v.Denom())
+	// Through its decimal form, so a zero result compares equal to big.NewInt(0).
+	out, _ := new(big.Int).SetString(rounded.String(), 10)
+	return out
 }
 
 // reduceBasisUpdates applies rows in order to cost bases that start at zero, so

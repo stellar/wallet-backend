@@ -75,7 +75,7 @@ type PositionSnapshot struct {
 // the position, 0 after a full exit). Add is underlying that came in. AddTokens
 // is protocol tokens that came in without an underlying amount of their own (a
 // liquidator's fill), valued at the reserve's rate when the batch is written.
-// All three are decimal strings; the result is truncated to a whole number.
+// All three are decimal strings; the result is rounded to a whole number.
 type BasisChange struct {
 	Factor    string
 	Add       string
@@ -290,13 +290,14 @@ func (m *PositionModel) BatchUpsertSnapshots(ctx context.Context, dbTx pgx.Tx, r
 }
 
 // applyCostBasisSQL divides by rateScalar to convert protocol tokens (scaled by
-// b_rate/d_rate) to underlying. The whole expression is truncated toward zero,
-// so the stored cost basis stays a whole number of the asset's smallest unit.
+// b_rate/d_rate) to underlying. The whole expression is rounded to the nearest
+// whole number, so the stored cost basis stays a whole number of the asset's
+// smallest unit and repeated updates do not drift in one direction.
 var applyCostBasisSQL = fmt.Sprintf(`
 	UPDATE blend_positions p SET
-		net_supplied = trunc(p.net_supplied::numeric * u.s_factor::numeric + u.s_add::numeric
+		net_supplied = round(p.net_supplied::numeric * u.s_factor::numeric + u.s_add::numeric
 			+ u.s_tokens::numeric * r.b_rate::numeric / %[1]s)::text,
-		net_borrowed = trunc(p.net_borrowed::numeric * u.b_factor::numeric + u.b_add::numeric
+		net_borrowed = round(p.net_borrowed::numeric * u.b_factor::numeric + u.b_add::numeric
 			+ u.b_tokens::numeric * r.d_rate::numeric / %[1]s)::text,
 		last_modified_ledger = GREATEST(p.last_modified_ledger, u.ledger)
 	FROM UNNEST($1::bytea[], $2::bytea[], $3::bytea[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::integer[])

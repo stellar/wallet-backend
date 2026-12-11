@@ -519,23 +519,27 @@ func (p *processor) foldNetDelta(pool string, fold NetDeltaFold) {
 	p.stageMovement(key, true, fold.NetBorrowedDelta, fold.DTokensDelta)
 }
 
-// stageMovement stages one side of a NetDeltaFold: a positive underlying amount
-// as a basisAdd, a negative one as a basisRemove. A zero amount stages nothing.
+// stageMovement stages one side of a NetDeltaFold: a basisAdd when underlying
+// came in, a basisRemove when underlying or protocol tokens went out. The
+// tokens decide when the amount is zero: a withdrawal can burn bTokens that are
+// worth less than one unit of underlying. A side with no amount and no tokens
+// stages nothing.
 func (p *processor) stageMovement(key netKey, debt bool, underlying, tokens string) {
 	amount, parsed := new(big.Int).SetString(underlying, 10)
 	if !parsed {
 		log.Debugf("blend: skipping unparseable cost-basis amount %q for pool=%s user=%s asset=%s", underlying, key.Pool, key.User, key.Asset)
 		return
 	}
-	if amount.Sign() == 0 {
+	tokenDelta := parseTokens(tokens)
+	if amount.Sign() == 0 && tokenDelta.Sign() == 0 {
 		return
 	}
 	kind := basisAdd
-	if amount.Sign() < 0 {
+	if amount.Sign() < 0 || (amount.Sign() == 0 && tokenDelta.Sign() < 0) {
 		kind = basisRemove
 	}
 	p.stagedBasisOps[key] = append(p.stagedBasisOps[key], basisOp{
-		ledger: p.ledgerNumber, debt: debt, kind: kind, amount: amount, tokens: parseTokens(tokens),
+		ledger: p.ledgerNumber, debt: debt, kind: kind, amount: amount, tokens: tokenDelta,
 	})
 }
 
@@ -1299,7 +1303,7 @@ func (p *processor) persistPositions(ctx context.Context, dbTx pgx.Tx) error {
 //
 // Every op either scales the cost basis or adds to it, so any run of ops is
 // one scale and one add. That keeps the result the same however the ledgers
-// are grouped into windows, up to the truncation applied when a row is written.
+// are grouped into windows, up to the rounding applied when a row is written.
 func (p *processor) costBasisRows(ctx context.Context, dbTx pgx.Tx) ([]blenddata.PositionBasisUpdate, error) {
 	if len(p.stagedBasisOps) == 0 {
 		return nil, nil
@@ -1339,6 +1343,8 @@ func (p *processor) costBasisRows(ctx context.Context, dbTx pgx.Tx) ([]blenddata
 			}
 			supplied.apply(ops[start:end], false, supplyEnd)
 			borrowed.apply(ops[start:end], true, debtEnd)
+			supplied.limitPrecision()
+			borrowed.limitPrecision()
 			start = end
 		}
 		rows = append(rows, blenddata.PositionBasisUpdate{
@@ -1423,19 +1429,29 @@ func keptShare(after, tokens *big.Int) *big.Rat {
 	return new(big.Rat).SetFrac(after, before)
 }
 
-// basisFactorDigits and basisAmountDigits are the decimal places a basisFold is
-// written with. A factor is at most 1 and multiplies amounts of up to ~30
-// digits, so 30 places keep the product exact to well below one unit.
-const (
-	basisFactorDigits = 30
-	basisAmountDigits = 10
-)
+// basisDigits is the number of decimal places a basisFold is kept and written
+// with. A factor is at most 1, so for a cost basis of up to 30 digits the error
+// in the product stays far below one unit.
+const basisDigits = 40
+
+// limitPrecision rounds the fold to basisDigits decimal places. The exact
+// fractions grow with every removal, so a window with thousands of ops for one
+// position would otherwise get slower with each one.
+func (b *basisFold) limitPrecision() {
+	for _, r := range []*big.Rat{b.factor, b.add, b.addTokens} {
+		if r.IsInt() {
+			continue
+		}
+		// FloatString yields a plain decimal, which SetString always parses.
+		r.SetString(r.FloatString(basisDigits))
+	}
+}
 
 func (b *basisFold) change() blenddata.BasisChange {
 	return blenddata.BasisChange{
-		Factor:    b.factor.FloatString(basisFactorDigits),
-		Add:       b.add.FloatString(basisAmountDigits),
-		AddTokens: b.addTokens.FloatString(basisAmountDigits),
+		Factor:    b.factor.FloatString(basisDigits),
+		Add:       b.add.FloatString(basisDigits),
+		AddTokens: b.addTokens.FloatString(basisDigits),
 	}
 }
 

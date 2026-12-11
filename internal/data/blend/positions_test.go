@@ -306,8 +306,8 @@ func TestPositionModel_BatchApplyCostBasis(t *testing.T) {
 			// Withdraw 60 of a position worth 110: 50/110 of the cost basis stays.
 			name:        "keeps the share of the cost basis that stays",
 			netSupplied: "1000000000", netBorrowed: "500",
-			supplied: basisChange("0.454545454545454545454545454545", "0", "0"), borrowed: unchanged,
-			wantSupplied: "454545454", wantBorrowed: "500",
+			supplied: basisChange("0.4545454545454545454545454545454545454545", "0", "0"), borrowed: unchanged,
+			wantSupplied: "454545455", wantBorrowed: "500",
 		},
 		{
 			name:        "a factor of zero leaves only what came in afterwards",
@@ -330,22 +330,31 @@ func TestPositionModel_BatchApplyCostBasis(t *testing.T) {
 		},
 		{
 			// 333 × 1.1 = 366.3 and 333 × 1.05 = 349.65.
-			name:        "truncates the result to a whole number",
+			name:        "rounds the result to the nearest whole number",
 			netSupplied: "0", netBorrowed: "0",
 			supplied: basisChange("1", "0", "333"), borrowed: basisChange("1", "0", "333"),
-			wantSupplied: "366", wantBorrowed: "349",
+			wantSupplied: "366", wantBorrowed: "350",
 		},
 		{
-			name:        "truncates a negative result toward zero",
+			// A third of 300 is 100: a factor rounded down in its last place
+			// must not land on 99.
+			name:        "an exact share gives an exact result",
+			netSupplied: "300", netBorrowed: "0",
+			supplied: basisChange("0.3333333333333333333333333333333333333333", "0", "0"), borrowed: unchanged,
+			wantSupplied: "100", wantBorrowed: "0",
+		},
+		{
+			// -333 × 1.1 = -366.3; -0.4 is nearer to 0 than to -1.
+			name:        "rounds a negative result to the nearest whole number",
 			netSupplied: "0", netBorrowed: "0",
-			supplied: basisChange("1", "0", "-333"), borrowed: basisChange("1", "-0.5", "0"),
+			supplied: basisChange("1", "0", "-333"), borrowed: basisChange("1", "-0.4", "0"),
 			wantSupplied: "-366", wantBorrowed: "0",
 		},
 		{
 			name:        "combines all three terms",
 			netSupplied: "1000", netBorrowed: "1000",
 			supplied: basisChange("0.5", "10.75", "100"), borrowed: basisChange("0.1", "5", "100"),
-			wantSupplied: "620", wantBorrowed: "210",
+			wantSupplied: "621", wantBorrowed: "210",
 		},
 	}
 	for i, tc := range testCases {

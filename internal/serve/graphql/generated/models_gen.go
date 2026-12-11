@@ -322,7 +322,7 @@ type BlendReservePosition struct {
 	// basis grows by the value it received. Current value minus interestEarned is
 	// the deposited principal still in. Token-denominated: a raw integer at the
 	// reserve asset's decimals (tokenDecimals), so multiply by priceUsd for a USD
-	// value. May be off by a few of the asset's smallest units from truncation.
+	// value. May be off by a few of the asset's smallest units from rounding.
 	InterestEarned string `json:"interestEarned"`
 	// Interest owed on what the account still borrows from this reserve, mirroring
 	// interestEarned: the current underlying value of its liability dTokens (at
@@ -333,7 +333,7 @@ type BlendReservePosition struct {
 	// reads 0. The debt side is independent of the supply side. A liquidation
 	// removes the share of the liability taken. Token-denominated (raw integer at
 	// tokenDecimals; use priceUsd for USD). May be off by a few of the asset's
-	// smallest units from truncation.
+	// smallest units from rounding.
 	InterestPaid        string   `json:"interestPaid"`
 	EmissionsEarnedBlnd string   `json:"emissionsEarnedBlnd"`
 	EmissionsEarnedUsd  *float64 `json:"emissionsEarnedUsd,omitempty"`

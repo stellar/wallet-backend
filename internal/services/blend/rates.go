@@ -376,7 +376,7 @@ func ClaimableEmissions(accrued, userIndex, emisIndex, tokenBalance, scalar *big
 // of the position, so interest that left with a withdrawal is not counted and
 // a fully exited position has a cost basis of 0. See ParseDecimalToBigInt for
 // how that column reaches a *big.Int. May be off by a few smallest units from
-// truncation.
+// rounding.
 func EarnedInterest(supplyB, collatB, bRate, netSupplied *big.Int) *big.Int {
 	total := new(big.Int).Add(supplyB, collatB)
 	return new(big.Int).Sub(Underlying(total, bRate), netSupplied)

@@ -53,8 +53,7 @@ type basis struct {
 }
 
 // m is one million, to keep the scenario amounts readable: every amount is in
-// millions of the asset's smallest unit, so a truncation of one unit per write
-// is far below what the scenarios distinguish.
+// millions of the asset's smallest unit.
 const m = 1_000_000
 
 // TestCostBasisFold covers how the cost basis of a position follows deposits,
@@ -63,7 +62,8 @@ const m = 1_000_000
 //
 // Every scenario runs with one write per ledger, with all ledgers in one write
 // and, when it has more than two ledgers, with two ledgers per write. All must
-// leave the same stored cost basis, up to one unit of truncation per write.
+// leave the same stored cost basis, up to one unit of rounding for each write
+// after the first.
 // The reserve's rates are 1 in the simulated SQL, so a protocol token received
 // in a fill is worth one unit of underlying.
 func TestCostBasisFold(t *testing.T) {
@@ -197,6 +197,33 @@ func TestCostBasisFold(t *testing.T) {
 			want: basis{supplied: 500*m + 1000},
 		},
 		{
+			// Same events as the case above, in one ledger: the balance after
+			// each one comes from walking back from the end of the ledger.
+			name:   "a deposit between two withdrawals in one ledger",
+			stored: basis{supplied: 800 * m},
+			ledgers: []basisLedger{
+				{events: evs(withdraw(450*m, 400*m), supply(250*m, 200*m), withdraw(260*m, 200*m)), entry: held(400*m, 0, 0)},
+			},
+			want: basis{supplied: 433_333_333},
+		},
+		{
+			name:   "a withdrawal and a repayment in one ledger each use their own side's balance",
+			stored: basis{supplied: 600 * m, borrowed: 300 * m},
+			ledgers: []basisLedger{
+				{events: evs(withdrawCollateral(220*m, 200*m), repay(105*m, 100*m)), entry: held(0, 400*m, 200*m)},
+			},
+			want: basis{supplied: 400 * m, borrowed: 200 * m},
+		},
+		{
+			// A withdrawal can burn bTokens worth less than one unit of underlying.
+			name:   "a withdrawal that pays out nothing still removes the tokens it burnt",
+			stored: basis{supplied: 100 * m},
+			ledgers: []basisLedger{
+				{events: evs(withdraw(0, 100*m)), entry: held(0, 0, 0)},
+			},
+			want: basis{supplied: 0},
+		},
+		{
 			name:   "supply and collateral are one side",
 			stored: basis{supplied: 900 * m},
 			ledgers: []basisLedger{
@@ -301,6 +328,14 @@ func TestCostBasisFold(t *testing.T) {
 			want: basis{supplied: 70 * m},
 		},
 		{
+			name: "a later ledger of the window with no Positions entry subtracts its amount",
+			ledgers: []basisLedger{
+				{events: evs(supply(100*m, 100*m)), entry: held(100*m, 0, 0)},
+				{events: evs(withdraw(30*m, 28*m))},
+			},
+			want: basis{supplied: 70 * m},
+		},
+		{
 			name:   "a ledger without events changes nothing",
 			stored: basis{supplied: 100 * m, borrowed: 30 * m},
 			ledgers: []basisLedger{
@@ -388,18 +423,112 @@ func TestCostBasisFold(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// One unit of truncation per write.
-			writes := float64(len(tc.ledgers))
+			// A single write is exact; each further write can round by one unit.
+			tolerance := float64(len(tc.ledgers) - 1)
 			check := func(got basis, grouping string) {
 				t.Helper()
-				assert.InDelta(t, tc.want.supplied, got.supplied, writes, "net_supplied, %s", grouping)
-				assert.InDelta(t, tc.want.borrowed, got.borrowed, writes, "net_borrowed, %s", grouping)
+				assert.InDelta(t, tc.want.supplied, got.supplied, tolerance, "net_supplied, %s", grouping)
+				assert.InDelta(t, tc.want.borrowed, got.borrowed, tolerance, "net_borrowed, %s", grouping)
 			}
 			check(run(t, tc.stored, tc.ledgers, 1), "one write per ledger")
 			check(run(t, tc.stored, tc.ledgers, len(tc.ledgers)), "all ledgers in one write")
 			if len(tc.ledgers) > 2 {
 				check(run(t, tc.stored, tc.ledgers, 2), "two ledgers per write")
 			}
+		})
+	}
+}
+
+// TestCostBasisFold_FindsTheBalance covers how a removal finds the balance it
+// is measured against: the reserve the op's asset maps to, at the end of the
+// ledger, and the fallback when the asset has no reserve.
+func TestCostBasisFold_FindsTheBalance(t *testing.T) {
+	ctx := context.Background()
+	poolAddr := randomContractAddr(t)
+	asset := randomContractAddr(t)
+	otherAsset := randomContractAddr(t)
+	user := randomAccountAddr(t)
+	poolPC := protocolContractFor(t, poolAddr, "aa")
+	bothReserves := []blenddata.ReserveAssetIndex{
+		{Pool: poolAddr, Asset: asset, ReserveIndex: 0},
+		{Pool: poolAddr, Asset: otherAsset, ReserveIndex: 1},
+	}
+
+	withdrawOf := func(reserveAsset string, amount, tokens int64) xdr.ContractEvent {
+		return contractEvent(t, poolAddr,
+			[]xdr.ScVal{symScVal("withdraw"), contractAddrScVal(t, reserveAsset), accountAddrScVal(t, user)},
+			vecScVal(i128ScVal(amount), i128ScVal(tokens)),
+		)
+	}
+	// supplyOf is the user's Positions entry holding the given supply bTokens
+	// per reserve index.
+	supplyOf := func(byIndex map[uint32]int64) ingest.Change {
+		return createdChange(positionsKeyScVal(t, user), holdings{supply: byIndex}.scVal())
+	}
+
+	testCases := []struct {
+		name     string
+		reserves []blenddata.ReserveAssetIndex
+		asset    string // the asset whose cost basis is checked
+		stored   int64
+		event    xdr.ContractEvent
+		entries  []ingest.Change // the Positions entry's changes in the ledger, in order
+		want     int64
+	}{
+		{
+			// Reserve 1 goes from 400 to 300 tokens. Reserve 0's 1000 is not its balance.
+			name:     "uses the balance of the reserve the asset maps to",
+			reserves: bothReserves,
+			asset:    otherAsset,
+			stored:   400 * m,
+			event:    withdrawOf(otherAsset, 110*m, 100*m),
+			entries:  []ingest.Change{supplyOf(map[uint32]int64{0: 1000 * m, 1: 300 * m})},
+			want:     300 * m,
+		},
+		{
+			// 500 of 1000 tokens are left at the end of the ledger.
+			name:     "uses the last change of the entry in the ledger",
+			reserves: bothReserves,
+			asset:    asset,
+			stored:   1000 * m,
+			event:    withdrawOf(asset, 520*m, 500*m),
+			entries: []ingest.Change{
+				supplyOf(map[uint32]int64{0: 900 * m}),
+				supplyOf(map[uint32]int64{0: 500 * m}),
+			},
+			want: 500 * m,
+		},
+		{
+			name:    "an asset with no reserve row subtracts the amount that left",
+			asset:   asset,
+			stored:  100 * m,
+			event:   withdrawOf(asset, 30*m, 28*m),
+			entries: []ingest.Change{supplyOf(map[uint32]int64{0: 72 * m})},
+			want:    70 * m,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, mocks := newFullTestProcessor(t)
+			var rows []blenddata.PositionBasisUpdate
+			mocks.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).Return(tc.reserves, nil).Once()
+			mocks.positions.On("ZeroAbsentReserves", mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+			mocks.positions.On("BatchUpsertSnapshots", mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+			mocks.positions.On("BatchApplyCostBasis", mock.Anything, mock.Anything, mock.Anything).
+				Run(func(args mock.Arguments) { rows = args.Get(2).([]blenddata.PositionBasisUpdate) }).Return(nil).Once()
+
+			require.NoError(t, p.ProcessLedger(ctx, services.ProtocolProcessorInput{
+				LedgerSequence:      100,
+				ProtocolContracts:   []data.ProtocolContracts{poolPC},
+				StagingMode:         services.StagingModeCurrentState,
+				ContractEvents:      map[indexer.ContractEventKey][]xdr.ContractEvent{{TxIdx: 0, OpIdx: 0}: {tc.event}},
+				ContractDataChanges: map[string][]ingest.Change{poolAddr: tc.entries},
+			}))
+			require.NoError(t, p.PersistCurrentState(ctx, nil))
+
+			require.Len(t, rows, 1)
+			assert.Equal(t, netKey{Pool: poolAddr, User: user, Asset: tc.asset}, netKey{Pool: rows[0].Pool, User: rows[0].User, Asset: rows[0].Asset})
+			assert.Equal(t, big.NewInt(tc.want), applyBasisChange(t, big.NewInt(tc.stored), rows[0].Supplied))
 		})
 	}
 }
