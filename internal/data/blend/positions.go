@@ -47,8 +47,8 @@ type Position struct {
 }
 
 // PositionPresence carries the set of reserve indexes still present in a user's
-// Positions entry for a pool, so absent indexes can be zeroed (a partial exit
-// keeps the row for cost-basis history instead of deleting it).
+// Positions entry for a pool, so absent indexes can be zeroed (leaving one
+// reserve keeps its row, with zero token columns, while the entry exists).
 type PositionPresence struct {
 	Pool, User     string
 	PresentIndexes []int32
@@ -67,25 +67,28 @@ type PositionSnapshot struct {
 	LedgerNumber      uint32
 }
 
-// PositionNetDelta is a signed, additive delta against the cost-basis columns
-// for one (pool, user, asset). ZeroBorrowed, when true, replaces net_borrowed
-// with NetBorrowedDelta instead of adding to it (used to fold a bad_debt event,
-// which resets liability cost basis rather than accumulating against it).
-type PositionNetDelta struct {
-	Pool, User, Asset string
-	NetSuppliedDelta  string
-	NetBorrowedDelta  string
-	ZeroBorrowed      bool
-	LedgerNumber      uint32
+// BasisChange is what one batch does to one cost-basis column:
+//
+//	new = old × Factor + Add + AddTokens × rate
+//
+// Factor is the share of the stored cost basis that stays (1 when nothing left
+// the position, 0 after a full exit). Add is underlying that came in. AddTokens
+// is protocol tokens that came in without an underlying amount of their own (a
+// liquidator's fill), valued at the reserve's rate when the batch is written.
+// All three are decimal strings; the result is rounded to a whole number.
+type BasisChange struct {
+	Factor    string
+	Add       string
+	AddTokens string
 }
 
-// PositionAuctionAdjustment values a protocol-token delta (lot/bid amounts from
-// an auction fill) at the reserve's current b_rate/d_rate and applies the
-// resulting underlying-asset amount to the cost-basis columns.
-type PositionAuctionAdjustment struct {
+// PositionBasisUpdate is one batch's change to both cost-basis columns of one
+// (pool, user, asset): Supplied for net_supplied (valued at b_rate), Borrowed
+// for net_borrowed (valued at d_rate).
+type PositionBasisUpdate struct {
 	Pool, User, Asset string
-	LotBTokensDelta   string // protocol-token units, signed
-	BidDTokensDelta   string // protocol-token units, signed
+	Supplied          BasisChange
+	Borrowed          BasisChange
 	LedgerNumber      uint32
 }
 
@@ -101,12 +104,10 @@ type PositionModelInterface interface {
 	// BatchUpsertSnapshots upserts current token holdings. Cost-basis columns are
 	// left at their existing (or default) value.
 	BatchUpsertSnapshots(ctx context.Context, dbTx pgx.Tx, rows []PositionSnapshot) error
-	// BatchApplyNetDeltas accumulates signed cost-basis deltas server-side, resolving
-	// each delta's asset to a reserve_index via blend_reserves.
-	BatchApplyNetDeltas(ctx context.Context, dbTx pgx.Tx, deltas []PositionNetDelta) error
-	// ApplyAuctionAdjustments values protocol-token auction fills at the reserve's
-	// current rates and applies the resulting underlying amounts to cost basis.
-	ApplyAuctionAdjustments(ctx context.Context, dbTx pgx.Tx, adjs []PositionAuctionAdjustment) error
+	// BatchApplyCostBasis applies each update's change to net_supplied and
+	// net_borrowed server-side, resolving the update's asset to a reserve_index
+	// via blend_reserves.
+	BatchApplyCostBasis(ctx context.Context, dbTx pgx.Tx, updates []PositionBasisUpdate) error
 }
 
 // PositionModel implements PositionModelInterface against blend_positions.
@@ -288,199 +289,96 @@ func (m *PositionModel) BatchUpsertSnapshots(ctx context.Context, dbTx pgx.Tx, r
 	return nil
 }
 
-// BatchApplyNetDeltas accumulates signed cost-basis deltas server-side
-// (net_supplied/net_borrowed := existing + delta), resolving each delta's asset
-// to a reserve_index via blend_reserves. Deltas whose asset has no matching
-// blend_reserves row for the pool are silently skipped (0 rows affected).
-//
-// This is UPDATE-only: it mutates existing rows and never inserts. A delta for a
-// (pool, user, reserve) with no row yet is a no-op, so callers must persist the
-// absolute Positions snapshot (BatchUpsertSnapshots) — and the reserves it joins
-// against — before applying deltas in the same transaction. PersistCurrentState
-// enforces this ordering (reserves -> snapshots -> net deltas).
-//
-// ZeroBorrowed, when true, replaces net_borrowed with NetBorrowedDelta instead
-// of adding to it — used to fold a bad_debt event, which resets the borrower's
-// liability cost basis rather than accumulating against it.
-//
-// Each (Pool, User, Asset) key must appear at most once per batch: Postgres's
-// UPDATE ... FROM applies only ONE matching source row per target row, so a
-// duplicate key would silently drop deltas. Duplicates can't be merged here
-// either — ZeroBorrowed makes combination order-dependent, and the batch
-// carries no ordering — so the caller must pre-aggregate (the processor's
-// staged fold does) and duplicates are rejected with an error.
-func (m *PositionModel) BatchApplyNetDeltas(ctx context.Context, dbTx pgx.Tx, deltas []PositionNetDelta) error {
-	if len(deltas) == 0 {
-		return nil
-	}
-
-	start := time.Now()
-
-	pools := make([][]byte, len(deltas))
-	users := make([][]byte, len(deltas))
-	assets := make([][]byte, len(deltas))
-	netSuppliedDeltas := make([]string, len(deltas))
-	netBorrowedDeltas := make([]string, len(deltas))
-	zeroBorrowedFlags := make([]bool, len(deltas))
-	ledgers := make([]int32, len(deltas))
-	seen := make(map[PoolUserKey]map[string]struct{}, len(deltas))
-	for i, d := range deltas {
-		poolBytes, err := addressToBytes(d.Pool)
-		if err != nil {
-			return fmt.Errorf("converting pool address for net-delta apply: %w", err)
-		}
-		userBytes, err := addressToBytes(d.User)
-		if err != nil {
-			return fmt.Errorf("converting user address for net-delta apply: %w", err)
-		}
-		assetBytes, err := addressToBytes(d.Asset)
-		if err != nil {
-			return fmt.Errorf("converting asset address for net-delta apply: %w", err)
-		}
-		groupKey := PoolUserKey{Pool: d.Pool, User: d.User}
-		if _, dup := seen[groupKey][d.Asset]; dup {
-			return fmt.Errorf("duplicate net delta for pool=%s user=%s asset=%s: deltas must be pre-aggregated per key", d.Pool, d.User, d.Asset)
-		}
-		if seen[groupKey] == nil {
-			seen[groupKey] = make(map[string]struct{})
-		}
-		seen[groupKey][d.Asset] = struct{}{}
-		pools[i] = poolBytes
-		users[i] = userBytes
-		assets[i] = assetBytes
-		netSuppliedDeltas[i] = d.NetSuppliedDelta
-		netBorrowedDeltas[i] = d.NetBorrowedDelta
-		zeroBorrowedFlags[i] = d.ZeroBorrowed
-		ledgers[i] = int32(d.LedgerNumber)
-	}
-
-	const applyQuery = `
-		UPDATE blend_positions p SET
-			net_supplied = (p.net_supplied::numeric + u.ns_delta::numeric)::text,
-			net_borrowed = CASE WHEN u.zero_borrowed THEN u.nb_delta
-				ELSE (p.net_borrowed::numeric + u.nb_delta::numeric)::text END,
-			last_modified_ledger = GREATEST(p.last_modified_ledger, u.ledger)
-		FROM UNNEST($1::bytea[], $2::bytea[], $3::bytea[], $4::text[], $5::text[], $6::boolean[], $7::integer[])
-			AS u(pool, usr, asset, ns_delta, nb_delta, zero_borrowed, ledger)
-		JOIN blend_reserves r ON r.pool_contract_id = u.pool AND r.asset_contract_id = u.asset
-		WHERE p.pool_contract_id = u.pool AND p.user_account_id = u.usr AND p.reserve_index = r.reserve_index`
-	if _, err := dbTx.Exec(ctx, applyQuery, pools, users, assets, netSuppliedDeltas, netBorrowedDeltas, zeroBorrowedFlags, ledgers); err != nil {
-		m.Metrics.QueryErrors.WithLabelValues("BatchApplyNetDeltas", positionsTable, utils.GetDBErrorType(err)).Inc()
-		return fmt.Errorf("applying blend position net deltas: %w", err)
-	}
-
-	duration := time.Since(start).Seconds()
-	m.Metrics.QueryDuration.WithLabelValues("BatchApplyNetDeltas", positionsTable).Observe(duration)
-	m.Metrics.QueriesTotal.WithLabelValues("BatchApplyNetDeltas", positionsTable).Inc()
-	m.Metrics.BatchSize.WithLabelValues("BatchApplyNetDeltas", positionsTable).Observe(float64(len(deltas)))
-	return nil
-}
-
-// applyAuctionAdjustmentsSQL divides by rateScalar to convert protocol-token
-// amounts (lot/bid, scaled by b_rate/d_rate) to underlying-asset amounts.
-//
-// The conversion is truncated toward zero (trunc), matching the contract's
-// fixed_mul_floor, which floors the magnitude of a positive token amount. Because
-// lot_b/bid_d are signed (the liquidated user's deltas are negative, the filler's
-// positive), trunc — not floor — reproduces "floor the magnitude, keep the sign":
-// trunc(-x.y) == -floor(x.y). This keeps cost basis in the same floored-integer
-// form as BatchApplyNetDeltas instead of accruing a fractional tail.
-//
-// The UNNEST rows are pre-aggregated per (pool, user, asset): Postgres's
-// UPDATE ... FROM applies only ONE matching source row per target row, so two
-// fills against the same position in one batch would otherwise silently drop
-// an adjustment. Auction deltas are purely additive, so summing is exact.
-//
-// Conversion happens after the GROUP BY, so a folded batch is floored once on
-// the summed delta rather than per fill. Flooring doesn't distribute over
-// addition, so n fills against one position overstate magnitude by at most
-// n-1 stroops (at b_rate 1.1, two fills of 5 give trunc(11.0) = 11, not
-// trunc(5.5) * 2 = 10). That is strictly smaller than the end-of-window rate
-// approximation quantified on ApplyAuctionAdjustments below, and affects the
-// same display-only cost-basis fields, so the cheaper single trunc is kept
-// deliberately. Moving trunc inside the subquery would restore per-fill
-// flooring if that ever matters.
-var applyAuctionAdjustmentsSQL = fmt.Sprintf(`
+// applyCostBasisSQL divides by rateScalar to convert protocol tokens (scaled by
+// b_rate/d_rate) to underlying. The whole expression is rounded to the nearest
+// whole number, so the stored cost basis stays a whole number of the asset's
+// smallest unit and repeated updates do not drift in one direction.
+var applyCostBasisSQL = fmt.Sprintf(`
 	UPDATE blend_positions p SET
-		net_supplied = (p.net_supplied::numeric + trunc(u.lot_b * r.b_rate::numeric / %[1]s))::text,
-		net_borrowed = (p.net_borrowed::numeric + trunc(u.bid_d * r.d_rate::numeric / %[1]s))::text,
+		net_supplied = round(p.net_supplied::numeric * u.s_factor::numeric + u.s_add::numeric
+			+ u.s_tokens::numeric * r.b_rate::numeric / %[1]s)::text,
+		net_borrowed = round(p.net_borrowed::numeric * u.b_factor::numeric + u.b_add::numeric
+			+ u.b_tokens::numeric * r.d_rate::numeric / %[1]s)::text,
 		last_modified_ledger = GREATEST(p.last_modified_ledger, u.ledger)
-	FROM (
-		SELECT raw.pool, raw.usr, raw.asset,
-			SUM(raw.lot_b::numeric) AS lot_b, SUM(raw.bid_d::numeric) AS bid_d,
-			MAX(raw.ledger) AS ledger
-		FROM UNNEST($1::bytea[], $2::bytea[], $3::bytea[], $4::text[], $5::text[], $6::integer[])
-			AS raw(pool, usr, asset, lot_b, bid_d, ledger)
-		GROUP BY raw.pool, raw.usr, raw.asset
-	) u
+	FROM UNNEST($1::bytea[], $2::bytea[], $3::bytea[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::integer[])
+		AS u(pool, usr, asset, s_factor, s_add, s_tokens, b_factor, b_add, b_tokens, ledger)
 	JOIN blend_reserves r ON r.pool_contract_id = u.pool AND r.asset_contract_id = u.asset
 	WHERE p.pool_contract_id = u.pool AND p.user_account_id = u.usr AND p.reserve_index = r.reserve_index`,
 	rateScalar,
 )
 
-// ApplyAuctionAdjustments values protocol-token auction fills (lot/bid amounts)
-// at the reserve's current b_rate/d_rate and applies the resulting underlying
-// amount to cost basis. Adjustments whose asset has no matching blend_reserves
-// row for the pool are silently skipped (0 rows affected). Multiple
-// adjustments for the same (pool, user, asset) in one batch are summed
-// server-side before applying.
+// BatchApplyCostBasis applies each update's BasisChange to net_supplied and
+// net_borrowed (new = old × Factor + Add + AddTokens × rate), resolving the
+// update's asset to a reserve_index via blend_reserves. Updates whose asset has
+// no matching blend_reserves row for the pool are silently skipped (0 rows
+// affected).
 //
-// Like BatchApplyNetDeltas this is UPDATE-only: the position snapshot (and its
-// reserve) must already exist for the adjustment to land. PersistCurrentState
-// runs it after BatchUpsertSnapshots for that reason.
+// This is UPDATE-only: it mutates existing rows and never inserts. An update
+// for a (pool, user, reserve) with no row yet is a no-op, so callers must
+// persist the Positions snapshot (BatchUpsertSnapshots) and the reserves it
+// joins against before this in the same transaction. PersistCurrentState
+// enforces this ordering (reserves -> snapshots -> cost basis).
 //
-// The rates are the ones blend_reserves holds when this runs, i.e. the rates as
-// of the end of the batch's window. A window spanning several ledgers therefore
-// values all of its accumulated lot_b/bid_d deltas at end-of-window rates rather
-// than at each fill's own rates. The divergence from per-ledger ingestion is
-// bounded by the interest accruing between a fill and window close — relative
-// error at most borrow APR × (window duration / year), ~1e-5 for the default
-// 100-ledger (~8 min) window at 50% APR. It affects only the
-// interestEarned/interestPaid cost-basis display fields and applies once, to
-// windowed migration: live ingestion runs window=1, where the rates read here
-// are the fill's own.
-func (m *PositionModel) ApplyAuctionAdjustments(ctx context.Context, dbTx pgx.Tx, adjs []PositionAuctionAdjustment) error {
-	if len(adjs) == 0 {
+// AddTokens is valued at the rate blend_reserves holds when this runs, i.e. the
+// rate as of the end of the batch. A batch that spans several ledgers values a
+// fill at the end-of-batch rate rather than the fill's own. The difference is
+// bounded by the interest accruing in between: relative error at most borrow
+// APR × (batch duration / year). Live ingestion writes every ledger, where the
+// rate read here is the fill's own.
+//
+// Each (Pool, User, Asset) key must appear at most once per batch: Postgres's
+// UPDATE ... FROM applies only ONE matching source row per target row, so a
+// duplicate key would silently drop a change. Changes do not commute, and the
+// batch carries no ordering, so the caller must combine them per key (the
+// processor does) and duplicates are rejected with an error.
+func (m *PositionModel) BatchApplyCostBasis(ctx context.Context, dbTx pgx.Tx, updates []PositionBasisUpdate) error {
+	if len(updates) == 0 {
 		return nil
 	}
 
 	start := time.Now()
 
-	pools := make([][]byte, len(adjs))
-	users := make([][]byte, len(adjs))
-	assets := make([][]byte, len(adjs))
-	lotBTokensDeltas := make([]string, len(adjs))
-	bidDTokensDeltas := make([]string, len(adjs))
-	ledgers := make([]int32, len(adjs))
-	for i, a := range adjs {
-		poolBytes, err := addressToBytes(a.Pool)
+	n := len(updates)
+	pools, users, assets := make([][]byte, n), make([][]byte, n), make([][]byte, n)
+	sFactors, sAdds, sTokens := make([]string, n), make([]string, n), make([]string, n)
+	bFactors, bAdds, bTokens := make([]string, n), make([]string, n), make([]string, n)
+	ledgers := make([]int32, n)
+	seen := make(map[PoolUserKey]map[string]struct{}, n)
+	for i, u := range updates {
+		poolBytes, err := addressToBytes(u.Pool)
 		if err != nil {
-			return fmt.Errorf("converting pool address for auction adjustment: %w", err)
+			return fmt.Errorf("converting pool address for cost-basis update: %w", err)
 		}
-		userBytes, err := addressToBytes(a.User)
+		userBytes, err := addressToBytes(u.User)
 		if err != nil {
-			return fmt.Errorf("converting user address for auction adjustment: %w", err)
+			return fmt.Errorf("converting user address for cost-basis update: %w", err)
 		}
-		assetBytes, err := addressToBytes(a.Asset)
+		assetBytes, err := addressToBytes(u.Asset)
 		if err != nil {
-			return fmt.Errorf("converting asset address for auction adjustment: %w", err)
+			return fmt.Errorf("converting asset address for cost-basis update: %w", err)
 		}
-		pools[i] = poolBytes
-		users[i] = userBytes
-		assets[i] = assetBytes
-		lotBTokensDeltas[i] = a.LotBTokensDelta
-		bidDTokensDeltas[i] = a.BidDTokensDelta
-		ledgers[i] = int32(a.LedgerNumber)
+		groupKey := PoolUserKey{Pool: u.Pool, User: u.User}
+		if _, dup := seen[groupKey][u.Asset]; dup {
+			return fmt.Errorf("duplicate cost-basis update for pool=%s user=%s asset=%s: updates must be combined per key", u.Pool, u.User, u.Asset)
+		}
+		if seen[groupKey] == nil {
+			seen[groupKey] = make(map[string]struct{})
+		}
+		seen[groupKey][u.Asset] = struct{}{}
+		pools[i], users[i], assets[i] = poolBytes, userBytes, assetBytes
+		sFactors[i], sAdds[i], sTokens[i] = u.Supplied.Factor, u.Supplied.Add, u.Supplied.AddTokens
+		bFactors[i], bAdds[i], bTokens[i] = u.Borrowed.Factor, u.Borrowed.Add, u.Borrowed.AddTokens
+		ledgers[i] = int32(u.LedgerNumber)
 	}
 
-	if _, err := dbTx.Exec(ctx, applyAuctionAdjustmentsSQL, pools, users, assets, lotBTokensDeltas, bidDTokensDeltas, ledgers); err != nil {
-		m.Metrics.QueryErrors.WithLabelValues("ApplyAuctionAdjustments", positionsTable, utils.GetDBErrorType(err)).Inc()
-		return fmt.Errorf("applying blend position auction adjustments: %w", err)
+	if _, err := dbTx.Exec(ctx, applyCostBasisSQL, pools, users, assets, sFactors, sAdds, sTokens, bFactors, bAdds, bTokens, ledgers); err != nil {
+		m.Metrics.QueryErrors.WithLabelValues("BatchApplyCostBasis", positionsTable, utils.GetDBErrorType(err)).Inc()
+		return fmt.Errorf("applying blend position cost basis: %w", err)
 	}
 
 	duration := time.Since(start).Seconds()
-	m.Metrics.QueryDuration.WithLabelValues("ApplyAuctionAdjustments", positionsTable).Observe(duration)
-	m.Metrics.QueriesTotal.WithLabelValues("ApplyAuctionAdjustments", positionsTable).Inc()
-	m.Metrics.BatchSize.WithLabelValues("ApplyAuctionAdjustments", positionsTable).Observe(float64(len(adjs)))
+	m.Metrics.QueryDuration.WithLabelValues("BatchApplyCostBasis", positionsTable).Observe(duration)
+	m.Metrics.QueriesTotal.WithLabelValues("BatchApplyCostBasis", positionsTable).Inc()
+	m.Metrics.BatchSize.WithLabelValues("BatchApplyCostBasis", positionsTable).Observe(float64(n))
 	return nil
 }

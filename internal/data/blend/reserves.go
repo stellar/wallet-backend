@@ -119,6 +119,17 @@ type ReserveModelInterface interface {
 	// keyed by (pool_contract_id, asset_contract_id) — the config-side mirror
 	// of BatchUpdateData with the same skip-on-missing and unique-key rules.
 	BatchUpdateConfig(ctx context.Context, dbTx pgx.Tx, rows []ReserveConfigUpdate) error
+	// GetAssetIndexes returns the (pool, asset, reserve_index) of every reserve
+	// of the given pools, read inside dbTx so reserves written earlier in the
+	// same transaction are included.
+	GetAssetIndexes(ctx context.Context, dbTx pgx.Tx, poolIDs []string) ([]ReserveAssetIndex, error)
+}
+
+// ReserveAssetIndex ties a reserve's asset to its index within a pool. Position
+// balances are keyed by the index and cost-basis deltas by the asset.
+type ReserveAssetIndex struct {
+	Pool, Asset  string
+	ReserveIndex int32
 }
 
 // ReserveModel implements ReserveModelInterface against blend_reserves.
@@ -128,6 +139,49 @@ type ReserveModel struct {
 }
 
 var _ ReserveModelInterface = (*ReserveModel)(nil)
+
+// GetAssetIndexes returns the asset and index of every reserve of the given
+// pools. See ReserveModelInterface.
+func (m *ReserveModel) GetAssetIndexes(ctx context.Context, dbTx pgx.Tx, poolIDs []string) ([]ReserveAssetIndex, error) {
+	if len(poolIDs) == 0 {
+		return nil, nil
+	}
+	pools, err := addressesToBytes(poolIDs)
+	if err != nil {
+		return nil, fmt.Errorf("converting pool addresses for reserve index lookup: %w", err)
+	}
+
+	start := time.Now()
+	const query = `
+		SELECT pool_contract_id, asset_contract_id, reserve_index
+		FROM blend_reserves
+		WHERE pool_contract_id = ANY($1::bytea[])`
+	rows, err := dbTx.Query(ctx, query, pools)
+	if err != nil {
+		m.Metrics.QueryErrors.WithLabelValues("GetAssetIndexes", reservesTable, utils.GetDBErrorType(err)).Inc()
+		return nil, fmt.Errorf("querying blend reserve indexes: %w", err)
+	}
+	defer rows.Close()
+
+	var result []ReserveAssetIndex
+	for rows.Next() {
+		var pool, asset types.AddressBytea
+		var index int32
+		if err := rows.Scan(&pool, &asset, &index); err != nil {
+			m.Metrics.QueryErrors.WithLabelValues("GetAssetIndexes", reservesTable, utils.GetDBErrorType(err)).Inc()
+			return nil, fmt.Errorf("scanning blend reserve index: %w", err)
+		}
+		result = append(result, ReserveAssetIndex{Pool: string(pool), Asset: string(asset), ReserveIndex: index})
+	}
+	if err := rows.Err(); err != nil {
+		m.Metrics.QueryErrors.WithLabelValues("GetAssetIndexes", reservesTable, utils.GetDBErrorType(err)).Inc()
+		return nil, fmt.Errorf("iterating blend reserve indexes: %w", err)
+	}
+
+	m.Metrics.QueryDuration.WithLabelValues("GetAssetIndexes", reservesTable).Observe(time.Since(start).Seconds())
+	m.Metrics.QueriesTotal.WithLabelValues("GetAssetIndexes", reservesTable).Inc()
+	return result, nil
+}
 
 // BatchUpsert inserts or fully replaces blend_reserves rows. See ReserveModelInterface.
 func (m *ReserveModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, rows []Reserve) error {

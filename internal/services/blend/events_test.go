@@ -98,7 +98,7 @@ func TestParseEvent_Supply(t *testing.T) {
 	assert.Equal(t, map[string]any{"bTokens": "950"}, row.Extra)
 
 	require.Len(t, got.NetDeltas, 1)
-	assert.Equal(t, NetDeltaFold{User: fromAddr, Asset: assetAddr, NetSuppliedDelta: "1000", NetBorrowedDelta: "0"}, got.NetDeltas[0])
+	assert.Equal(t, NetDeltaFold{User: fromAddr, Asset: assetAddr, NetSuppliedDelta: "1000", NetBorrowedDelta: "0", BTokensDelta: "950"}, got.NetDeltas[0])
 	assert.Empty(t, got.AuctionAdjs)
 }
 
@@ -150,6 +150,7 @@ func TestParseEvent_WithdrawCollateral(t *testing.T) {
 
 	require.Len(t, got.NetDeltas, 1)
 	assert.Equal(t, "-300", got.NetDeltas[0].NetSuppliedDelta)
+	assert.Equal(t, "-290", got.NetDeltas[0].BTokensDelta)
 }
 
 func TestParseEvent_Borrow(t *testing.T) {
@@ -175,7 +176,7 @@ func TestParseEvent_Borrow(t *testing.T) {
 	assert.Equal(t, map[string]any{"dTokens": "2950"}, row.Extra)
 
 	require.Len(t, got.NetDeltas, 1)
-	assert.Equal(t, NetDeltaFold{User: fromAddr, Asset: assetAddr, NetBorrowedDelta: "3000", NetSuppliedDelta: "0"}, got.NetDeltas[0])
+	assert.Equal(t, NetDeltaFold{User: fromAddr, Asset: assetAddr, NetBorrowedDelta: "3000", NetSuppliedDelta: "0", DTokensDelta: "2950"}, got.NetDeltas[0])
 }
 
 func TestParseEvent_Repay(t *testing.T) {
@@ -200,6 +201,7 @@ func TestParseEvent_Repay(t *testing.T) {
 
 	require.Len(t, got.NetDeltas, 1)
 	assert.Equal(t, "-1200", got.NetDeltas[0].NetBorrowedDelta)
+	assert.Equal(t, "-1150", got.NetDeltas[0].DTokensDelta)
 }
 
 func TestParseEvent_FlashLoan(t *testing.T) {
@@ -230,7 +232,7 @@ func TestParseEvent_FlashLoan(t *testing.T) {
 	assert.Equal(t, map[string]any{"contract": borrowerContract, "dTokens": "4900"}, row.Extra)
 
 	require.Len(t, got.NetDeltas, 1)
-	assert.Equal(t, NetDeltaFold{User: fromAddr, Asset: assetAddr, NetBorrowedDelta: "5000", NetSuppliedDelta: "0"}, got.NetDeltas[0])
+	assert.Equal(t, NetDeltaFold{User: fromAddr, Asset: assetAddr, NetBorrowedDelta: "5000", NetSuppliedDelta: "0", DTokensDelta: "4900"}, got.NetDeltas[0])
 }
 
 func TestParseEvent_BadDebt(t *testing.T) {
@@ -258,7 +260,7 @@ func TestParseEvent_BadDebt(t *testing.T) {
 
 	require.Len(t, got.NetDeltas, 1)
 	assert.Equal(t, NetDeltaFold{
-		User: userAddr, Asset: assetAddr, ZeroBorrowed: true, NetBorrowedDelta: "0", NetSuppliedDelta: "0",
+		User: userAddr, Asset: assetAddr, ZeroBorrowed: true, NetBorrowedDelta: "0", NetSuppliedDelta: "0", DTokensDelta: "-400",
 	}, got.NetDeltas[0])
 }
 
@@ -443,6 +445,7 @@ func TestParseEvent_WithdrawDisambiguation(t *testing.T) {
 
 		require.Len(t, got.NetDeltas, 1)
 		assert.Equal(t, "-700", got.NetDeltas[0].NetSuppliedDelta)
+		assert.Equal(t, "-650", got.NetDeltas[0].BTokensDelta)
 	})
 
 	t.Run("interprets as a backstop withdraw when topic[1] is a tracked Blend contract", func(t *testing.T) {
