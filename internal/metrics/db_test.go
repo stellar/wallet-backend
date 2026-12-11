@@ -87,6 +87,28 @@ func TestDBMetrics_BatchSize_Buckets(t *testing.T) {
 	}
 }
 
+// TestDBMetrics_QueryDuration_Buckets pins the boundaries: dashboards and
+// alerts read quantiles off them, so a change must be deliberate.
+func TestDBMetrics_QueryDuration_Buckets(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := newDBMetrics(reg)
+	m.QueryDuration.WithLabelValues("select", "accounts").Observe(0.0002)
+
+	want := []float64{0.0001, 0.0003, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8}
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	var got []float64
+	for _, f := range families {
+		if f.GetName() != "wallet_db_query_duration_seconds" {
+			continue
+		}
+		for _, b := range f.GetMetric()[0].GetHistogram().GetBucket() {
+			got = append(got, b.GetUpperBound())
+		}
+	}
+	assert.Equal(t, want, got)
+}
+
 func TestDBMetrics_GoldenExposition(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m := newDBMetrics(reg)
