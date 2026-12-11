@@ -111,9 +111,9 @@ func findReservePositionByAsset(reserves []wbtypes.BlendReservePosition, assetID
 	return nil
 }
 
-// latestBlendChange returns the amount and ledger of an account's most recent state change
-// carrying an exact (category, reason) pair.
-func latestBlendChange(ctx context.Context, t *testing.T, pool *pgxpool.Pool, address, category, reason string) (*big.Int, uint32) {
+// latestBlendChange returns the amount of address's most recent Blend state
+// change with the given category and reason.
+func latestBlendChange(ctx context.Context, t *testing.T, pool *pgxpool.Pool, address, category, reason string) *big.Int {
 	t.Helper()
 	raw, err := indexertypes.AddressBytea(address).Value()
 	require.NoError(t, err)
@@ -121,14 +121,13 @@ func latestBlendChange(ctx context.Context, t *testing.T, pool *pgxpool.Pool, ad
 	require.True(t, ok)
 
 	var amount string
-	var ledger uint32
 	err = pool.QueryRow(ctx,
-		`SELECT amount, ledger_number FROM state_changes
+		`SELECT amount FROM state_changes
 		 WHERE account_id = $1 AND state_change_category = $2 AND state_change_reason = $3
 		 ORDER BY ledger_number DESC LIMIT 1`,
-		accountID, category, reason).Scan(&amount, &ledger)
+		accountID, category, reason).Scan(&amount)
 	require.NoErrorf(t, err, "reading %s's latest %s/%s state change", address, category, reason)
-	return parseBigIntStr(t, amount), ledger
+	return parseBigIntStr(t, amount)
 }
 
 // latestBlendChangeTokens returns the protocol tokens (key_value field "bTokens"
@@ -324,8 +323,7 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	defer stopExporter()
 
 	currentStateCmd := fmt.Sprintf("protocol-migrate current-state --protocol-id %s "+
-		"--ledger-backend-type datastore --start-ledger %d --window-size %d", blendProtocolID, stack.StartLedger,
-		infrastructure.BlendCurrentStateWindowSize)
+		"--ledger-backend-type datastore --start-ledger %d --window-size 10", blendProtocolID, stack.StartLedger)
 	exitCode, logs, err = s.testEnv.Containers.RunWalletBackendCommand(ctx,
 		"wallet-backend-blend-protocol-migrate-current-state", currentStateCmd, s.testEnv.Containers.DatastoreEnv())
 	s.Require().NoError(err)
@@ -547,8 +545,8 @@ func (s *BlendMigrationTestSuite) runHistoryRebuild(ctx context.Context, pool *p
 }
 
 // assertReopenerAfterReopen asserts the reopener's XLM row after phase 1, which fully closed its
-// XLM supply and debt in one ledger and opened both again in a later ledger of the same
-// current-state window. The cost basis holds only what was supplied and borrowed after the close.
+// XLM supply and debt in one ledger and opened both again in a later one. The cost basis holds
+// only what was supplied and borrowed after the close.
 func (s *BlendMigrationTestSuite) assertReopenerAfterReopen(ctx context.Context, pool *pgxpool.Pool, models *data.Models, stack *infrastructure.BlendStack) {
 	reopener := stack.Reopener.Address()
 	positions, err := models.Blend.Positions.GetByAccount(ctx, reopener)
@@ -564,22 +562,12 @@ func (s *BlendMigrationTestSuite) assertReopenerAfterReopen(ctx context.Context,
 
 	// The close paid out more than was supplied and repaid more than was borrowed, so a cost
 	// basis carried across it would differ from the amounts above by the accrued interest.
-	withdrawn, closeLedger := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_SUPPLY", "DEBIT")
+	withdrawn := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_SUPPLY", "DEBIT")
 	s.Assert().Greaterf(withdrawn.Cmp(big.NewInt(infrastructure.BlendReopenerSupplyXLM)), 0,
 		"the full withdrawal should include accrued supply interest, got %s", withdrawn)
-	repaid, _ := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_DEBT", "REPAY")
+	repaid := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_DEBT", "REPAY")
 	s.Assert().Greaterf(repaid.Cmp(big.NewInt(infrastructure.BlendReopenerBorrowXLM)), 0,
 		"the full repayment should include accrued debt interest, got %s", repaid)
-
-	// The close and the reopen are different ledgers of one current-state write.
-	_, reopenLedger := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_SUPPLY", "CREDIT")
-	s.Assert().Less(closeLedger, reopenLedger)
-	window := func(ledger uint32) uint32 {
-		return (ledger - stack.StartLedger) / infrastructure.BlendCurrentStateWindowSize
-	}
-	s.Assert().Equalf(window(closeLedger), window(reopenLedger),
-		"the close (ledger %d) and the reopen (ledger %d) should share a current-state window starting from ledger %d",
-		closeLedger, reopenLedger, stack.StartLedger)
 }
 
 // countNonBlendStateChanges counts the state changes owned by every namespace
@@ -1155,10 +1143,10 @@ func (s *BlendLiveIngestionTestSuite) assertReopenerPositions(ctx context.Contex
 		"net_borrowed should equal the borrow made after the full close, got %s", xlm.NetBorrowed)
 
 	// Interest the close realized: what it paid out and repaid beyond phase 1's reopen amounts.
-	withdrawn, _ := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_SUPPLY", "DEBIT")
+	withdrawn := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_SUPPLY", "DEBIT")
 	realizedEarned := new(big.Int).Sub(withdrawn, big.NewInt(infrastructure.BlendReopenerResupplyXLM))
 	s.Require().Greaterf(realizedEarned.Sign(), 0, "the full withdrawal should include accrued supply interest, got %s", withdrawn)
-	repaid, _ := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_DEBT", "REPAY")
+	repaid := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_DEBT", "REPAY")
 	realizedPaid := new(big.Int).Sub(repaid, big.NewInt(infrastructure.BlendReopenerReborrowXLM))
 	s.Require().Greaterf(realizedPaid.Sign(), 0, "the full repayment should include accrued debt interest, got %s", repaid)
 

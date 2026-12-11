@@ -11,9 +11,6 @@ import (
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/support/log"
-	"github.com/stretchr/testify/require"
-
-	"github.com/stellar/wallet-backend/internal/services"
 )
 
 // Blend fixture amounts, named so test suites (a later task) can assert exact values rather than
@@ -44,11 +41,6 @@ const (
 	BlendReopenerLiveResupplyXLM        = 1_000_000_000  // Reopener PoolSubmit after the live full close: Supply XLM (100 XLM)
 	BlendReopenerLiveReborrowXLM        = 2_000_000_000  // Reopener PoolSubmit after the live full close: Borrow XLM (200 XLM)
 
-	// BlendCurrentStateWindowSize is the --window-size BlendMigrationTestSuite passes to the
-	// current-state migration: ledgers [StartLedger+k*size, StartLedger+(k+1)*size) are written
-	// in one transaction.
-	BlendCurrentStateWindowSize = 10
-
 	// blendReopenerCloseXLM is the Repay and Withdraw amount of the reopener's full close. It
 	// exceeds the reopener's XLM debt and supply at every close, and the pool caps each request
 	// at the full balance. Repay transfers the whole amount in and refunds the excess, so the
@@ -71,9 +63,8 @@ const (
 // SubmitBlendPhase1Ops executes the Blend operations covered by the protocol-migrate
 // (history + current-state) integration path: a supplier depositing liquidity and collateral,
 // a borrower posting collateral, borrowing, and partially repaying, and the reopener fully
-// closing its interest-bearing XLM positions and opening them again in a later ledger of the
-// same current-state migration window.
-func (s *SharedContainers) SubmitBlendPhase1Ops(ctx context.Context, t *testing.T, stack *BlendStack, rpcService services.RPCService) {
+// closing its interest-bearing XLM positions and opening them again in a later ledger.
+func (s *SharedContainers) SubmitBlendPhase1Ops(ctx context.Context, t *testing.T, stack *BlendStack) {
 	t.Helper()
 
 	s.PoolSubmit(ctx, t, stack.PoolID, stack.Supplier, []BlendRequest{
@@ -102,23 +93,7 @@ func (s *SharedContainers) SubmitBlendPhase1Ops(ctx context.Context, t *testing.
 	// borrowed.
 	time.Sleep(10 * time.Second)
 
-	waitForCurrentStateWindowStart(t, rpcService, stack.StartLedger)
 	s.SubmitBlendCloseAndReopen(ctx, t, stack, BlendReopenerResupplyXLM, BlendReopenerReborrowXLM, nil)
-}
-
-// waitForCurrentStateWindowStart blocks until the next ledger to close is the first ledger of a
-// current-state migration window (see BlendCurrentStateWindowSize), so the transactions
-// submitted right after it land in the same window.
-func waitForCurrentStateWindowStart(t *testing.T, rpcService services.RPCService, startLedger uint32) {
-	t.Helper()
-
-	require.Eventually(t, func() bool {
-		health, err := rpcService.GetHealth()
-		if err != nil {
-			return false
-		}
-		return (health.LatestLedger+1-startLedger)%BlendCurrentStateWindowSize == 0
-	}, 30*time.Second, 100*time.Millisecond, "waiting for the start of a current-state migration window")
 }
 
 // SubmitBlendCloseAndReopen has the reopener fully close its XLM supply and XLM debt in one

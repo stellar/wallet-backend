@@ -101,7 +101,7 @@ func TestIntegrationTests(t *testing.T) {
 	// ingestion, migrate (current-state + history) via the datastore, then run
 	// phase-2 ops under live ingestion and assert over GraphQL.
 	blendStack := testEnv.Containers.SetupBlendStack(ctx, t, testEnv.RPCService)
-	testEnv.Containers.SubmitBlendPhase1Ops(ctx, t, blendStack, testEnv.RPCService)
+	testEnv.Containers.SubmitBlendPhase1Ops(ctx, t, blendStack)
 
 	log.Ctx(ctx).Info("Waiting for ingest service to process Blend phase-1 transactions...")
 	require.NoError(t, testEnv.Containers.WaitForIngestCatchup(ctx), "ingest did not catch up after Blend phase-1 transactions")
