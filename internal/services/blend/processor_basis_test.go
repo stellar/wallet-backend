@@ -116,6 +116,25 @@ func TestCostBasisFold(t *testing.T) {
 			))),
 		)
 	}
+	// badDebtAuctionFill is a partly filled bad-debt auction against user, which
+	// plays the backstop: the filler takes over bid dTokens of asset.
+	badDebtAuctionFill := func(bid int64) xdr.ContractEvent {
+		return contractEvent(t, poolAddr,
+			[]xdr.ScVal{symScVal("fill_auction"), u32ScVal(1), accountAddrScVal(t, user)},
+			vecScVal(accountAddrScVal(t, other), i128ScVal(50), mapValScVal(mapScVal(
+				symEntry("bid", mapValScVal(mapScVal(addrMapEntry(t, asset, i128ScVal(bid))))),
+				symEntry("block", u32ScVal(1)),
+				symEntry("lot", mapValScVal(mapScVal(addrMapEntry(t, otherAsset, i128ScVal(1))))),
+			))),
+		)
+	}
+	// defaultedDebt names no account: it writes off what the backstop still owes.
+	defaultedDebt := func(dTokens int64) xdr.ContractEvent {
+		return contractEvent(t, poolAddr,
+			[]xdr.ScVal{symScVal("defaulted_debt"), contractAddrScVal(t, asset)},
+			i128ScVal(dTokens),
+		)
+	}
 	liquidated := func(lot, bid int64) xdr.ContractEvent { return fill(user, other, lot, bid) }
 	liquidator := func(lot, bid int64) xdr.ContractEvent { return fill(other, user, lot, bid) }
 	// held is the user's reserve-0 balance at the end of a ledger, in tokens.
@@ -307,6 +326,17 @@ func TestCostBasisFold(t *testing.T) {
 				{events: evs(badDebt(390*m), supplyCollateral(90*m, 90*m), borrow(25*m, 24*m)), entry: held(0, 90*m, 24*m)},
 			},
 			want: basis{supplied: 90 * m, borrowed: 25 * m},
+		},
+		{
+			// The backstop takes on bad debt with no event that names it, so its
+			// cost basis is 0. A fill takes its share of that 0, and the default
+			// then leaves a debt of 0 with a cost basis of 0.
+			name: "backstop debt defaulted after a partial bad-debt auction fill",
+			ledgers: []basisLedger{
+				{events: evs(badDebtAuctionFill(40 * m)), entry: held(0, 0, 60*m)},
+				{events: evs(defaultedDebt(60 * m)), entry: held(0, 0, 0)},
+			},
+			want: basis{},
 		},
 		{
 			name:   "entry removed and created again clears both sides",
