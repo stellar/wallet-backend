@@ -80,11 +80,6 @@ func (m *LiquidityPoolModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, upser
 			ledgerNumbers[i] = int64(lp.LedgerNumber)
 		}
 
-		// The WHERE clause compares only the tracked values, so the update fires
-		// only when one of them differs and last_modified_ledger records the last
-		// ledger that changed one. Re-observing a pool with identical reserves writes
-		// no new tuple version, no dead tuple and no index
-		// churn; PostgreSQL still locks the row.
 		const upsertQuery = `
 			INSERT INTO liquidity_pools (
 				pool_id, asset_a, amount_a, asset_b, amount_b, last_modified_ledger
@@ -95,10 +90,7 @@ func (m *LiquidityPoolModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, upser
 				amount_a = EXCLUDED.amount_a,
 				asset_b = EXCLUDED.asset_b,
 				amount_b = EXCLUDED.amount_b,
-				last_modified_ledger = EXCLUDED.last_modified_ledger
-			WHERE (liquidity_pools.asset_a, liquidity_pools.amount_a, liquidity_pools.asset_b, liquidity_pools.amount_b)
-			      IS DISTINCT FROM
-			      (EXCLUDED.asset_a, EXCLUDED.amount_a, EXCLUDED.asset_b, EXCLUDED.amount_b)`
+				last_modified_ledger = EXCLUDED.last_modified_ledger`
 
 		if _, err := dbTx.Exec(ctx, upsertQuery, poolIDs, assetsA, amountsA, assetsB, amountsB, ledgerNumbers); err != nil {
 			m.Metrics.QueryDuration.WithLabelValues("BatchUpsert", "liquidity_pools").Observe(time.Since(start).Seconds())

@@ -168,11 +168,6 @@ func (m *SACBalanceModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, upserts 
 			ledgerNumbers[i] = int32(row.bal.LedgerNumber)
 		}
 
-		// The WHERE clause compares only the tracked values, so the update fires
-		// only when one of them differs and last_modified_ledger records the last
-		// ledger that changed one. Re-observing a balance with identical values writes
-		// no new tuple version, no dead tuple and no index
-		// churn; PostgreSQL still locks the row.
 		const upsertQuery = `
 			INSERT INTO sac_balances (
 				account_id, contract_id, balance, is_authorized, is_clawback_enabled, last_modified_ledger
@@ -185,10 +180,7 @@ func (m *SACBalanceModel) BatchUpsert(ctx context.Context, dbTx pgx.Tx, upserts 
 				balance = EXCLUDED.balance,
 				is_authorized = EXCLUDED.is_authorized,
 				is_clawback_enabled = EXCLUDED.is_clawback_enabled,
-				last_modified_ledger = EXCLUDED.last_modified_ledger
-			WHERE (sac_balances.balance, sac_balances.is_authorized, sac_balances.is_clawback_enabled)
-			      IS DISTINCT FROM
-			      (EXCLUDED.balance, EXCLUDED.is_authorized, EXCLUDED.is_clawback_enabled)`
+				last_modified_ledger = EXCLUDED.last_modified_ledger`
 
 		if _, err := dbTx.Exec(ctx, upsertQuery, accountIDs, contractIDs, balances, isAuthorized, isClawbackEnabled, ledgerNumbers, string(types.ContractTypeSAC)); err != nil {
 			m.Metrics.QueryDuration.WithLabelValues("BatchUpsert", "sac_balances").Observe(time.Since(start).Seconds())
