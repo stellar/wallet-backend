@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stellar/go-stellar-sdk/network"
 	"github.com/stretchr/testify/assert"
@@ -24,7 +23,7 @@ const testprotoHistory = "testproto-history"
 
 // newHistoryBoundaryService returns a live ingest service with one testProtocolProcessor
 // ("testproto") on a fresh database whose latest ledger is 99 and oldest ledger 10.
-func newHistoryBoundaryService(t *testing.T) (context.Context, *ingestService, *data.Models, *pgxpool.Pool, *testProtocolProcessor) {
+func newHistoryBoundaryService(t *testing.T) (context.Context, *ingestService, *data.Models, *testProtocolProcessor) {
 	t.Helper()
 	ctx := context.Background()
 	dbt := dbtest.Open(t)
@@ -56,7 +55,7 @@ func newHistoryBoundaryService(t *testing.T) (context.Context, *ingestService, *
 	require.NoError(t, err)
 	setupDBCursors(t, ctx, pool, 99, 10)
 	require.NoError(t, svc.snapshotProtocolCursors(ctx))
-	return ctx, svc, models, pool, processor
+	return ctx, svc, models, processor
 }
 
 // historyWritten returns the last ledger whose history testProtocolProcessor wrote, or 0.
@@ -74,7 +73,7 @@ func persistOneLedger(t *testing.T, ctx context.Context, svc *ingestService, pro
 }
 
 func Test_syncProtocolHistoryBoundaries_NoRowLeavesHistoryOff(t *testing.T) {
-	ctx, svc, models, _, processor := newHistoryBoundaryService(t)
+	ctx, svc, models, processor := newHistoryBoundaryService(t)
 
 	require.NoError(t, svc.syncProtocolHistoryBoundaries(ctx, 100))
 	assert.Zero(t, svc.protocolCursors.historyBoundary["testproto"])
@@ -87,7 +86,7 @@ func Test_syncProtocolHistoryBoundaries_NoRowLeavesHistoryOff(t *testing.T) {
 }
 
 func Test_syncProtocolHistoryBoundaries_RequestedRowGetsTheNextLedger(t *testing.T) {
-	ctx, svc, models, _, processor := newHistoryBoundaryService(t)
+	ctx, svc, models, processor := newHistoryBoundaryService(t)
 	require.NoError(t, models.DataMigrations.Request(ctx, testprotoHistory))
 
 	require.NoError(t, svc.syncProtocolHistoryBoundaries(ctx, 101))
@@ -106,7 +105,7 @@ func Test_syncProtocolHistoryBoundaries_RequestedRowGetsTheNextLedger(t *testing
 }
 
 func Test_syncProtocolHistoryBoundaries_KeepsASetBoundary(t *testing.T) {
-	ctx, svc, models, _, _ := newHistoryBoundaryService(t)
+	ctx, svc, models, _ := newHistoryBoundaryService(t)
 	require.NoError(t, models.DataMigrations.InsertIfMissing(ctx, models.DB, testprotoHistory, data.DataMigrationPending, 50))
 
 	require.NoError(t, svc.syncProtocolHistoryBoundaries(ctx, 101))
@@ -119,7 +118,7 @@ func Test_syncProtocolHistoryBoundaries_KeepsASetBoundary(t *testing.T) {
 // A requested history migration gets its boundary after any batch, whatever its ledger
 // numbers, and the boundary is the ledger after the batch's last ledger.
 func Test_recordBatchPersisted_BoundaryFollowsTheBatch(t *testing.T) {
-	ctx, svc, models, _, _ := newHistoryBoundaryService(t)
+	ctx, svc, models, _ := newHistoryBoundaryService(t)
 	require.NoError(t, models.DataMigrations.Request(ctx, testprotoHistory))
 
 	batch := []processedLedger{
@@ -175,7 +174,7 @@ func Test_recordBatchPersisted_BoundaryWriteFails(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, svc, models, _, processor := newHistoryBoundaryService(t)
+			ctx, svc, models, processor := newHistoryBoundaryService(t)
 			require.NoError(t, models.DataMigrations.Request(ctx, testprotoHistory))
 			original := setHistoryBoundary
 			setHistoryBoundary = tc.set
