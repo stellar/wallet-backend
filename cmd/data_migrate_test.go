@@ -83,6 +83,87 @@ func TestSplitMigrationNames(t *testing.T) {
 	}
 }
 
+func TestCheckRunNames(t *testing.T) {
+	testCases := []struct {
+		name              string
+		args              []string
+		redo              bool
+		currentStateFlags []string
+		wantErr           string
+	}{
+		{name: "a dated migration", args: []string{"2026-11-10-transactions-memo"}},
+		{name: "a redo of a protocol's history", args: []string{"sep41-history"}, redo: true},
+		{name: "a redo of a protocol's current state", args: []string{"sep41-current-state"}, redo: true, currentStateFlags: []string{"--start-ledger"}},
+		{name: "current-state flags with a current-state name", args: []string{"sep41-current-state"}, currentStateFlags: []string{"--start-ledger", "--window-size"}},
+		{
+			name:    "an unknown name lists the known ones",
+			args:    []string{"sep41"},
+			wantErr: `unknown data migration "sep41", known: 2026-11-10-transactions-memo`,
+		},
+		{name: "a dated name given twice", args: []string{"2026-11-10-transactions-memo", "2026-11-10-transactions-memo"}, wantErr: `data migration "2026-11-10-transactions-memo" is named twice`},
+		{name: "a history name given twice", args: []string{"sep41-history", "sep41-history"}, wantErr: `data migration "sep41-history" is named twice`},
+		{name: "a current-state name given twice", args: []string{"sep41-current-state", "sep41-current-state"}, wantErr: `data migration "sep41-current-state" is named twice`},
+		{
+			name:    "a redo of a dated migration",
+			args:    []string{"sep41-history", "2026-11-10-transactions-memo"},
+			redo:    true,
+			wantErr: "data migration 2026-11-10-transactions-memo cannot be redone",
+		},
+		{name: "both kinds", args: []string{"sep41-history", "blend-current-state"}, wantErr: "a protocol's current state runs on its own"},
+		{
+			name:              "--start-ledger without a current-state name",
+			args:              []string{"sep41-history"},
+			currentStateFlags: []string{"--start-ledger"},
+			wantErr:           "--start-ledger only applies to <protocol>-current-state names",
+		},
+		{
+			name:              "--window-size without a current-state name",
+			args:              []string{"2026-11-10-transactions-memo"},
+			currentStateFlags: []string{"--window-size"},
+			wantErr:           "--window-size only applies to <protocol>-current-state names",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := checkRunNames(tc.args, tc.redo, tc.currentStateFlags)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// The run refuses bad names and flags before it opens the database, so a refused run
+// classifies nothing and writes nothing. The database URL does not parse: a run that got
+// past the checks fails on opening the database.
+func TestDataMigrateRun_RefusesBeforeOpeningTheDatabase(t *testing.T) {
+	testCases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "an unknown name", args: []string{"sep41"}, wantErr: `unknown data migration "sep41"`},
+		{name: "a name given twice", args: []string{"sep41-current-state", "sep41-current-state", "--start-ledger", "10"}, wantErr: "is named twice"},
+		{name: "a redo of a dated migration", args: []string{"sep41-history", "2026-11-10-transactions-memo", "--redo"}, wantErr: "cannot be redone"},
+		{name: "both kinds", args: []string{"sep41-history", "sep41-current-state"}, wantErr: "a protocol's current state runs on its own"},
+		{name: "--start-ledger with a history", args: []string{"sep41-history", "--start-ledger", "10"}, wantErr: "--start-ledger only applies"},
+		{name: "--window-size with a history", args: []string{"sep41-history", "--window-size", "100"}, wantErr: "--window-size only applies"},
+		{name: "a valid run gets to the database", args: []string{"sep41-history"}, wantErr: "opening database connection"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := (&dataMigrateCmd{}).runCommand()
+			cmd.SetArgs(append([]string{"--database-url", "::not-a-url", "--network-passphrase", "test", "--rpc-url", "http://localhost:1"}, tc.args...))
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
+
+			require.ErrorContains(t, cmd.Execute(), tc.wantErr)
+		})
+	}
+}
+
 func TestProtocolsToClassify(t *testing.T) {
 	status := map[string]string{
 		"BLEND": data.StatusSuccess,

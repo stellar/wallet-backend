@@ -154,26 +154,16 @@ type Runner struct {
 // cursors. Once it holds the lock, it records any error it returns as the last error of
 // every migration it was walking, unless ctx was cancelled.
 func (r *Runner) Run(ctx context.Context, names ...string) error {
-	migrations := make([]Migration, 0, len(names))
-	for _, name := range names {
-		migration, ok := Find(name)
-		if !ok {
-			return fmt.Errorf("unknown data migration %q", name)
-		}
-		if slices.ContainsFunc(migrations, func(m Migration) bool { return m.Name() == name }) {
-			return fmt.Errorf("data migration %q is named twice", name)
-		}
-		if r.Redo && !IsOnRequest(name) {
-			return fmt.Errorf("data migration %s cannot be redone: a correction to it is a new data migration", name)
-		}
-		migrations = append(migrations, migration)
+	migrations, err := CheckNames(names, r.Redo)
+	if err != nil {
+		return err
 	}
 
 	// Every name and every migration's condition is checked before the first request, so
 	// a refused run has requested nothing.
 	for _, migration := range migrations {
 		if preparer, ok := migration.(Preparer); ok && IsOnRequest(migration.Name()) {
-			if err := preparer.Prepare(ctx, r.Deps); err != nil {
+			if err = preparer.Prepare(ctx, r.Deps); err != nil {
 				return fmt.Errorf("%s: %w", migration.Name(), err)
 			}
 		}
@@ -230,6 +220,27 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 		return err
 	}
 	return nil
+}
+
+// CheckNames returns the named migrations, or an error when a name is unknown, is given
+// twice, or, with redo, names a migration that cannot be redone. Run calls it before it
+// does anything, and a caller can call it to refuse a run before its own preparation.
+func CheckNames(names []string, redo bool) ([]Migration, error) {
+	migrations := make([]Migration, 0, len(names))
+	for _, name := range names {
+		migration, ok := Find(name)
+		if !ok {
+			return nil, fmt.Errorf("unknown data migration %q", name)
+		}
+		if slices.ContainsFunc(migrations, func(m Migration) bool { return m.Name() == name }) {
+			return nil, fmt.Errorf("data migration %q is named twice", name)
+		}
+		if redo && !IsOnRequest(name) {
+			return nil, fmt.Errorf("data migration %s cannot be redone: a correction to it is a new data migration", name)
+		}
+		migrations = append(migrations, migration)
+	}
+	return migrations, nil
 }
 
 // request records the request for a migration that is turned on by running it, if the

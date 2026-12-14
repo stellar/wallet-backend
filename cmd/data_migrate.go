@@ -116,7 +116,13 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 			if err := validateDataMigrateWorkers(workers); err != nil {
 				return err
 			}
-			names, err := splitMigrationNames(args)
+			var currentStateFlags []string
+			for _, flag := range []string{"start-ledger", "window-size"} {
+				if cmd.Flags().Changed(flag) {
+					currentStateFlags = append(currentStateFlags, "--"+flag)
+				}
+			}
+			names, err := checkRunNames(args, redo, currentStateFlags)
 			if err != nil {
 				return err
 			}
@@ -208,8 +214,8 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 	}
 	cmd.Flags().IntVar(&metricsPort, "metrics-port", 0, "Port to expose Prometheus /metrics on. 0 disables (default).")
 	cmd.Flags().BoolVar(&redo, "redo", false, "Write the named migrations again, and classify the named protocols' contracts again (needs --rpc-url). For a protocol's history: every ledger ingested so far once it is done; a history that is not done continues from its cursor. For a protocol's current state: delete its rows and build them again from --start-ledger. Not for dated migrations.")
-	cmd.Flags().Uint32Var(&startLedger, "start-ledger", 0, "Ledger to build a protocol's current state from. Required for <protocol>-current-state names, not used by the others.")
-	cmd.Flags().Uint32Var(&windowSize, "window-size", 100, "Ledgers a current-state run commits together (0 or 1 commits every ledger). Only for <protocol>-current-state names.")
+	cmd.Flags().Uint32Var(&startLedger, "start-ledger", 0, "Ledger to build a protocol's current state from. Required for <protocol>-current-state names and refused with the others.")
+	cmd.Flags().Uint32Var(&windowSize, "window-size", 100, "Ledgers a current-state run commits together (0 or 1 commits every ledger). Only for <protocol>-current-state names; refused with the others.")
 
 	return cmd
 }

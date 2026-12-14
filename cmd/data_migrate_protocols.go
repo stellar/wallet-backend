@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -47,6 +48,9 @@ func splitMigrationNames(names []string) (migrationNames, error) {
 	var split migrationNames
 	for _, name := range names {
 		if protocolID, ok := currentState[name]; ok {
+			if slices.Contains(split.currentStateProtocols, protocolID) {
+				return migrationNames{}, fmt.Errorf("data migration %q is named twice", name)
+			}
 			split.currentStateProtocols = append(split.currentStateProtocols, protocolID)
 			continue
 		}
@@ -63,6 +67,25 @@ func splitMigrationNames(names []string) (migrationNames, error) {
 			strings.Join(split.walk, ", "), strings.Join(currentStateNames(split.currentStateProtocols), ", "))
 	}
 	return split, nil
+}
+
+// checkRunNames sorts the names given to `data-migrate run` and refuses, before the run
+// does anything, what the run would refuse later: an unknown name, a name given twice,
+// --redo with a dated migration, both kinds of names, and a current-state flag
+// (currentStateFlags, the ones set on the command line) without a current-state name.
+func checkRunNames(args []string, redo bool, currentStateFlags []string) (migrationNames, error) {
+	names, err := splitMigrationNames(args)
+	if err != nil {
+		return migrationNames{}, err
+	}
+	if len(names.currentStateProtocols) == 0 && len(currentStateFlags) > 0 {
+		return migrationNames{}, fmt.Errorf("%s only applies to <protocol>-current-state names", strings.Join(currentStateFlags, " and "))
+	}
+	// The runner checks the same rules again when it starts.
+	if _, err = datamigrations.CheckNames(names.walk, redo); err != nil {
+		return migrationNames{}, err //nolint:wrapcheck // the error names the migration to fix
+	}
+	return names, nil
 }
 
 func currentStateNames(protocolIDs []string) []string {
