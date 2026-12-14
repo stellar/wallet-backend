@@ -176,7 +176,7 @@ An `UPDATE` by key fits a fix that changes values on rows that exist. A fix that
 
 In `Apply`, replace the ledger's whole set of rows for the affected emitter: delete them, then insert the new set, both in `dbTx`. An emitter is one `state_change_id` namespace, as defined in `internal/indexer/types/types.go`: the indexer's processors each have a sub-namespace, and each protocol has its own.
 
-Model the delete on `DeleteNamespaceLedgerRange` in `internal/data/statechanges.go`. It bounds `to_id` by the ledger range and `state_change_id` by the namespace, so it prunes compressed batches without decompressing them. It opens its own transaction, so `Apply` cannot call it as it is. No shared helper for this exists yet; add one to the model that takes the caller's transaction.
+For an example, see `protocolHistory.Apply` in `internal/services/protocol_history.go`. It calls `StateChangeModel.DeleteProtocolRows` in `internal/data/statechanges.go`, then inserts the new rows, both in the runner's transaction.
 
 ## Checklist
 
