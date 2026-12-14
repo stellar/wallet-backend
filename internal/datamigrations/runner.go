@@ -160,17 +160,17 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 		if slices.ContainsFunc(migrations, func(m Migration) bool { return m.Name() == name }) {
 			return fmt.Errorf("data migration %q is named twice", name)
 		}
+		if r.Redo && !IsOnRequest(name) {
+			return fmt.Errorf("data migration %s cannot be redone: a correction to it is a new data migration", name)
+		}
 		migrations = append(migrations, migration)
 	}
 
-	// Every request is recorded before the run waits for any boundary, so the live
-	// ingester sets them all at its next look and the run waits once.
+	// Every name is checked above, so a refused run has requested nothing. Every request
+	// is recorded before the run waits for any boundary, so the live ingester sets them
+	// all at its next look and the run waits once.
 	for _, migration := range migrations {
-		onRequest := IsOnRequest(migration.Name())
-		if r.Redo && !onRequest {
-			return fmt.Errorf("data migration %s cannot be redone: a correction to it is a new data migration", migration.Name())
-		}
-		if onRequest {
+		if IsOnRequest(migration.Name()) {
 			if err := r.request(ctx, migration); err != nil {
 				return err
 			}

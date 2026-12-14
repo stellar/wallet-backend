@@ -236,6 +236,37 @@ func TestRunner_RedoOfADatedMigrationIsAnError(t *testing.T) {
 	assert.Equal(t, f.latest+1, row.CursorLedger)
 }
 
+// A run that is refused for any of its names requests none of them.
+func TestRunner_OnRequest_RefusedRunRequestsNothing(t *testing.T) {
+	testCases := []struct {
+		name    string
+		redo    bool
+		names   []string
+		wantErr string
+	}{
+		{name: "redo_of_a_dated_migration", redo: true, names: []string{onRequestMigration, memoMigration}, wantErr: "cannot be redone"},
+		{name: "unknown_name", names: []string{onRequestMigration, "no-such-migration"}, wantErr: "unknown data migration"},
+		{name: "named_twice", names: []string{onRequestMigration, onRequestMigration}, wantErr: "named twice"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			withRunnerSizes(t, 4, 4)
+			f := newRunnerFixture(t, ctx)
+			withOnRequest(t, &onRequestFake{})
+			f.runner.Redo = tc.redo
+
+			err := f.runner.Run(ctx, tc.names...)
+			require.ErrorContains(t, err, tc.wantErr)
+
+			row, err := f.models.DataMigrations.Get(ctx, onRequestMigration)
+			require.NoError(t, err)
+			assert.Nil(t, row, "nothing is requested")
+			assert.Zero(t, f.factoryCalls)
+		})
+	}
+}
+
 // A run that waits for its boundary ledger does not hold the lock: a backfill or another
 // run can take it meanwhile.
 func TestRunner_OnRequest_WaitingDoesNotHoldTheLock(t *testing.T) {
