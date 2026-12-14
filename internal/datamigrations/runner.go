@@ -44,6 +44,9 @@ var writeSettings = []string{
 // boundaryPoll is how often a run looks for the boundary ledger it is waiting for.
 var boundaryPoll = time.Second
 
+// boundaryWaitLog is how often a run that waits for its boundary ledger logs that it waits.
+const boundaryWaitLog = time.Minute
+
 // ConnsBesidesWorkers is how many pool connections a run holds at once besides one writer
 // per worker: the advisory-lock session, held for the whole run, and the recompressor. The
 // cursor and oldest-ledger reads run between slices, while no worker writes.
@@ -238,10 +241,11 @@ func (r *Runner) request(ctx context.Context, migration Migration) error {
 }
 
 // waitForBoundary waits until the live ingester has set the boundary ledger of a
-// requested migration. It runs before the lock is taken, so a run that is waiting keeps
-// no backfill and no other run out.
+// requested migration, with no time limit, and logs once a minute while it waits. It
+// runs before the lock is taken, so a run that is waiting keeps no backfill and no other
+// run out.
 func (r *Runner) waitForBoundary(ctx context.Context, name string) error {
-	waited := false
+	var loggedAt time.Time
 	for {
 		row, err := r.Models.DataMigrations.Get(ctx, name)
 		if err != nil {
@@ -250,9 +254,9 @@ func (r *Runner) waitForBoundary(ctx context.Context, name string) error {
 		if row != nil && row.BoundaryLedger > 0 {
 			return nil
 		}
-		if !waited {
-			log.Ctx(ctx).Infof("data migration %s: waiting for the live ingester to set its boundary ledger (it does so when it starts and after each batch of ledgers it writes)", name)
-			waited = true
+		if time.Since(loggedAt) >= boundaryWaitLog {
+			log.Ctx(ctx).Infof("data migration %s: waiting for the live ingester to set its boundary ledger. The live ingester must be running this release; it sets the boundary when it starts and after each batch of ledgers it writes", name)
+			loggedAt = time.Now()
 		}
 		select {
 		case <-ctx.Done():
