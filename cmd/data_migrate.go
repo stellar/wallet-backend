@@ -185,7 +185,7 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 		log.Fatalf("Error initializing a config option: %s", err.Error())
 	}
 	cmd.Flags().IntVar(&metricsPort, "metrics-port", 0, "Port to expose Prometheus /metrics on. 0 disables (default).")
-	cmd.Flags().BoolVar(&redo, "redo", false, "Write the named migrations again for every ledger ingested so far, also when they are done. Only for migrations that are turned on by running them, such as a protocol's history.")
+	cmd.Flags().BoolVar(&redo, "redo", false, "Write the named migrations again for every ledger ingested so far once they are done; a migration that is not done continues from its cursor. Only for migrations that are turned on by running them, such as a protocol's history.")
 
 	return cmd
 }

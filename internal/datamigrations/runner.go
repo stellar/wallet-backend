@@ -138,8 +138,10 @@ type Runner struct {
 	// reads and writes its own part of the slice, so the load on the ledger source and
 	// on the database grows with it.
 	Workers int
-	// Redo writes the named migrations again for every ledger ingested so far, also the
-	// ones that are done. Only migrations that are turned on by running them can be redone.
+	// Redo writes a done migration again for every ledger ingested so far. A migration
+	// that is not done is continued from its cursor, so running the same command again
+	// after a failure does not throw away the progress of an earlier redo. Only migrations
+	// that are turned on by running them can be redone.
 	Redo bool
 }
 
@@ -262,8 +264,8 @@ func (r *Runner) waitForBoundary(ctx context.Context, name string) error {
 
 // loadRow returns the migration's row, ready to walk from. A dated migration must have
 // been recorded by the live ingester. A migration that is turned on by running it has its
-// row and boundary by the time the lock is taken; with Redo its cursor is put above the latest
-// ingested ledger first.
+// row and boundary by the time the lock is taken; with Redo a done migration's cursor is
+// put above the latest ingested ledger first.
 func (r *Runner) loadRow(ctx context.Context, migration Migration) (*data.DataMigration, error) {
 	name := migration.Name()
 	row, err := r.Models.DataMigrations.Get(ctx, name)
@@ -274,6 +276,10 @@ func (r *Runner) loadRow(ctx context.Context, migration Migration) (*data.DataMi
 		return nil, fmt.Errorf("%s: %w", name, errNotRecorded)
 	}
 	if !r.Redo {
+		return row, nil
+	}
+	if row.Status != data.DataMigrationDone {
+		log.Ctx(ctx).Infof("data migration %s is not done: the redo continues the unfinished run from ledger %d", name, row.CursorLedger)
 		return row, nil
 	}
 	// A redo also rewrites the ledgers live ingestion wrote from the boundary on: every

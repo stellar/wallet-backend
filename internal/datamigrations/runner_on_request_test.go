@@ -188,6 +188,40 @@ func TestRunner_OnRequest_RedoWalksADoneMigrationAgain(t *testing.T) {
 	assert.Equal(t, f.oldest, row.CursorLedger)
 }
 
+// A redo of a migration that is not done continues it from its cursor, so running the
+// same command again after a failure keeps the progress of the earlier run.
+func TestRunner_OnRequest_RedoContinuesAnUnfinishedMigration(t *testing.T) {
+	for _, status := range []string{data.DataMigrationPending, data.DataMigrationInProgress} {
+		t.Run(status, func(t *testing.T) {
+			ctx := context.Background()
+			withRunnerSizes(t, 4, 4)
+			f := newRunnerFixture(t, ctx)
+			withOnRequest(t, &onRequestFake{})
+			cursor := f.oldest + 6
+			require.NoError(t, f.models.DataMigrations.InsertIfMissing(ctx, f.pool, onRequestMigration, data.DataMigrationPending, f.latest+1))
+			require.NoError(t, f.models.DataMigrations.Advance(ctx, onRequestMigration, cursor))
+			if status == data.DataMigrationInProgress {
+				require.NoError(t, f.models.DataMigrations.Start(ctx, onRequestMigration))
+			}
+
+			f.runner.Redo = true
+			require.NoError(t, f.runner.Run(ctx, onRequestMigration))
+
+			var below []uint32
+			for _, seq := range f.ledgersWithTransactions() {
+				if seq < cursor {
+					below = append(below, seq)
+				}
+			}
+			assert.Equal(t, below, f.ledgersWithFee(t, ctx, 200), "only the ledgers below the cursor are written")
+			row := f.migrationRow(t, ctx, onRequestMigration)
+			assert.Equal(t, data.DataMigrationDone, row.Status)
+			assert.Equal(t, f.latest+1, row.BoundaryLedger)
+			assert.Equal(t, f.oldest, row.CursorLedger)
+		})
+	}
+}
+
 func TestRunner_RedoOfADatedMigrationIsAnError(t *testing.T) {
 	ctx := context.Background()
 	withRunnerSizes(t, 4, 4)
