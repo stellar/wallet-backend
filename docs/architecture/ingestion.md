@@ -146,7 +146,7 @@ If the context ends during an attempt or a wait, the ladder returns the cancella
 
 Ledgers already handed to process or persist when the pipeline stops are dropped. The cursor rests on the last batch that fully committed, and a restart resumes from `latest_ingest_ledger + 1`.
 
-After every batch, persist gives a boundary ledger to each protocol history migration that a `data-migrate run` asked for, and checks for current-state cursors that a `data-migrate run` created since startup. Both lookups are made only for protocols that are not turned on yet, and a failed read is logged and retried after the next batch. When setting a history boundary fails and reading it back fails too, the live ingester stops instead; it reads the boundary again when it restarts. Every 100 ledgers, persist rereads `oldest_ingest_ledger` for the metric.
+After every batch, persist gives a boundary ledger to each protocol history migration that a `data-migrate run` asked for, and checks for current-state cursors that a `data-migrate run` created since startup. Both lookups are made only for protocols that are not turned on yet, and a failed read is logged and retried after the next batch. A failed write of a history boundary is made a second time. When that fails too, the live ingester stops; it reads the boundary when it restarts. Every 100 ledgers, persist rereads `oldest_ingest_ledger` for the metric.
 
 ### Shutdown
 

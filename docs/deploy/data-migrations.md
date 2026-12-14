@@ -137,7 +137,7 @@ Runs the named migrations: `data-migrate run <name> [<name>...]`. `data-migrate 
 | `--metrics-port` | `0` | Port for `/metrics`. `0` turns it off. No environment variable |
 | `DATA_MIGRATION_WORKERS` | `1` | Dated and history migrations only. Workers that rewrite history at the same time, from 1 to 10. Each worker adds one reader on the ledger source and one writer on the database. The run's database pool has 12 connections: one per worker, one for the lock, and one for recompression. Raise it one step at a time and watch live ingestion. Flag: `--data-migration-workers` |
 | `--redo` | `false` | Protocol migrations only. See [Writing a protocol again with --redo](#writing-a-protocol-again-with---redo). No environment variable |
-| `--start-ledger` | none | Required for `<protocol>-current-state` names, above 0. Not used by the others. No environment variable |
+| `--start-ledger` | none | Required for `<protocol>-current-state` names, above 0. Refused without one. No environment variable |
 | `--window-size` | `100` | Current-state names only. Ledgers per commit. `0` or `1` commits every ledger. No environment variable |
 
 A run of dated and history migrations goes through these steps:
@@ -145,8 +145,8 @@ A run of dated and history migrations goes through these steps:
 | Step | Behavior |
 | --- | --- |
 | Name check | Before anything is classified or written, the run exits with an error for an unknown name, a name given twice, `--redo` with a dated name, current-state names mixed with the other kinds, or `--start-ledger` or `--window-size` without a current-state name. See [Troubleshooting](#troubleshooting) |
-| Lock | Takes the lock shared with every such run and every backfill. See [The lock](#the-lock) |
 | Boundary | A dated migration must be recorded by the live ingester. A protocol's history waits for its boundary. See [Protocol history](#protocol-history) |
+| Lock | Takes the lock shared with every such run and every backfill. See [The lock](#the-lock) |
 | Done check | A named migration with status `done` logs `data migration <NAME> is already done` and is skipped. When every named migration is `done`, the run exits with status 0 |
 | Source check | Reads `oldest_ingest_ledger` from the ledger source before it writes anything. If the source cannot serve it, the run exits. See [Troubleshooting](#troubleshooting) |
 | Rewrite | Newest first, from the highest cursor among the named migrations down to `oldest_ingest_ledger`, in slices of 10,000 ledgers for each worker. The workers split a slice between them and rewrite their ledger ranges at the same time. Each worker opens its own ledger source, reads the next 1,000-ledger batch while it writes one, and writes each batch in its own transaction. Before a batch is written, its worker locks the chunks the batch falls in, so two workers never write the same chunk at the same time and workers on different chunks do not wait. After each slice it reads `oldest_ingest_ledger` again, so retention or a backfill that moves it during the run is followed |
@@ -189,12 +189,12 @@ Current-state names run in a command of their own, which can go at the same time
 
 `--redo` writes a protocol migration again. Use it when a release fixes how a protocol's rows are derived, when a protocol's rows are wrong, or to pick up contracts whose bytecode RPC could not serve or that the validator failed on when the protocol was classified.
 
-Before the migration, `--redo` classifies the protocol's contracts again, so it needs `RPC_URL`. It classifies only the WASMs not yet assigned to a protocol. Classifying again always comes with the redo, so picking up such contracts costs a full redo of the migration.
+Before the migration, `--redo` classifies the protocol's contracts again, so it needs `RPC_URL`. It classifies only the WASMs not yet assigned to a protocol. Classifying again always comes with the redo, so picking up such contracts costs a full redo of the migration. For a history that is not `done`, finish the run first and then run it with `--redo`: the ledgers above its cursor are rewritten only by a redo of a `done` history.
 
 | Name | What `--redo` does |
 | --- | --- |
 | `<protocol>-history`, `done` | Sets the cursor above `latest_ingest_ledger` and the status to `pending`, then writes every ledger ingested so far, newest first: also the ones the live ingester wrote from the boundary on. The live ingester goes on writing the ledgers after them |
-| `<protocol>-history`, `pending` or `in_progress` | Continues from the cursor, like a run without `--redo`. Running the same command again after a failure or a restart does not start the redo over |
+| `<protocol>-history`, `pending` or `in_progress` | Continues from the cursor, like a run without `--redo`. Running the same command again after a failure or a restart does not start the redo over. The ledgers above the cursor are not written again |
 | `<protocol>-current-state` | One transaction truncates the protocol's current-state tables, resets the cursor to `--start-ledger - 1`, and resets the status. Then a normal current-state run builds them again. `contract_tokens` is kept. It refuses to start while the status is `in_progress`: find out why the last run stopped first |
 
 A run uses the protocol's membership as of when it runs. A `--redo` therefore removes the history rows of a contract that has left the protocol since, for example by a WASM upgrade, and writes rows for a contract that has joined since, also for ledgers from before the change.
@@ -371,7 +371,7 @@ A current-state run resumes from its cursor, which moves one window at a time. A
 | The current-state run sits at `migration gated on live ingestion's classification frontier` | The live ingester is stopped or behind | Start or fix live ingestion. The run cannot finish without it |
 | The history run sits at `waiting for the live ingester to set its boundary ledger` | The live ingester is stopped, or runs an earlier release | Start the live ingester on the release binary |
 | `the data migration lock session is no longer alive, so another run may hold the lock: ...` | The database session that holds the run's lock ended, for example in a database failover | Run the same command again. It resumes from the cursor |
-| The live ingester exits with `the protocol history boundary is unknown: ...` | Setting a history boundary failed, and reading it back failed too | Restart the live ingester. It reads the boundary again on start |
+| The live ingester exits with `the protocol history boundary is unknown: ...` | Setting a history boundary failed twice in a row | Restart the live ingester. It reads the boundary on start |
 | `the ledger backend cannot serve the oldest ingested ledger <N> (history older than the RPC retention window needs --ledger-backend-type=datastore)` | The ledger is outside the RPC retention window | Run with `LEDGER_BACKEND_TYPE=datastore` and `DATASTORE_BUCKET_PATH` set |
 | `ledgers [<LO>, <HI>] failed 3 times: <ERROR>` | `<ERROR>` names the cause, often the ledger source | Fix the cause and run again |
 | `interrupted at ledgers [<LO>, <HI>]` | The process got SIGTERM or an interrupt | Run again |
