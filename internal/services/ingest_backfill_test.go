@@ -4,6 +4,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -14,10 +15,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
 	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/stellar/go-stellar-sdk/network"
+	"github.com/stellar/go-stellar-sdk/xdr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stellar/wallet-backend/internal/data"
+	"github.com/stellar/wallet-backend/internal/datamigrations"
 	"github.com/stellar/wallet-backend/internal/db"
 	"github.com/stellar/wallet-backend/internal/db/dbtest"
 	"github.com/stellar/wallet-backend/internal/indexer"
@@ -367,4 +371,130 @@ func Test_progressiveRecompressor_callLookupMaintenance_ignoresStatementTimeout(
 	var timeout string
 	require.NoError(t, pool.QueryRow(ctx, "SHOW statement_timeout").Scan(&timeout))
 	assert.Equal(t, "1ms", timeout)
+}
+
+// backfillHistoryFixture is a backfill-mode ingest service over ledgers [100, 109], below
+// the oldest ingested ledger 110. Its one protocol processor has a registered history
+// migration whose processor is historyFakeProcessor, and ledger seq has seq%3 contract
+// events.
+type backfillHistoryFixture struct {
+	svc      *ingestService
+	models   *data.Models
+	pool     *pgxpool.Pool
+	name     string
+	ledgers  map[uint32]xdr.LedgerCloseMeta
+	protocol []historyRow
+}
+
+const backfillFrom, backfillTo, backfillOldest uint32 = 100, 109, 110
+
+func newBackfillHistoryFixture(t *testing.T, ctx context.Context) *backfillHistoryFixture {
+	t.Helper()
+	dbt := dbtest.Open(t)
+	t.Cleanup(func() { dbt.Close() })
+	pool, err := db.OpenDBConnectionPool(ctx, dbt.DSN)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	m := metrics.NewMetrics(prometheus.NewRegistry())
+	models, err := data.NewModels(pool, m.DB)
+	require.NoError(t, err)
+
+	protocolID := fmt.Sprintf("HISTTEST%d", historyFixtureProtocols.Add(1))
+	datamigrations.RegisterOnRequest(&protocolHistory{
+		protocolID: protocolID,
+		factory:    func(ProtocolDeps) ProtocolProcessor { return &historyFakeProcessor{} },
+	})
+
+	f := &backfillHistoryFixture{models: models, pool: pool, name: ProtocolHistoryMigrationName(protocolID), ledgers: map[uint32]xdr.LedgerCloseMeta{}}
+	day := time.Date(2026, time.March, 1, 12, 0, 0, 0, time.UTC)
+	for seq := backfillFrom; seq <= backfillTo; seq++ {
+		closedAt := day.Add(time.Duration(seq-backfillFrom) * time.Minute)
+		f.ledgers[seq] = historyLedger(t, seq, closedAt, int(seq%3))
+		for i := 1; i <= int(seq%3); i++ {
+			f.protocol = append(f.protocol, protocolRow(seq, int32(i), closedAt))
+		}
+	}
+
+	setupDBCursors(t, ctx, pool, backfillOldest, backfillOldest)
+	_, err = pool.Exec(ctx, `INSERT INTO transactions (hash, to_id, fee_charged, result_code, ledger_number, ledger_created_at)
+		VALUES ('anchor_hash', 1, 100, 'TransactionResultCodeTxSuccess', $1, $2)`, backfillOldest, day.Add(time.Hour))
+	require.NoError(t, err)
+
+	f.svc, err = NewIngestService(IngestServiceConfig{
+		IngestionMode: IngestionModeBackfill,
+		Models:        models,
+		RPCService:    &RPCServiceMock{},
+		LedgerBackend: &LedgerBackendMock{},
+		LedgerBackendFactory: func(context.Context) (ledgerbackend.LedgerBackend, error) {
+			return &historyLedgerBackend{ledgers: f.ledgers}, nil
+		},
+		Metrics:            m,
+		NetworkPassphrase:  network.TestNetworkPassphrase,
+		Archive:            &HistoryArchiveMock{},
+		BackfillBatchSize:  int(backfillTo - backfillFrom + 1),
+		ProtocolProcessors: []ProtocolProcessor{&testProtocolProcessor{id: protocolID, ingestStore: models.IngestStore}},
+	})
+	require.NoError(t, err)
+	return f
+}
+
+// protocolRows returns the state_changes rows in the processor's namespace.
+func (f *backfillHistoryFixture) protocolRows(t *testing.T, ctx context.Context) []historyRow {
+	t.Helper()
+	rows, err := db.QueryMany[historyRow](ctx, f.pool, `
+		SELECT to_id, operation_id, state_change_id, ledger_number, amount, ledger_created_at
+		FROM state_changes WHERE state_change_id >= $1 AND state_change_id < $2
+		ORDER BY to_id, operation_id, state_change_id`,
+		types.StateChangeOrdinalBaseSEP41, types.StateChangeOrdinalBaseSEP41+types.StateChangeOrdinalNamespaceWidth)
+	require.NoError(t, err)
+	for i := range rows {
+		rows[i].ClosedAt = rows[i].ClosedAt.UTC()
+	}
+	return rows
+}
+
+// A backfill writes the history rows of the ledgers it ingests for a protocol whose history
+// is turned on, and none for a protocol whose history is off.
+func Test_startBackfilling_WritesProtocolHistory(t *testing.T) {
+	for _, historyOn := range []bool{true, false} {
+		t.Run(fmt.Sprintf("history_on=%t", historyOn), func(t *testing.T) {
+			ctx := context.Background()
+			f := newBackfillHistoryFixture(t, ctx)
+			if historyOn {
+				require.NoError(t, f.models.DataMigrations.InsertIfMissing(ctx, f.pool, f.name, data.DataMigrationPending, backfillOldest+1))
+			}
+
+			require.NoError(t, f.svc.startBackfilling(ctx, backfillFrom, backfillTo))
+
+			oldest, err := f.models.IngestStore.Get(ctx, data.OldestLedgerCursorName)
+			require.NoError(t, err)
+			assert.Equal(t, backfillFrom, oldest, "the ledgers are ingested")
+			if historyOn {
+				assert.Equal(t, f.protocol, f.protocolRows(t, ctx))
+			} else {
+				assert.Empty(t, f.protocolRows(t, ctx))
+			}
+		})
+	}
+}
+
+// A backfill does not start while a data migration run holds the lock.
+func Test_startBackfilling_RefusedWhileARunHoldsTheLock(t *testing.T) {
+	ctx := context.Background()
+	f := newBackfillHistoryFixture(t, ctx)
+	require.NoError(t, f.models.DataMigrations.InsertIfMissing(ctx, f.pool, f.name, data.DataMigrationPending, backfillOldest+1))
+	_, unlock, err := datamigrations.AcquireLock(ctx, f.pool)
+	require.NoError(t, err)
+	defer unlock()
+
+	err = f.svc.startBackfilling(ctx, backfillFrom, backfillTo)
+	require.ErrorIs(t, err, datamigrations.ErrLocked)
+
+	oldest, err := f.models.IngestStore.Get(ctx, data.OldestLedgerCursorName)
+	require.NoError(t, err)
+	assert.Equal(t, backfillOldest, oldest)
+	var transactions int
+	require.NoError(t, f.pool.QueryRow(ctx, `SELECT COUNT(*) FROM transactions WHERE ledger_number < $1`, backfillOldest).Scan(&transactions))
+	assert.Zero(t, transactions)
+	assert.Empty(t, f.protocolRows(t, ctx))
 }
