@@ -169,9 +169,17 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 		migrations = append(migrations, migration)
 	}
 
-	// Every name is checked above, so a refused run has requested nothing. Every request
-	// is recorded before the run waits for any boundary, so the live ingester sets them
-	// all at its next look and the run waits once.
+	// Every name and every migration's condition is checked before the first request, so
+	// a refused run has requested nothing.
+	for _, migration := range migrations {
+		if preparer, ok := migration.(Preparer); ok && IsOnRequest(migration.Name()) {
+			if err := preparer.Prepare(ctx, r.Deps); err != nil {
+				return fmt.Errorf("%s: %w", migration.Name(), err)
+			}
+		}
+	}
+	// Every request is recorded before the run waits for any boundary, so the live
+	// ingester sets them all at its next look and the run waits once.
 	for _, migration := range migrations {
 		if IsOnRequest(migration.Name()) {
 			if err := r.request(ctx, migration); err != nil {
@@ -224,16 +232,10 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 	return nil
 }
 
-// request checks the condition of a migration that is turned on by running it and
-// records the request for it if the migration has no row. It runs before the lock is
-// taken.
+// request records the request for a migration that is turned on by running it, if the
+// migration has no row. It runs before the lock is taken.
 func (r *Runner) request(ctx context.Context, migration Migration) error {
 	name := migration.Name()
-	if preparer, ok := migration.(Preparer); ok {
-		if err := preparer.Prepare(ctx, r.Deps); err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-	}
 	if err := r.Models.DataMigrations.Request(ctx, name); err != nil {
 		return fmt.Errorf("requesting %s: %w", name, err)
 	}
