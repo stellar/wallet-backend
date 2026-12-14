@@ -42,7 +42,7 @@ The two run as separate commands and can run at the same time. The commands, set
 | --- | --- |
 | A fresh install | Both migrations for each protocol you serve. [Install](install.md) and [Ingest](ingest.md) already did steps 1 and 2 of [Order of operations](#order-of-operations); start at step 3 |
 | A release that adds a protocol to a populated database | Every step in [Order of operations](#order-of-operations) |
-| Wrong data for a protocol that already ran | The matching migration with `--redo`. See [data migrations](data-migrations.md#writing-a-protocol-again-with---redo) |
+| Wrong data for a protocol that already ran, or contracts that classification missed | The matching migration with `--redo` and `RPC_URL`. See [data migrations](data-migrations.md#writing-a-protocol-again-with---redo) |
 
 ## Order of operations
 
@@ -74,7 +74,7 @@ The two run as separate commands and can run at the same time. The commands, set
 
    Verify: both processes exit with status 0, and `data-migrate status` shows `sep41-history` and `sep41-current-state` as `done`.
 
-`RPC_URL` is needed by the first run for a protocol, which classifies its contracts. Replace `sep41` with `blend` for Blend.
+`RPC_URL` is needed by the first run for a protocol and by `--redo`, which classify its contracts. Replace `sep41` with `blend` for Blend.
 
 Next: [start the API](serve.md).
 

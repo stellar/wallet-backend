@@ -18,7 +18,6 @@ For an operator upgrading to a release that changes what wallet-backend writes f
 - [data-migrate status](#data-migrate-status)
 - [Monitoring](#monitoring)
 - [Resuming and failures](#resuming-and-failures)
-- [Upgrading from protocol-migrate and protocol-setup](#upgrading-from-protocol-migrate-and-protocol-setup)
 - [Troubleshooting](#troubleshooting)
 - [Where in the code](#where-in-the-code)
 
@@ -94,31 +93,14 @@ Live ingestion and the API keep running through all four steps. Rows the run has
 
 ## Turning on a protocol
 
-A protocol is a family of Soroban contracts that wallet-backend decodes into rows. This release knows `SEP41` and `BLEND`. See [protocols](protocols.md). Live ingestion writes nothing for a protocol until it is turned on. A protocol has two migrations, and each turns on its own part:
+A protocol is a family of Soroban contracts that wallet-backend decodes into rows. This release knows `SEP41` and `BLEND`. Live ingestion writes nothing for a protocol until it is turned on. `<protocol>-history` turns on the protocol's rows in `state_changes`, and `<protocol>-current-state` its current-state tables. Both need the live ingester running. The steps are in [protocols](protocols.md#order-of-operations). The commands that replace `protocol-setup` and `protocol-migrate` are in [upgrading](upgrading.md#protocol-migrations-run-through-data-migrate).
 
-| Migration | Turns on | Live ingester needed |
-| --- | --- | --- |
-| `<protocol>-history` | The protocol's rows in `state_changes` | Yes. It sets the boundary |
-| `<protocol>-current-state` | The protocol's current-state tables, such as `sep41_balances` | Yes. It takes over the cursor at the tip |
-
-Run them as two commands. They can run at the same time. Naming both kinds in one command fails with `a protocol's current state runs on its own: run <names> in one command and <names> in another (the two can run at the same time)`.
-
-```bash
-DATABASE_URL=<DATABASE_URL> NETWORK_PASSPHRASE=<NETWORK_PASSPHRASE> RPC_URL=<RPC_URL> \
-  LEDGER_BACKEND_TYPE=datastore DATASTORE_BUCKET_PATH=<DATASTORE_BUCKET_PATH> \
-  wallet-backend data-migrate run sep41-history
-
-DATABASE_URL=<DATABASE_URL> NETWORK_PASSPHRASE=<NETWORK_PASSPHRASE> RPC_URL=<RPC_URL> \
-  LEDGER_BACKEND_TYPE=datastore DATASTORE_BUCKET_PATH=<DATASTORE_BUCKET_PATH> \
-  wallet-backend data-migrate run sep41-current-state --start-ledger <LEDGER>
-```
-
-Before either migration starts, the first run for a protocol classifies the protocol's contracts. It reads the WASM hashes that `protocol_wasms` holds without a protocol, fetches their bytecode from `RPC_URL` with `getLedgerEntries`, and runs the protocol's validator over them. Hashes the RPC cannot return, because their entries expired or were evicted, are skipped. The run logs `classifying the contracts of <ID>` and then `Protocol setup completed successfully for protocols: [<ID>]`. Classification needs `RPC_URL`, also with the `datastore` backend. Once `classification_status` is `success`, later runs skip this step. Live ingestion classifies contracts deployed after it starts on a binary that knows the protocol.
+Before either migration starts, a run classifies the contracts of a protocol whose classification has not succeeded, and a run with `--redo` classifies them again. It reads the WASM hashes that `protocol_wasms` holds without a protocol, fetches their bytecode from `RPC_URL` with `getLedgerEntries`, and runs the protocol's validator over them. Hashes the RPC cannot return, because their entries expired or were evicted, are skipped. The run logs `classifying the contracts of <ID>` and then `Protocol setup completed successfully for protocols: [<ID>]`. Classification needs `RPC_URL`, also with the `datastore` backend. Once `classification_status` is `success`, later runs without `--redo` skip this step. Live ingestion classifies contracts deployed after it starts on a binary that knows the protocol.
 
 ### Protocol history
 
 1. The run records a request for the migration. `data-migrate status` shows it as `waiting for the live ingester`. The run takes the lock only after the boundary is set, so a backfill or another run can go while it waits.
-2. The live ingester gives the migration its boundary: the next ledger it writes. It looks for requests when it starts and after each batch of ledgers it writes, so the wait is one batch, usually one ledger. A run that names several history migrations records all their requests first and waits once. The run checks for the boundary every second and logs `data migration <NAME>: waiting for the live ingester to set its boundary ledger (it does so when it starts and after each batch of ledgers it writes)` while it waits.
+2. The live ingester gives the migration its boundary: the next ledger it writes. It looks for requests when it starts and after each batch of ledgers it writes, so the wait is one batch, usually one ledger. A run that names several history migrations records all their requests first and waits once. The run waits without a time limit and logs once a minute: `data migration <NAME>: waiting for the live ingester to set its boundary ledger. The live ingester must be running this release; ...`.
 3. From the boundary on, the live ingester writes the protocol's history rows itself.
 4. The run writes the ledgers below the boundary, newest first, down to `oldest_ingest_ledger`. It goes through the same steps as a dated migration: lock, source check, workers, retries and recompression. For each batch it deletes the protocol's rows for those ledgers and inserts the rows it extracted, in one transaction.
 
@@ -149,7 +131,7 @@ Runs the named migrations: `data-migrate run <name> [<name>...]`. `data-migrate 
 | --- | --- | --- |
 | `DATABASE_URL`, `NETWORK_PASSPHRASE`, `LOG_LEVEL` | | Same as `ingest` |
 | `LEDGER_BACKEND_TYPE` | `rpc` | Use `datastore` when retained history is older than the RPC retention window |
-| `RPC_URL` | none | Required with `rpc`. Also required for the first run for a protocol, which classifies its contracts |
+| `RPC_URL` | none | Required with `rpc`. Also required for the first run for a protocol and for `--redo`, which classify its contracts |
 | `DATASTORE_*` | | Same as `ingest`. `DATASTORE_BUCKET_PATH` is required with `datastore`. See [ledger source](configuration.md#ledger-source) |
 | `GET_LEDGERS_LIMIT` | `10` | RPC backend only |
 | `--metrics-port` | `0` | Port for `/metrics`. `0` turns it off. No environment variable |
@@ -162,7 +144,7 @@ A run of dated and history migrations goes through these steps:
 
 | Step | Behavior |
 | --- | --- |
-| Name check | An unknown name, or a name given twice, exits with an error before anything starts |
+| Name check | Before anything is classified or written, the run exits with an error for an unknown name, a name given twice, `--redo` with a dated name, current-state names mixed with the other kinds, or `--start-ledger` or `--window-size` without a current-state name. See [Troubleshooting](#troubleshooting) |
 | Lock | Takes the lock shared with every such run and every backfill. See [The lock](#the-lock) |
 | Boundary | A dated migration must be recorded by the live ingester. A protocol's history waits for its boundary. See [Protocol history](#protocol-history) |
 | Done check | A named migration with status `done` logs `data migration <NAME> is already done` and is skipped. When every named migration is `done`, the run exits with status 0 |
@@ -201,20 +183,23 @@ wallet-backend data-migrate run 2026-12-01-operations-successful sep41-history b
 | Different cursors | The run starts at the highest cursor. A ledger is rewritten for a migration only while it is below that migration's cursor, so a migration that an earlier run took part of the way joins when the run reaches its cursor |
 | One transaction per batch | Each batch is written for all the migrations in one transaction. If one migration's write fails, the batch is rolled back for all of them and no cursor moves |
 
-Current-state names run in a command of their own. See [Turning on a protocol](#turning-on-a-protocol).
+Current-state names run in a command of their own, which can go at the same time as this one.
 
 ### Writing a protocol again with --redo
 
-`--redo` writes a protocol migration again, also when it is `done`. Use it when a release fixes how a protocol's rows are derived, or when a protocol's rows are wrong.
+`--redo` writes a protocol migration again. Use it when a release fixes how a protocol's rows are derived, when a protocol's rows are wrong, or to pick up contracts whose bytecode RPC could not serve or that the validator failed on when the protocol was classified.
+
+Before the migration, `--redo` classifies the protocol's contracts again, so it needs `RPC_URL`. It classifies only the WASMs not yet assigned to a protocol. Classifying again always comes with the redo, so picking up such contracts costs a full redo of the migration.
 
 | Name | What `--redo` does |
 | --- | --- |
-| `<protocol>-history` | Sets the cursor above `latest_ingest_ledger` and the status to `pending`, then writes every ledger ingested so far, newest first: also the ones the live ingester wrote from the boundary on. The live ingester goes on writing the ledgers after them |
+| `<protocol>-history`, `done` | Sets the cursor above `latest_ingest_ledger` and the status to `pending`, then writes every ledger ingested so far, newest first: also the ones the live ingester wrote from the boundary on. The live ingester goes on writing the ledgers after them |
+| `<protocol>-history`, `pending` or `in_progress` | Continues from the cursor, like a run without `--redo`. Running the same command again after a failure or a restart does not start the redo over |
 | `<protocol>-current-state` | One transaction truncates the protocol's current-state tables, resets the cursor to `--start-ledger - 1`, and resets the status. Then a normal current-state run builds them again. `contract_tokens` is kept. It refuses to start while the status is `in_progress`: find out why the last run stopped first |
 
-The current-state truncate holds the cursor row that every live ledger transaction needs, so live ingestion stalls for every protocol until it commits. The transaction gives up after waiting 5 seconds for a table lock. Run it again if that happens. The API returns empty or partial current state for the protocol until the run reaches live ingestion.
+A run uses the protocol's membership as of when it runs. A `--redo` therefore removes the history rows of a contract that has left the protocol since, for example by a WASM upgrade, and writes rows for a contract that has joined since, also for ledgers from before the change.
 
-`--redo` with a dated name fails with `data migration <NAME> cannot be redone: a correction to it is a new data migration`.
+The current-state truncate holds the cursor row that every live ledger transaction needs, so live ingestion stalls for every protocol until it commits. The transaction gives up after waiting 5 seconds for a table lock. Run it again if that happens. The API returns empty or partial current state for the protocol until the run reaches live ingestion.
 
 ## The lock
 
@@ -367,29 +352,6 @@ A current-state run resumes from its cursor, which moves one window at a time. A
 
 `done` is final for a dated migration. Running a `done` migration again does nothing. When a later release fixes the same data again, it ships a migration with a new name. A protocol migration that is `done` runs again only with `--redo`.
 
-## Upgrading from protocol-migrate and protocol-setup
-
-The `protocol-setup` and `protocol-migrate` commands are removed. Change every script and job definition that calls them:
-
-| Earlier command | Replacement |
-| --- | --- |
-| `protocol-setup --protocol-id SEP41` | None. The first `data-migrate run` for the protocol classifies its contracts. Set `RPC_URL` for it |
-| `protocol-migrate history --protocol-id SEP41` | `data-migrate run sep41-history` |
-| `protocol-migrate history --protocol-id SEP41 --rebuild` | `data-migrate run sep41-history --redo` |
-| `protocol-migrate current-state --protocol-id SEP41 --start-ledger <LEDGER>` | `data-migrate run sep41-current-state --start-ledger <LEDGER>` |
-| `protocol-migrate current-state --protocol-id SEP41 --start-ledger <LEDGER> --rebuild` | `data-migrate run sep41-current-state --start-ledger <LEDGER> --redo` |
-| `--protocol-id SEP41,BLEND` | One name for each protocol: `data-migrate run sep41-history blend-history` |
-
-Stop any `protocol-migrate` or `protocol-setup` process of the earlier release before the upgraded live ingester starts. When it first starts, the live ingester turns each protocol's earlier history status into a history migration:
-
-| Earlier `history_migration_status` | `data-migrate status` shows | Do |
-| --- | --- | --- |
-| `success` | `<protocol>-history` as `done`, with `oldest_ingest_ledger` as its boundary | Nothing. The live ingester writes the protocol's history from here on |
-| `in_progress` or `failed` | `<protocol>-history` as `pending`, with the next ledger the live ingester writes as its boundary | Run `data-migrate run <protocol>-history`. It writes every ledger below the boundary again |
-| `not_started` | `<protocol>-history` as `off` | Run it when you want the protocol's history |
-
-Current state needs nothing. Its status column and its `protocol_<ID>_current_state_cursor` are kept as they are, and `data-migrate status` shows them as `<protocol>-current-state`. The `ingest_store` key `protocol_<ID>_history_cursor` is not read. The current-state metrics are named `wallet_data_migration_current_state_*`. See [upgrading](upgrading.md#protocol-migrations-run-through-data-migrate).
-
 ## Troubleshooting
 
 | Message | Cause | Fix |
@@ -402,11 +364,14 @@ Current state needs nothing. Its status column and its `protocol_<ID>_current_st
 | `a protocol's current state runs on its own: ...` | A current-state name and another kind in one command | Run them as two commands |
 | `--start-ledger is required for <NAMES> and must be above 0` | A current-state name without `--start-ledger` | Set it. See [Protocol current state](#protocol-current-state) |
 | `classifying the contracts of <ID> reads WASM bytecode over RPC: --rpc-url is not set` | The first run for a protocol without `RPC_URL` | Set `RPC_URL` |
-| `the contracts of protocol <ID> are not classified (status <STATUS>): run this migration with --rpc-url set so its contracts can be classified` | Classification did not finish | Run again with `RPC_URL` set |
+| `--redo classifies the contracts of <IDs> again, which reads WASM bytecode over RPC: --rpc-url is not set` | `--redo` without `RPC_URL` | Set `RPC_URL` |
+| `--start-ledger only applies to <protocol>-current-state names`, or the same for `--window-size` | A current-state flag without a current-state name | Drop the flag, or run the current-state name |
 | `data migration <NAME> cannot be redone: a correction to it is a new data migration` | `--redo` with a dated name | Run without `--redo` |
 | `protocol "<ID>" current state migration is marked in_progress; investigate the dead run before rebuilding` | `--redo` while a current-state run is active or died without marking itself stopped | Make sure no run for the protocol is active, then find out why the last one died |
 | The current-state run sits at `migration gated on live ingestion's classification frontier` | The live ingester is stopped or behind | Start or fix live ingestion. The run cannot finish without it |
 | The history run sits at `waiting for the live ingester to set its boundary ledger` | The live ingester is stopped, or runs an earlier release | Start the live ingester on the release binary |
+| `the data migration lock session is no longer alive, so another run may hold the lock: ...` | The database session that holds the run's lock ended, for example in a database failover | Run the same command again. It resumes from the cursor |
+| The live ingester exits with `the protocol history boundary is unknown: ...` | Setting a history boundary failed, and reading it back failed too | Restart the live ingester. It reads the boundary again on start |
 | `the ledger backend cannot serve the oldest ingested ledger <N> (history older than the RPC retention window needs --ledger-backend-type=datastore)` | The ledger is outside the RPC retention window | Run with `LEDGER_BACKEND_TYPE=datastore` and `DATASTORE_BUCKET_PATH` set |
 | `ledgers [<LO>, <HI>] failed 3 times: <ERROR>` | `<ERROR>` names the cause, often the ledger source | Fix the cause and run again |
 | `interrupted at ledgers [<LO>, <HI>]` | The process got SIGTERM or an interrupt | Run again |
@@ -440,6 +405,6 @@ LIMIT 20;
 | `internal/services/protocol_migrate_current_state_rebuild.go` | `--redo` for current state |
 | `internal/services/protocol_setup.go` | Classification |
 | `internal/data/data_migrations.go` | `data_migrations` reads and writes |
-| `internal/services/ingest_live.go` | Records each boundary, and carries an earlier history status over |
+| `internal/services/ingest_live.go` | Records each boundary |
 | `internal/services/ingest_backfill.go` | Backfill's lock and its protocol history rows |
 | `internal/metrics/data_migration.go`, `migration.go` | Data migration and current-state metrics |

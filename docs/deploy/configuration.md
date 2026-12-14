@@ -164,14 +164,14 @@ Runs data migrations: dated migrations that rewrite history rows ingested before
 
 | Flag | Env var | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `--rpc-url` | `RPC_URL` | (none) | when `rpc` | Stellar RPC URL. Also needed by the first run for a protocol, which classifies its contracts. A current-state run uses it for contract metadata and the chain tip when it is set |
+| `--rpc-url` | `RPC_URL` | (none) | when `rpc` | Stellar RPC URL. Also needed by the first run for a protocol and by `--redo`, which classify its contracts. A current-state run uses it for contract metadata and the chain tip when it is set |
 | `--ledger-backend-type` | `LEDGER_BACKEND_TYPE` | `rpc` | no | `rpc` or `datastore`. Use `datastore` for history older than the RPC retention window |
 | `--get-ledgers-limit` | `GET_LEDGERS_LIMIT` | `10` | no | Ledgers per RPC request. Ignored for `datastore` |
 | `--metrics-port` | no env var | `0` | no | Port for Prometheus `/metrics`. `0` disables it |
 | `--data-migration-workers` | `DATA_MIGRATION_WORKERS` | `1` | no | Workers that rewrite history at the same time. Each worker adds one reader on the ledger source and one writer on the database. From 1 to 10: the run's database pool has 12 connections, one per worker plus two the run holds. Not used by `<protocol>-current-state` names |
-| `--redo` | no env var | `false` | no | Write the named protocol migrations again, also when they are done. For `<protocol>-history`, every ledger ingested so far. For `<protocol>-current-state`, delete the protocol's current-state rows and build them again from `--start-ledger`. Rejected for dated migrations |
-| `--start-ledger` | no env var | `0` | for `<protocol>-current-state` | Ledger to build a protocol's current state from. Not used by other names |
-| `--window-size` | no env var | `100` | no | Ledgers a current-state run commits together. `0` or `1` commits every ledger. Only for `<protocol>-current-state` names |
+| `--redo` | no env var | `false` | no | Write the named protocol migrations again after classifying their contracts again. See [data migrations](data-migrations.md#writing-a-protocol-again-with---redo). Rejected for dated migrations |
+| `--start-ledger` | no env var | `0` | for `<protocol>-current-state` | Ledger to build a protocol's current state from. Refused without a `<protocol>-current-state` name |
+| `--window-size` | no env var | `100` | no | Ledgers a current-state run commits together. `0` or `1` commits every ledger. Refused without a `<protocol>-current-state` name |
 
 `data-migrate status` takes only `--database-url`.
 
@@ -199,9 +199,10 @@ Each command checks these at startup and exits with the quoted error.
 - **Backend checks in data-migrate.** `data-migrate run` fails with `--rpc-url is required when --ledger-backend-type=rpc`, `--datastore-bucket-path is required when --ledger-backend-type=datastore`, or `invalid --ledger-backend-type "<value>", must be 'rpc' or 'datastore'`.
 - **Missing start ledger.** `data-migrate run` with a `<protocol>-current-state` name fails with `--start-ledger is required for <names> and must be above 0`.
 - **Current state with other names.** `data-migrate run` fails with `a protocol's current state runs on its own: run <names> in one command and <names> in another (the two can run at the same time)`.
-- **Classification without RPC.** The first `data-migrate run` for a protocol fails with `classifying the contracts of <ID> reads WASM bytecode over RPC: --rpc-url is not set`.
+- **Current-state flag without a current-state name.** `data-migrate run` fails with `--start-ledger only applies to <protocol>-current-state names`, or the same for `--window-size`.
+- **Classification without RPC.** The first `data-migrate run` for a protocol fails with `classifying the contracts of <ID> reads WASM bytecode over RPC: --rpc-url is not set`, and `--redo` with `--redo classifies the contracts of <IDs> again, which reads WASM bytecode over RPC: --rpc-url is not set`.
 - **Workers out of range.** `data-migrate run` fails with `--data-migration-workers must be at least 1, got <value>` or `--data-migration-workers must be at most 10: the run's database pool has 12 connections, one per worker plus 2 the run holds, got <value>`.
-- **Unknown data migration.** `data-migrate run` fails with `unknown data migration "<name>", known: <names>`.
+- **Bad data migration names.** `data-migrate run` fails with `unknown data migration "<name>", known: <names>`, `data migration "<name>" is named twice`, or, for `--redo` with a dated name, `data migration <name> cannot be redone: a correction to it is a new data migration`.
 - **Bad duration.** The `--db-max-conn-*` and `--datastore-retry-wait` options fail with `<name> cannot be empty` or `couldn't parse duration in <name>: <cause>`.
 - **Bad log level.** `--log-level` fails with `couldn't parse log level in log-level: <cause>`.
 - **Bad auth key.** `serve` rejects an invalid Stellar address in `--client-auth-public-keys` with `validating public key "<key>" in client-auth-public-keys: <cause>`.

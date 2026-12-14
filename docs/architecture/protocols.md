@@ -35,7 +35,7 @@ Five tables hold the shared protocol state:
 
 | Table | Holds |
 | --- | --- |
-| `protocols` | One row per protocol, with `classification_status` and `current_state_migration_status`. Each is `not_started`, `in_progress`, `success` or `failed`. Its `history_migration_status` column is read only when a live ingester first starts on a database whose protocol history an earlier release wrote. |
+| `protocols` | One row per protocol, with `classification_status` and `current_state_migration_status`. Each is `not_started`, `in_progress`, `success` or `failed`. Its `history_migration_status` column is unused. |
 | `protocol_wasms` | Every WASM hash seen, with `protocol_id` set once classified and NULL otherwise. |
 | `protocol_contracts` | Every contract instance seen, with the WASM hash it runs. |
 | `ingest_store` | The current-state cursor of each protocol, `protocol_<ID>_current_state_cursor`, next to live ingestion's own cursors. |
@@ -87,9 +87,9 @@ Validators run in protocol ID order, and the first match wins. A WASM claimed by
 
 Live ingestion builds one plan per persist batch (one ledger by default), before any transaction of the batch opens, and reuses it across retries. A retry never repeats RPC calls. A contract classified in one ledger of a batch is claimed under that binding for every later ledger of the same batch.
 
-Failures increment `wallet_ingestion_wasm_classification_failures_total`. Its `reason` label is `spec_extraction_error` or `validate_error`. Its `protocol_id` label is the validator that was running, or `unknown` when spec extraction failed first. A pass over stored WASMs runs again only while the protocol's `classification_status` is not `success`.
+Failures increment `wallet_ingestion_wasm_classification_failures_total`. Its `reason` label is `spec_extraction_error` or `validate_error`. Its `protocol_id` label is the validator that was running, or `unknown` when spec extraction failed first.
 
-The pass over stored WASMs sets `classification_status` to `in_progress` at the start and to `success` or `failed` at the end. A `data-migrate run` for a protocol runs it while the status is not `success`, and needs `--rpc-url` for it. A protocol migration does not start until classification is `success`.
+The pass over stored WASMs sets `classification_status` to `in_progress` at the start and to `success` or `failed` at the end. A `data-migrate run` for a protocol runs it while the status is not `success`, and every time with `--redo`. It needs `--rpc-url` for it. A protocol migration does not start until classification is `success`.
 
 ## Processing
 
@@ -138,11 +138,7 @@ A protocol turned on after ingestion started has no rows for the ledgers already
 
 Current state is a running total of deltas. A current-state migration must start at or before the first ledger that touched any of the protocol's contracts, or the totals are wrong. History rows of a ledger depend on that ledger alone, so history is written like any other data migration.
 
-Order of operations:
-
-1. Run `migrate up` with a binary that contains the protocol. This registers the protocol row.
-2. Run live ingestion with that binary. Both migrations depend on it, as explained below.
-3. Run `data-migrate run <protocol>-current-state --start-ledger <LEDGER>` and, in a second process, `data-migrate run <protocol>-history`. The first run for the protocol classifies its stored WASMs first.
+The operator's steps are in [protocols](../deploy/protocols.md#order-of-operations). Both migrations need live ingestion running, as explained below.
 
 ### History
 
@@ -198,16 +194,7 @@ While the migration is behind, live ingestion's CAS fails on every ledger and it
 
 ### Redo
 
-`--redo` writes a protocol migration again, also when it is done.
-
-| Migration | What it does | Then |
-| --- | --- | --- |
-| `<protocol>-history` | Sets the cursor above `latest_ingest_ledger` and the status to `pending`. Nothing is deleted up front: each batch replaces its own ledgers. | A normal history run over every ledger ingested so far, also the ones live ingestion wrote. |
-| `<protocol>-current-state` | One transaction resets the cursor to `--start-ledger - 1`, resets the status, and truncates the protocol's current-state tables. It refuses to run while the status is `in_progress`, since that points to a run that is still going or died without marking itself. | A normal current-state run from `--start-ledger`. |
-
-The current-state wipe runs on the connection that holds the advisory lock. If that session dies, the wipe cannot commit under a lock another run has since taken.
-
-The current-state wipe holds the cursor row lock that every live ledger transaction needs. Live ingestion stalls for all protocols until it commits. The transaction sets `lock_timeout = 5s`, so a long API read on the tables makes it fail fast. Run it again when that happens. It is safe to run again after a failure.
+`--redo` classifies the protocol's contracts again, then writes the migration again. What it does for each kind is in [data migrations](../deploy/data-migrations.md#writing-a-protocol-again-with---redo). A history redo deletes nothing up front: each batch replaces its own ledgers. The current-state wipe runs on the connection that holds the advisory lock. If that session dies, the wipe cannot commit under a lock another run has since taken.
 
 ## SEP-41
 

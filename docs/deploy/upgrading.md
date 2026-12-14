@@ -145,24 +145,22 @@ Changes that affect the upgrade itself, newest first.
 
 ### Protocol migrations run through data-migrate
 
-The release removes the `protocol-setup` and `protocol-migrate` commands. A protocol's history and current state are data migrations, run with `data-migrate run`, and the first run for a protocol classifies its contracts. Change every script and job definition that calls the removed commands. Their replacements are in [data migrations](data-migrations.md#upgrading-from-protocol-migrate-and-protocol-setup).
+The release removes the `protocol-setup` and `protocol-migrate` commands. A protocol's history and current state are data migrations, run with `data-migrate run`, and the first run for a protocol classifies its contracts. Change every script and job definition that calls the removed commands:
 
 | Earlier | This release |
 | --- | --- |
 | `protocol-setup --protocol-id <ID>` | No command. The first `data-migrate run` for the protocol classifies its contracts, with `RPC_URL` set |
 | `protocol-migrate history --protocol-id <ID>` | `data-migrate run <protocol>-history`, for example `sep41-history` |
 | `protocol-migrate current-state --protocol-id <ID> --start-ledger <LEDGER>` | `data-migrate run <protocol>-current-state --start-ledger <LEDGER>` |
-| `--rebuild` | `--redo` |
+| `--protocol-id SEP41,BLEND` | One name for each protocol: `data-migrate run sep41-history blend-history` |
+| `--rebuild` | `--redo`. See [writing a protocol again](data-migrations.md#writing-a-protocol-again-with---redo) |
 | `wallet_migration_*` metrics | `wallet_data_migration_current_state_*`, with the same suffixes and labels. A history migration reports `wallet_data_migration_cursor` and `wallet_data_migration_errors_total` with `name="<protocol>-history"` |
 | `ingest_store` key `protocol_<ID>_history_cursor` | Not read. The history migration's progress is its row in `data_migrations` |
 
-Stop any `protocol-setup` or `protocol-migrate` process before the upgraded live ingester starts. On its first start the live ingester turns each protocol's earlier history status into a history migration:
+Add these to the [procedure](#procedure):
 
-| Earlier `history_migration_status` | After the first start | Do |
-| --- | --- | --- |
-| `success` | `<protocol>-history` is `done` | Nothing |
-| `in_progress` or `failed` | `<protocol>-history` is `pending`, with the next ledger the live ingester writes as its boundary | Run `data-migrate run <protocol>-history`. It writes every ledger below the boundary again |
-| `not_started` | `<protocol>-history` is `off` | Run it when you want the protocol's history |
+1. Before step 3, stop any running `protocol-setup` or `protocol-migrate` process.
+2. After step 5, run `data-migrate run <protocol>-history` for every protocol whose history you want. Until it runs, the protocol's history is off: the live ingester writes no history rows for it. This holds also on a database where `protocol-migrate history` finished, because the release does not read the earlier history status. The run writes the protocol's history again for every ledger below its boundary.
 
 A protocol's current state carries over as it is: its status and its cursor are kept, and `data-migrate status` shows it as `<protocol>-current-state`.
 
@@ -195,6 +193,8 @@ If your retained history is older than the RPC retention window, run the data mi
 ## Rolling back
 
 Rolling back after `migrate up` is not supported. To return to an earlier release, restore the database from a backup taken before the upgrade and run the earlier image against it.
+
+Once the upgraded live ingester has started, do not run an earlier release's ingester against the database. A data migration covers only the ledgers below the boundary recorded at that first start, so the ledgers an earlier ingester writes after it keep the earlier values.
 
 Lower the risk by running a new release against a copy of your data, or in a non-production environment, before it reaches production.
 
