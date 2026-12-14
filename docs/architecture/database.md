@@ -34,7 +34,7 @@ Ingest writes every ledger into the history hypertables and upserts balances int
 | Kind | Tables | Grows with | Written by |
 |---|---|---|---|
 | History hypertables | `transactions`, `transactions_accounts`, `operations`, `operations_accounts`, `state_changes` | ledgers retained | live ingest, backfill; `data-migrate` rewrites older rows |
-| Current state from ledger entries | `native_balances`, `trustline_balances`, `sac_balances`, `liquidity_pools`, `liquidity_pool_balances`, `trustline_assets`, `contract_tokens`, `protocol_wasms`, `protocol_contracts` | accounts and tokens on the network | checkpoint bootstrap once, then live ingest; the first `data-migrate run` for a protocol also classifies `protocol_wasms` and writes `contract_tokens` metadata |
+| Current state from ledger entries | `native_balances`, `trustline_balances`, `sac_balances`, `liquidity_pools`, `liquidity_pool_balances`, `trustline_assets`, `contract_tokens`, `protocol_wasms`, `protocol_contracts` | accounts and tokens on the network | checkpoint bootstrap once, then live ingest; the first `data-migrate run` for a protocol, and one with `--redo`, also classifies `protocol_wasms` and writes `contract_tokens` metadata |
 | Current state from protocol events | `sep41_balances`, `sep41_allowances` | SEP-41 holders | `data-migrate run sep41-current-state` for ledgers already ingested, then live ingest once the protocol cursor exists |
 | Hash lookup hypertable | `transaction_hashes` | retained transactions, plus up to 30 days of dropped ones, about 8.5 bytes per row today, 6.14 at 10k tx/s; see [Scaling by transaction rate](data-model.md#scaling-by-transaction-rate) | live ingest, backfill |
 | Bookkeeping | `ingest_store`, `protocols`, `data_migrations`, `gorp_migrations` | constant | ingest and `data-migrate` (cursors), `migrate up` and `data-migrate` (`protocols`), ingest and `data-migrate` (`data_migrations`), sql-migrate (`gorp_migrations`) |
@@ -136,7 +136,7 @@ The run holds an advisory lock that every run of dated and history migrations an
 
 Live ingest writes each batch of ledgers (one ledger by default, up to `LIVE_PERSIST_MAX_BATCH_SIZE`) through six transactions on separate connections: five siblings stream the bulk tables by `COPY`, and a coordinating transaction writes all current state (contracts, protocol state, every balance table) and the cursor. The siblings commit first without waiting on the WAL flush; the coordinator commits last, synchronously, and its flush covers them. A crash before the first commit loses nothing. A crash between the commits can leave bulk rows above the cursor; startup reconciliation deletes them, and every read query is bounded by the cursor so they are never served. Current state commits with the cursor and is never ahead of it. Details in [ingestion](ingestion.md#live-mode).
 
-Live ingest holds a session-level advisory lock keyed on the network passphrase for its whole life. The lock is what stops two live ingesters from writing the same network. Protocol migrations hold their own lock per protocol and strategy. Data migrations share one lock, so one runs at a time.
+Live ingest holds a session-level advisory lock keyed on the network passphrase for its whole life. The lock is what stops two live ingesters from writing the same network. A protocol's current-state run holds its own lock per protocol. Runs of dated and history migrations and backfills share one lock, so one of them runs at a time.
 
 ## Connections
 

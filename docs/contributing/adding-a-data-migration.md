@@ -21,7 +21,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 | --- | --- |
 | A new or corrected column on `transactions`, `operations`, `state_changes`, or the participant tables | A data migration |
 | Added or removed rows in those tables | A data migration that follows [Changing the set of rows](#changing-the-set-of-rows) |
-| A protocol's current state, which is a running total over earlier ledgers | `data-migrate run <protocol>-current-state --redo`. See [data migrations](../deploy/data-migrations.md#writing-a-protocol-again-with---redo) |
+| A protocol's current state, which is a running total over earlier ledgers | `data-migrate run <protocol>-current-state --redo --start-ledger <LEDGER>`. See [data migrations](../deploy/data-migrations.md#writing-a-protocol-again-with---redo) |
 | A protocol's state changes | `data-migrate run <protocol>-history --redo`. Every protocol has this migration already |
 
 ## Steps

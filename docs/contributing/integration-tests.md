@@ -95,7 +95,7 @@ All containers join one Docker network and carry the label `org.testcontainers.s
 | `wallet-backend-ingest` | `wallet-backend:integration-test-<SHORT_SHA>` | Runs `migrate up`, then `ingest`. | 8003 |
 | `wallet-backend-api` | `wallet-backend:integration-test-<SHORT_SHA>` | Runs `serve`. | 8002 |
 | `wallet-backend-backfill-<N>` | `wallet-backend:integration-test-<SHORT_SHA>` | Backfill run started by `BackfillTestSuite`. | 8003 |
-| `wallet-backend-data-migrate-current-state` | `wallet-backend:integration-test-<SHORT_SHA>` | One-shot `data-migrate run` started by `DataMigrationTestSuite`. | none |
+| `wallet-backend-data-migrate-*`, `wallet-backend-blend-data-migrate-*` | `wallet-backend:integration-test-<SHORT_SHA>` | One-shot `data-migrate run` commands started by `DataMigrationTestSuite`, `MemoMigrationTestSuite` and `BlendMigrationTestSuite`. | none |
 
 Setup runs in this order:
 

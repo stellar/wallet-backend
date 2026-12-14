@@ -1,6 +1,6 @@
 # Observability
 
-For operators wiring wallet-backend into Prometheus, dashboards and log shipping. After reading it you can scrape every process, pick health probes, alert on the right series and read the logs.
+For operators wiring wallet-backend into Prometheus, dashboards and log shipping. After reading it you can scrape every process, pick health checks, alert on the right series and read the logs.
 
 ## Contents
 
@@ -200,7 +200,7 @@ Recorded on `ingest`. The lag gauge updates once per second in live mode only.
 | `wallet_ingestion_state_change_processing_duration_seconds` | histogram | `processor` | Time per state-change processor, for example `EffectsProcessor` or `TokenTransferProcessor` |
 | `wallet_ingestion_state_changes_total` | counter | `type`, `category` | State changes written. `type` holds the state-change reason |
 | `wallet_ingestion_protocol_state_processing_duration_seconds` | histogram | `protocol_id`, `phase` | Protocol state time per phase: `process_ledger`, `persist_history`, `persist_current_state` |
-| `wallet_ingestion_wasm_classification_failures_total` | counter | `protocol_id`, `reason` | WASM classification errors. `protocol_id` is the validator tried, or `unknown`. `reason` is `spec_extraction_error` or `validate_error`. Stored WASMs are classified again only by a `data-migrate run` for a protocol whose `classification_status` is not `success` |
+| `wallet_ingestion_wasm_classification_failures_total` | counter | `protocol_id`, `reason` | WASM classification errors. `protocol_id` is the validator tried, or `unknown`. `reason` is `spec_extraction_error` or `validate_error`. Stored WASMs are classified again by a `data-migrate run` for a protocol whose `classification_status` is not `success`, or by one with `--redo` |
 | `wallet_ingestion_external_ref_contracts_total` | counter | none | Contract instances whose executable is a CAP-0085 external reference with no WASM hash. These stay unclassified |
 
 ### Current-state migration
@@ -263,7 +263,7 @@ level=debug msg="upserted <N> trustlines, deleted <N> trustlines"
 level=debug msg="simulate <CONTRACT_ID>.<FUNCTION> transient err (attempt <N>/<MAX>): <ERROR>"
 ```
 
-`serve` logs two `INFO` lines for every HTTP request, including probes and scrapes:
+`serve` logs two `INFO` lines for every HTTP request, including health checks and scrapes:
 
 | Message | Fields |
 | --- | --- |
@@ -293,7 +293,7 @@ There is no external error tracker. Every 500 and 503 response, every recovered 
 | `internal/metrics/` | Every `wallet_*` metric definition, plus the `go_*` and `process_*` collectors |
 | `internal/serve/serve.go` | `serve` routes: `/health`, `/api-metrics`, GraphQL, admin pprof server |
 | `internal/ingest/ingest.go` | `ingest` server: `/health`, `/ingest-metrics`, admin pprof server |
-| `cmd/protocol_migrate.go` | `/metrics` server on `--metrics-port` |
+| `cmd/data_migrate_protocols.go` | `/metrics` server on `--metrics-port` |
 | `cmd/data_migrate.go` | `data-migrate run` options, including `--metrics-port` |
 | `internal/serve/httphandler/health.go` | Health rules and the 50-ledger threshold |
 | `internal/serve/middleware/metrics_middleware.go` | HTTP labels `endpoint` and `method` |

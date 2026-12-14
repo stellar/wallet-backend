@@ -159,7 +159,7 @@ The balance and pool tables take upserts and deletes on most ledgers, so their s
 
 | Table | Primary key | Purpose | Written by |
 | --- | --- | --- | --- |
-| `protocols` | `id` | One row per registered protocol, with `classification_status`, `history_migration_status`, `current_state_migration_status` | `migrate up` and `data-migrate run` insert the row. `data-migrate run` sets `classification_status` and `current_state_migration_status`. `history_migration_status` holds what an earlier release wrote; the live ingester reads it once to record the protocol's history migration |
+| `protocols` | `id` | One row per registered protocol, with `classification_status`, `history_migration_status`, `current_state_migration_status` | `migrate up` and `data-migrate run` insert the row. `data-migrate run` sets `classification_status` and `current_state_migration_status`. Nothing reads or writes `history_migration_status`; a protocol's history migration is its row in `data_migrations` |
 | `protocol_wasms` | `wasm_hash` | Every WASM hash seen, with the protocol it matched (`protocol_id`, NULL if none) | Checkpoint bootstrap, live ingester, `data-migrate run` |
 | `protocol_contracts` | `contract_id` | Contract-to-WASM mapping, plus an optional contract `name` | Checkpoint bootstrap, live ingester |
 | `sep41_balances` | `(account_id, contract_id)` | Balances of SEP-41 tokens that are not SACs | SEP-41 processor: `data-migrate run sep41-current-state`, then the live ingester |

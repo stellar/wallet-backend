@@ -146,7 +146,7 @@ If the context ends during an attempt or a wait, the ladder returns the cancella
 
 Ledgers already handed to process or persist when the pipeline stops are dropped. The cursor rests on the last batch that fully committed, and a restart resumes from `latest_ingest_ledger + 1`.
 
-After every batch, persist gives a boundary ledger to each protocol history migration that a `data-migrate run` asked for, and checks for current-state cursors that a `data-migrate run` created since startup. Both lookups are made only for protocols that are not turned on yet, and a failed read is logged and retried after the next batch. Every 100 ledgers, persist rereads `oldest_ingest_ledger` for the metric.
+After every batch, persist gives a boundary ledger to each protocol history migration that a `data-migrate run` asked for, and checks for current-state cursors that a `data-migrate run` created since startup. Both lookups are made only for protocols that are not turned on yet, and a failed read is logged and retried after the next batch. When setting a history boundary fails and reading it back fails too, the live ingester stops instead; it reads the boundary again when it restarts. Every 100 ledgers, persist rereads `oldest_ingest_ledger` for the metric.
 
 ### Shutdown
 
@@ -188,7 +188,7 @@ A ledger fetch in backfill retries up to 10 times with the same waits as live fe
 
 A ledger with no transactions has no row in `transactions`. Gap detection lists it as a gap, so backfill fetches it again and writes nothing.
 
-Backfill writes only `transactions`, `transactions_accounts`, `operations`, `operations_accounts`, and `state_changes`, plus `oldest_ingest_ledger`. It does not write balance tables, protocol tables, or `latest_ingest_ledger`, and it does not change TimescaleDB policies or run the pool-size check. That is why it takes no advisory lock and can run while the live ingester runs.
+Backfill writes only `transactions`, `transactions_accounts`, `operations`, `operations_accounts`, and `state_changes`, plus `oldest_ingest_ledger`. It does not write balance tables, protocol tables, or `latest_ingest_ledger`, and it does not change TimescaleDB policies or run the pool-size check. That is why it does not take the live ingester's lock and can run while the live ingester runs. When it has gaps to fill it takes the [data migration lock](../deploy/data-migrations.md#the-lock), so it does not run at the same time as another backfill or a run of dated or history migrations.
 
 A cancelled backfill exits with an error, not status 0. Batches that never started are logged as `Backfill batches cancelled before starting`. Rerun it with the same range. Gap detection skips what was written.
 

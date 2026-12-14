@@ -86,7 +86,7 @@ The SAC instance processor reads contract instance entries and decodes the wrapp
 ### SEP-41 detection
 
 1. The protocol WASM processor records the bytecode of every uploaded contract code entry. The protocol contracts processor maps each WASM contract instance to its WASM hash.
-2. Classification runs once per ledger during live ingestion, and once over existing contracts on the first `data-migrate run` for the protocol.
+2. Classification runs once per ledger during live ingestion, and over existing contracts on the first `data-migrate run` for the protocol and on each run with `--redo`.
 3. The spec extractor compiles the WASM with wazero and reads its `contractspecv0` custom section. A WASM whose spec cannot be read is dropped from matching and stays unclassified.
 4. Validators run in lexicographic protocol-ID order. The first validator to match a WASM claims it. SEP-41 is the only registered validator.
 5. The SEP-41 match requires every function below, with exact parameter names, types, and order.
