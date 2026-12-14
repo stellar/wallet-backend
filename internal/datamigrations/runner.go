@@ -164,14 +164,14 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 	// all at its next look and the run waits once.
 	for _, migration := range migrations {
 		if IsOnRequest(migration.Name()) {
-			if err := r.request(ctx, migration); err != nil {
+			if err = r.request(ctx, migration); err != nil {
 				return err
 			}
 		}
 	}
 	for _, migration := range migrations {
 		if IsOnRequest(migration.Name()) {
-			if err := r.waitForBoundary(ctx, migration.Name()); err != nil {
+			if err = r.waitForBoundary(ctx, migration.Name()); err != nil {
 				return err
 			}
 		}
