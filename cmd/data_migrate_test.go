@@ -83,6 +83,33 @@ func TestSplitMigrationNames(t *testing.T) {
 	}
 }
 
+func TestProtocolsToClassify(t *testing.T) {
+	status := map[string]string{
+		"BLEND": data.StatusSuccess,
+		"SEP41": data.StatusFailed,
+		"OTHER": data.StatusNotStarted,
+	}
+	testCases := []struct {
+		name        string
+		protocolIDs []string
+		redo        bool
+		want        []string
+	}{
+		{name: "a classified protocol is skipped", protocolIDs: []string{"BLEND"}},
+		{name: "a redo classifies a classified protocol again", protocolIDs: []string{"BLEND"}, redo: true, want: []string{"BLEND"}},
+		{name: "a failed classification runs again", protocolIDs: []string{"SEP41"}, want: []string{"SEP41"}},
+		{name: "a protocol not classified yet is classified", protocolIDs: []string{"OTHER"}, want: []string{"OTHER"}},
+		{name: "a protocol with no row is classified", protocolIDs: []string{"NEW"}, want: []string{"NEW"}},
+		{name: "only the ones not classified, sorted", protocolIDs: []string{"SEP41", "BLEND", "OTHER"}, want: []string{"OTHER", "SEP41"}},
+		{name: "a redo classifies every one, sorted", protocolIDs: []string{"SEP41", "BLEND", "OTHER"}, redo: true, want: []string{"BLEND", "OTHER", "SEP41"}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, protocolsToClassify(tc.protocolIDs, status, tc.redo))
+		})
+	}
+}
+
 func TestKnownMigrationNames(t *testing.T) {
 	names := knownMigrationNames()
 	for _, want := range []string{

@@ -98,7 +98,7 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 		Long: "Runs the named migrations while ingestion and the API keep running. `data-migrate status` lists the names. " +
 			"Dated migrations and a protocol's history (<protocol>-history) rewrite the ledgers below their boundaries, newest first; several of them in one run read each ledger once, and only one such run goes at a time. " +
 			"A protocol's current state (<protocol>-current-state) is built from --start-ledger forward until live ingestion takes over; it runs in a command of its own, which can go at the same time as the other kind. " +
-			"The first run for a protocol classifies its contracts, which needs --rpc-url. " +
+			"The first run for a protocol classifies its contracts, and a run with --redo classifies them again; both need --rpc-url. " +
 			"An interrupted run resumes when it is started again.",
 		Args: cobra.MinimumNArgs(1),
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
@@ -166,8 +166,8 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 				})
 			}
 			// Running a protocol's history turns the protocol on, which starts with
-			// classifying its contracts.
-			if err = ensureClassified(ctx, protocols, names.historyProtocols); err != nil {
+			// classifying its contracts. A redo classifies them again.
+			if err = ensureClassified(ctx, protocols, names.historyProtocols, redo); err != nil {
 				return err
 			}
 
@@ -207,7 +207,7 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 		log.Fatalf("Error initializing a config option: %s", err.Error())
 	}
 	cmd.Flags().IntVar(&metricsPort, "metrics-port", 0, "Port to expose Prometheus /metrics on. 0 disables (default).")
-	cmd.Flags().BoolVar(&redo, "redo", false, "Write the named migrations again. For a protocol's history: every ledger ingested so far once it is done; a history that is not done continues from its cursor. For a protocol's current state: delete its rows and build them again from --start-ledger. Not for dated migrations.")
+	cmd.Flags().BoolVar(&redo, "redo", false, "Write the named migrations again, and classify the named protocols' contracts again (needs --rpc-url). For a protocol's history: every ledger ingested so far once it is done; a history that is not done continues from its cursor. For a protocol's current state: delete its rows and build them again from --start-ledger. Not for dated migrations.")
 	cmd.Flags().Uint32Var(&startLedger, "start-ledger", 0, "Ledger to build a protocol's current state from. Required for <protocol>-current-state names, not used by the others.")
 	cmd.Flags().Uint32Var(&windowSize, "window-size", 100, "Ledgers a current-state run commits together (0 or 1 commits every ledger). Only for <protocol>-current-state names.")
 

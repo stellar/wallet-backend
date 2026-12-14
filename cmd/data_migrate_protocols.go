@@ -108,8 +108,10 @@ func (r protocolRun) rpcService() (services.RPCService, error) {
 
 // ensureClassified classifies the contracts of the given protocols that are not
 // classified yet, so that running a protocol's migration is all it takes to turn the
-// protocol on. Classification reads WASM bytecode over RPC.
-func ensureClassified(ctx context.Context, r protocolRun, protocolIDs []string) error {
+// protocol on. With redo it classifies the contracts of every given protocol again, which
+// picks up contracts whose bytecode RPC did not serve or that a validator failed on.
+// Classification reads WASM bytecode over RPC.
+func ensureClassified(ctx context.Context, r protocolRun, protocolIDs []string, redo bool) error {
 	if len(protocolIDs) == 0 {
 		return nil
 	}
@@ -121,23 +123,20 @@ func ensureClassified(ctx context.Context, r protocolRun, protocolIDs []string) 
 	if err != nil {
 		return fmt.Errorf("reading protocols: %w", err)
 	}
-	classified := map[string]bool{}
+	status := make(map[string]string, len(protocols))
 	for _, p := range protocols {
-		classified[p.ID] = p.ClassificationStatus == data.StatusSuccess
+		status[p.ID] = p.ClassificationStatus
 	}
-	var pending []string
-	for _, protocolID := range protocolIDs {
-		if !classified[protocolID] {
-			pending = append(pending, protocolID)
-		}
-	}
+	pending := protocolsToClassify(protocolIDs, status, redo)
 	if len(pending) == 0 {
 		return nil
 	}
-	sort.Strings(pending)
 
 	rpcService, err := r.rpcService()
 	if err != nil {
+		if redo {
+			return fmt.Errorf("--redo classifies the contracts of %s again, which reads WASM bytecode over RPC: %w", strings.Join(pending, ", "), err)
+		}
 		return fmt.Errorf("classifying the contracts of %s reads WASM bytecode over RPC: %w", strings.Join(pending, ", "), err)
 	}
 	metadataService, err := services.NewContractMetadataService(rpcService)
@@ -163,6 +162,20 @@ func ensureClassified(ctx context.Context, r protocolRun, protocolIDs []string) 
 	return nil
 }
 
+// protocolsToClassify returns, sorted, the protocols whose contracts a run classifies:
+// every given protocol with redo, otherwise the ones whose classification status is not
+// success. status maps a protocol to its classification status.
+func protocolsToClassify(protocolIDs []string, status map[string]string, redo bool) []string {
+	var pending []string
+	for _, protocolID := range protocolIDs {
+		if redo || status[protocolID] != data.StatusSuccess {
+			pending = append(pending, protocolID)
+		}
+	}
+	sort.Strings(pending)
+	return pending
+}
+
 // currentStateRun is the configuration of a run of protocols' current state.
 type currentStateRun struct {
 	protocolRun
@@ -180,7 +193,7 @@ func runCurrentState(ctx context.Context, r currentStateRun) error {
 	if r.startLedger == 0 {
 		return fmt.Errorf("--start-ledger is required for %s and must be above 0", strings.Join(currentStateNames(r.protocolIDs), ", "))
 	}
-	if err := ensureClassified(ctx, r.protocolRun, r.protocolIDs); err != nil {
+	if err := ensureClassified(ctx, r.protocolRun, r.protocolIDs, r.redo); err != nil {
 		return err
 	}
 
