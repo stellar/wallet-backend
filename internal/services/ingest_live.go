@@ -1086,6 +1086,9 @@ func (m *ingestService) recordBatchPersisted(ctx context.Context, batch []proces
 	m.reprobeProtocolCursors(ctx)
 	// The whole batch is persisted, so a history boundary is the first ledger after it.
 	if err := m.syncProtocolHistoryBoundaries(ctx, batch[len(batch)-1].seq+1); err != nil {
+		if errors.Is(err, errHistoryBoundaryUnknown) {
+			return err
+		}
 		log.Ctx(ctx).Warnf("checking for requested protocol history: %v", err)
 	}
 	return nil
@@ -1106,10 +1109,26 @@ type protocolCursorSnapshot struct {
 	currentStateExists map[string]bool
 }
 
+// errHistoryBoundaryUnknown means a boundary write failed and reading the row back failed
+// too, so whether live ingestion must write the protocol's history from the next ledger is
+// unknown. Writing another batch could skip that history for good; a restart reads the
+// row again before it writes anything.
+var errHistoryBoundaryUnknown = errors.New("the protocol history boundary is unknown")
+
+// setHistoryBoundary gives a requested history migration its boundary ledger.
+var setHistoryBoundary = func(ctx context.Context, models *data.Models, name string, boundary uint32) error {
+	_, err := models.DataMigrations.SetBoundary(ctx, models.DB, name, boundary)
+	return err //nolint:wrapcheck // SetBoundary names the migration
+}
+
 // syncProtocolHistoryBoundaries learns, for each protocol whose history boundary is not
 // known yet, whether its history data migration has been asked for, and gives a
 // requested one its boundary: nextLedger, the next ledger live ingestion persists. From
 // that ledger on stageCoordinatedWrites writes the protocol's history rows.
+//
+// A boundary write can commit even though it returns an error, so a failed write is
+// followed by a read of the row. When that read fails too, it returns an error that wraps
+// errHistoryBoundaryUnknown.
 func (m *ingestService) syncProtocolHistoryBoundaries(ctx context.Context, nextLedger uint32) error {
 	for protocolID := range m.protocolProcessors {
 		if m.protocolCursors.historyBoundary[protocolID] != 0 {
@@ -1123,15 +1142,22 @@ func (m *ingestService) syncProtocolHistoryBoundaries(ctx context.Context, nextL
 		if row == nil {
 			continue
 		}
-		boundary := row.BoundaryLedger
-		if boundary == 0 {
-			if _, err = m.models.DataMigrations.SetBoundary(ctx, m.models.DB, name, nextLedger); err != nil {
-				return fmt.Errorf("setting the boundary of %s: %w", name, err)
+		if row.BoundaryLedger == 0 {
+			if setErr := setHistoryBoundary(ctx, m.models, name, nextLedger); setErr != nil {
+				row, err = m.models.DataMigrations.Get(ctx, name)
+				if err != nil {
+					return fmt.Errorf("%w: setting the boundary of %s: %w; reading it back: %w", errHistoryBoundaryUnknown, name, setErr, err)
+				}
+				if row == nil || row.BoundaryLedger == 0 {
+					log.Ctx(ctx).Warnf("setting the boundary of %s, trying again after the next batch: %v", name, setErr)
+					continue
+				}
+			} else {
+				row.BoundaryLedger = nextLedger
 			}
-			boundary = nextLedger
 		}
-		m.protocolCursors.historyBoundary[protocolID] = boundary
-		log.Ctx(ctx).Infof("protocol %s history is written by live ingestion from ledger %d", protocolID, boundary)
+		m.protocolCursors.historyBoundary[protocolID] = row.BoundaryLedger
+		log.Ctx(ctx).Infof("protocol %s history is written by live ingestion from ledger %d", protocolID, row.BoundaryLedger)
 	}
 	return nil
 }

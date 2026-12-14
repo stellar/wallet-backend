@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 
@@ -134,4 +135,68 @@ func Test_recordBatchPersisted_BoundaryFollowsTheBatch(t *testing.T) {
 	row, err := models.DataMigrations.Get(ctx, testprotoHistory)
 	require.NoError(t, err)
 	assert.Equal(t, uint32(144), row.BoundaryLedger)
+}
+
+// A boundary write that fails is followed by a read of the row, before another batch is
+// written: a write that committed is used, a write that did not is tried again after the
+// next batch, and a failed read stops live ingestion.
+func Test_recordBatchPersisted_BoundaryWriteFails(t *testing.T) {
+	writeErr := errors.New("connection lost at commit")
+	testCases := []struct {
+		name string
+		// set replaces the boundary write; it returns writeErr.
+		set          func(ctx context.Context, models *data.Models, name string, boundary uint32) error
+		wantErr      bool
+		wantBoundary uint32
+	}{
+		{
+			name: "committed",
+			set: func(ctx context.Context, models *data.Models, name string, boundary uint32) error {
+				_, err := models.DataMigrations.SetBoundary(ctx, models.DB, name, boundary)
+				require.NoError(t, err)
+				return writeErr
+			},
+			wantBoundary: 100,
+		},
+		{
+			name: "not_written",
+			set: func(context.Context, *data.Models, string, uint32) error {
+				return writeErr
+			},
+		},
+		{
+			name: "read_back_fails",
+			set: func(ctx context.Context, models *data.Models, _ string, _ uint32) error {
+				_, err := models.DB.Exec(ctx, `ALTER TABLE data_migrations RENAME TO data_migrations_gone`)
+				require.NoError(t, err)
+				return writeErr
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, svc, models, _, processor := newHistoryBoundaryService(t)
+			require.NoError(t, models.DataMigrations.Request(ctx, testprotoHistory))
+			original := setHistoryBoundary
+			setHistoryBoundary = tc.set
+			t.Cleanup(func() { setHistoryBoundary = original })
+
+			batch := []processedLedger{{seq: 99, buffer: indexer.NewIndexerBuffer()}}
+			freeBuffers := make(chan *indexer.IndexerBuffer, len(batch))
+			var latest atomic.Uint32
+			err := svc.recordBatchPersisted(ctx, batch, 0, 0, freeBuffers, &latest)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errHistoryBoundaryUnknown)
+				assert.Zero(t, svc.protocolCursors.historyBoundary["testproto"])
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantBoundary, svc.protocolCursors.historyBoundary["testproto"])
+
+			// The next batch writes the protocol's history only once the boundary is set.
+			persistOneLedger(t, ctx, svc, processor, 100)
+			assert.Equal(t, tc.wantBoundary, historyWritten(t, ctx, models))
+		})
+	}
 }
