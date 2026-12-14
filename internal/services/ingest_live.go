@@ -615,7 +615,7 @@ func (m *ingestService) startLiveIngestion(ctx context.Context) error {
 				return fmt.Errorf("recording data migration boundary: %w", err)
 			}
 		}
-		if err := m.syncProtocolHistoryBoundaries(ctx, latestIngestedLedger+1, true); err != nil {
+		if err := m.syncProtocolHistoryBoundaries(ctx, latestIngestedLedger+1); err != nil {
 			return fmt.Errorf("reading protocol history boundaries: %w", err)
 		}
 
@@ -1085,7 +1085,7 @@ func (m *ingestService) recordBatchPersisted(ctx context.Context, batch []proces
 	// ledgers. Both lookups are only made for a protocol that is not turned on yet.
 	m.reprobeProtocolCursors(ctx)
 	// The whole batch is persisted, so a history boundary is the first ledger after it.
-	if err := m.syncProtocolHistoryBoundaries(ctx, batch[len(batch)-1].seq+1, false); err != nil {
+	if err := m.syncProtocolHistoryBoundaries(ctx, batch[len(batch)-1].seq+1); err != nil {
 		log.Ctx(ctx).Warnf("checking for requested protocol history: %v", err)
 	}
 	return nil
@@ -1110,12 +1110,7 @@ type protocolCursorSnapshot struct {
 // known yet, whether its history data migration has been asked for, and gives a
 // requested one its boundary: nextLedger, the next ledger live ingestion persists. From
 // that ledger on stageCoordinatedWrites writes the protocol's history rows.
-//
-// With carryOver (at startup) a protocol whose history was written by the earlier
-// protocol-migrate command gets its data migration row: done when that history reached
-// live ingestion, pending from nextLedger when it did not, so a run rewrites what is
-// below.
-func (m *ingestService) syncProtocolHistoryBoundaries(ctx context.Context, nextLedger uint32, carryOver bool) error {
+func (m *ingestService) syncProtocolHistoryBoundaries(ctx context.Context, nextLedger uint32) error {
 	for protocolID := range m.protocolProcessors {
 		if m.protocolCursors.historyBoundary[protocolID] != 0 {
 			continue
@@ -1124,14 +1119,6 @@ func (m *ingestService) syncProtocolHistoryBoundaries(ctx context.Context, nextL
 		row, err := m.models.DataMigrations.Get(ctx, name)
 		if err != nil {
 			return fmt.Errorf("reading data migration %s: %w", name, err)
-		}
-		if row == nil && carryOver {
-			if err = m.carryOverProtocolHistory(ctx, protocolID, nextLedger); err != nil {
-				return err
-			}
-			if row, err = m.models.DataMigrations.Get(ctx, name); err != nil {
-				return fmt.Errorf("reading data migration %s: %w", name, err)
-			}
 		}
 		if row == nil {
 			continue
@@ -1145,36 +1132,6 @@ func (m *ingestService) syncProtocolHistoryBoundaries(ctx context.Context, nextL
 		}
 		m.protocolCursors.historyBoundary[protocolID] = boundary
 		log.Ctx(ctx).Infof("protocol %s history is written by live ingestion from ledger %d", protocolID, boundary)
-	}
-	return nil
-}
-
-// carryOverProtocolHistory records the history data migration of a protocol whose
-// history the protocol-migrate command wrote, from that command's status column.
-func (m *ingestService) carryOverProtocolHistory(ctx context.Context, protocolID string, nextLedger uint32) error {
-	protocols, err := m.models.Protocols.GetByIDs(ctx, []string{protocolID})
-	if err != nil {
-		return fmt.Errorf("reading protocol %s: %w", protocolID, err)
-	}
-	if len(protocols) == 0 {
-		return nil
-	}
-	name := ProtocolHistoryMigrationName(protocolID)
-	switch protocols[0].HistoryMigrationStatus {
-	case data.StatusSuccess:
-		// That history is complete from the oldest ingested ledger, which makes the
-		// oldest ledger the boundary: nothing is below it to write.
-		oldest, oldestErr := m.models.IngestStore.Get(ctx, data.OldestLedgerCursorName)
-		if oldestErr != nil {
-			return fmt.Errorf("getting oldest ledger cursor: %w", oldestErr)
-		}
-		if err = m.models.DataMigrations.InsertIfMissing(ctx, m.models.DB, name, data.DataMigrationDone, oldest); err != nil {
-			return fmt.Errorf("recording %s as done: %w", name, err)
-		}
-	case data.StatusInProgress, data.StatusFailed:
-		if err = m.models.DataMigrations.InsertIfMissing(ctx, m.models.DB, name, data.DataMigrationPending, nextLedger); err != nil {
-			return fmt.Errorf("recording %s as pending: %w", name, err)
-		}
 	}
 	return nil
 }

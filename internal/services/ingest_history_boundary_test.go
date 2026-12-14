@@ -75,7 +75,7 @@ func persistOneLedger(t *testing.T, ctx context.Context, svc *ingestService, pro
 func Test_syncProtocolHistoryBoundaries_NoRowLeavesHistoryOff(t *testing.T) {
 	ctx, svc, models, _, processor := newHistoryBoundaryService(t)
 
-	require.NoError(t, svc.syncProtocolHistoryBoundaries(ctx, 100, false))
+	require.NoError(t, svc.syncProtocolHistoryBoundaries(ctx, 100))
 	assert.Zero(t, svc.protocolCursors.historyBoundary["testproto"])
 
 	persistOneLedger(t, ctx, svc, processor, 100)
@@ -89,7 +89,7 @@ func Test_syncProtocolHistoryBoundaries_RequestedRowGetsTheNextLedger(t *testing
 	ctx, svc, models, _, processor := newHistoryBoundaryService(t)
 	require.NoError(t, models.DataMigrations.Request(ctx, testprotoHistory))
 
-	require.NoError(t, svc.syncProtocolHistoryBoundaries(ctx, 101, false))
+	require.NoError(t, svc.syncProtocolHistoryBoundaries(ctx, 101))
 	assert.Equal(t, uint32(101), svc.protocolCursors.historyBoundary["testproto"])
 	row, err := models.DataMigrations.Get(ctx, testprotoHistory)
 	require.NoError(t, err)
@@ -108,47 +108,11 @@ func Test_syncProtocolHistoryBoundaries_KeepsASetBoundary(t *testing.T) {
 	ctx, svc, models, _, _ := newHistoryBoundaryService(t)
 	require.NoError(t, models.DataMigrations.InsertIfMissing(ctx, models.DB, testprotoHistory, data.DataMigrationPending, 50))
 
-	require.NoError(t, svc.syncProtocolHistoryBoundaries(ctx, 101, false))
+	require.NoError(t, svc.syncProtocolHistoryBoundaries(ctx, 101))
 	assert.Equal(t, uint32(50), svc.protocolCursors.historyBoundary["testproto"])
 	row, err := models.DataMigrations.Get(ctx, testprotoHistory)
 	require.NoError(t, err)
 	assert.Equal(t, uint32(50), row.BoundaryLedger)
-}
-
-// At startup a protocol whose history the protocol-migrate command wrote gets its data
-// migration row from protocols.history_migration_status.
-func Test_syncProtocolHistoryBoundaries_CarriesOverTheOldStatus(t *testing.T) {
-	testCases := []struct {
-		oldStatus    string
-		wantStatus   string // empty: no row
-		wantBoundary uint32
-	}{
-		{oldStatus: data.StatusSuccess, wantStatus: data.DataMigrationDone, wantBoundary: 10},
-		{oldStatus: data.StatusInProgress, wantStatus: data.DataMigrationPending, wantBoundary: 100},
-		{oldStatus: data.StatusFailed, wantStatus: data.DataMigrationPending, wantBoundary: 100},
-		{oldStatus: data.StatusNotStarted},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.oldStatus, func(t *testing.T) {
-			ctx, svc, models, pool, _ := newHistoryBoundaryService(t)
-			_, err := pool.Exec(ctx, `INSERT INTO protocols (id, history_migration_status) VALUES ('testproto', $1)`, tc.oldStatus)
-			require.NoError(t, err)
-
-			require.NoError(t, svc.syncProtocolHistoryBoundaries(ctx, 100, true))
-
-			assert.Equal(t, tc.wantBoundary, svc.protocolCursors.historyBoundary["testproto"])
-			row, err := models.DataMigrations.Get(ctx, testprotoHistory)
-			require.NoError(t, err)
-			if tc.wantStatus == "" {
-				assert.Nil(t, row)
-				return
-			}
-			require.NotNil(t, row)
-			assert.Equal(t, tc.wantStatus, row.Status)
-			assert.Equal(t, tc.wantBoundary, row.BoundaryLedger)
-			assert.Equal(t, tc.wantBoundary, row.CursorLedger)
-		})
-	}
 }
 
 // A requested history migration gets its boundary after any batch, whatever its ledger

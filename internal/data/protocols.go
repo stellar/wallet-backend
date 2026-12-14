@@ -25,7 +25,6 @@ const (
 type Protocols struct {
 	ID                          string    `db:"id"`
 	ClassificationStatus        string    `db:"classification_status"`
-	HistoryMigrationStatus      string    `db:"history_migration_status"`
 	CurrentStateMigrationStatus string    `db:"current_state_migration_status"`
 	CreatedAt                   time.Time `db:"created_at"`
 	UpdatedAt                   time.Time `db:"updated_at"`
@@ -102,7 +101,7 @@ func (m *ProtocolsModel) GetByIDs(ctx context.Context, protocolIDs []string) ([]
 	}
 
 	const query = `
-		SELECT id, classification_status, history_migration_status, current_state_migration_status, created_at, updated_at
+		SELECT id, classification_status, current_state_migration_status, created_at, updated_at
 		FROM protocols
 		WHERE id = ANY($1)
 	`
