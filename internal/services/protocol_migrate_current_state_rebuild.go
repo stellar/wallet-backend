@@ -9,6 +9,7 @@ import (
 
 	"github.com/stellar/wallet-backend/internal/data"
 	"github.com/stellar/wallet-backend/internal/db"
+	"github.com/stellar/wallet-backend/internal/utils"
 )
 
 // wipeLockTimeout caps how long the wipe transaction waits for a lock.
@@ -97,7 +98,7 @@ func (s *protocolCurrentStateRebuildService) Run(ctx context.Context, protocolID
 // so the lock, is gone.
 func (s *protocolCurrentStateRebuildService) wipe(ctx context.Context, protocolID string, lockConn db.TxBeginner) error {
 	processor := s.engine.processors[protocolID]
-	cursorName := s.engine.strategy.CursorName(protocolID)
+	cursorName := utils.ProtocolCurrentStateCursorName(protocolID)
 	if txErr := db.RunInTransaction(ctx, lockConn, func(dbTx pgx.Tx) error {
 		if _, toErr := dbTx.Exec(ctx, "SET LOCAL lock_timeout = "+wipeLockTimeout); toErr != nil {
 			return fmt.Errorf("setting lock timeout: %w", toErr)
@@ -105,7 +106,7 @@ func (s *protocolCurrentStateRebuildService) wipe(ctx context.Context, protocolI
 		if updErr := s.engine.ingestStore.Update(ctx, dbTx, cursorName, s.startLedger-1); updErr != nil {
 			return fmt.Errorf("resetting cursor %s: %w", cursorName, updErr)
 		}
-		if statusErr := s.engine.strategy.UpdateMigrationStatus(ctx, dbTx, []string{protocolID}, data.StatusNotStarted); statusErr != nil {
+		if statusErr := s.engine.protocolsModel.UpdateCurrentStateMigrationStatus(ctx, dbTx, []string{protocolID}, data.StatusNotStarted); statusErr != nil {
 			return fmt.Errorf("resetting migration status: %w", statusErr)
 		}
 		return processor.WipeCurrentState(ctx, dbTx)

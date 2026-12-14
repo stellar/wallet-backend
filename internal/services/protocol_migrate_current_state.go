@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
@@ -58,8 +57,6 @@ func NewProtocolMigrateCurrentStateService(cfg ProtocolMigrateCurrentStateConfig
 		return nil, fmt.Errorf("building protocol processor map: %w", err)
 	}
 
-	startLedger := cfg.StartLedger
-
 	mm := cfg.Metrics
 	if mm == nil {
 		mm = metrics.NewMetrics(prometheus.NewRegistry()).Migration
@@ -77,19 +74,7 @@ func NewProtocolMigrateCurrentStateService(cfg ProtocolMigrateCurrentStateConfig
 			windowSize:             cfg.WindowSize,
 			metrics:                mm,
 			tipProvider:            cfg.TipProvider,
-			strategy: migrationStrategy{
-				Label:                 "current state",
-				Mode:                  StagingModeCurrentState,
-				UpdateMigrationStatus: cfg.ProtocolsModel.UpdateCurrentStateMigrationStatus,
-				MigrationStatusField:  func(p *data.Protocols) string { return p.CurrentStateMigrationStatus },
-				CursorName:            utils.ProtocolCurrentStateCursorName,
-				Persist: func(ctx context.Context, dbTx pgx.Tx, proc ProtocolProcessor) error {
-					return proc.PersistCurrentState(ctx, dbTx)
-				},
-				ResolveStartLedger: func(_ context.Context) (uint32, error) {
-					return startLedger, nil
-				},
-			},
+			startLedger:            cfg.StartLedger,
 		},
 	}, nil
 }

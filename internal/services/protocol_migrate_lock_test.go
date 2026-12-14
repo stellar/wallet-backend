@@ -17,8 +17,8 @@ func TestMigrateAdvisoryLockID(t *testing.T) {
 	// Changing the prefix, the hash, or the cast lets a rolling deployment run
 	// old and new binaries that take different locks for the same protocol and
 	// wipe under each other. A failure here means the change is a breaking one.
-	assert.Equal(t, 8825155305645790671, migrateAdvisoryLockID(lockScopeCurrentState, "SEP41"))
-	assert.NotEqual(t, migrateAdvisoryLockID(lockScopeCurrentState, "SEP41"), migrateAdvisoryLockID(lockScopeCurrentState, "BLEND"),
+	assert.Equal(t, 8825155305645790671, migrateAdvisoryLockID("SEP41"))
+	assert.NotEqual(t, migrateAdvisoryLockID("SEP41"), migrateAdvisoryLockID("BLEND"),
 		"different protocols must map to different locks so their runs don't contend")
 }
 
@@ -29,11 +29,11 @@ func TestAcquireMigrateLocks(t *testing.T) {
 
 	// holdLock takes a protocol's lock on a raw connection, as a concurrent
 	// migration or rebuild in another process would.
-	holdLock := func(t *testing.T, scope, protocolID string) func() {
+	holdLock := func(t *testing.T, protocolID string) func() {
 		t.Helper()
 		conn, err := dbPool.Acquire(ctx)
 		require.NoError(t, err)
-		lockID := migrateAdvisoryLockID(scope, protocolID)
+		lockID := migrateAdvisoryLockID(protocolID)
 		acquired, err := db.AcquireAdvisoryLock(ctx, conn, lockID)
 		require.NoError(t, err)
 		require.True(t, acquired)
@@ -60,7 +60,7 @@ func TestAcquireMigrateLocks(t *testing.T) {
 	})
 
 	t.Run("distinct protocols do not contend", func(t *testing.T) {
-		unhold := holdLock(t, lockScopeCurrentState, "SEP41")
+		unhold := holdLock(t, "SEP41")
 		defer unhold()
 
 		locks, err := acquireMigrateLocks(ctx, dbPool, []string{"BLEND"})
@@ -69,7 +69,7 @@ func TestAcquireMigrateLocks(t *testing.T) {
 	})
 
 	t.Run("failing mid-list frees the locks already taken", func(t *testing.T) {
-		unhold := holdLock(t, lockScopeCurrentState, "BLEND")
+		unhold := holdLock(t, "BLEND")
 		defer unhold()
 
 		// SEP41 is acquired first, then BLEND fails: the whole call must fail
