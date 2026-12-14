@@ -80,12 +80,6 @@ func IsOnRequest(name string) bool {
 	return slices.ContainsFunc(onRequest, func(m Migration) bool { return m.Name() == name })
 }
 
-// Preparer is implemented by a migration that has a condition to check before a run
-// starts it.
-type Preparer interface {
-	Prepare(ctx context.Context, deps Deps) error
-}
-
 // Find returns the migration with the given name.
 func Find(name string) (Migration, bool) {
 	for _, m := range All {

@@ -159,17 +159,9 @@ func (r *Runner) Run(ctx context.Context, names ...string) error {
 		return err
 	}
 
-	// Every name and every migration's condition is checked before the first request, so
-	// a refused run has requested nothing.
-	for _, migration := range migrations {
-		if preparer, ok := migration.(Preparer); ok && IsOnRequest(migration.Name()) {
-			if err = preparer.Prepare(ctx, r.Deps); err != nil {
-				return fmt.Errorf("%s: %w", migration.Name(), err)
-			}
-		}
-	}
-	// Every request is recorded before the run waits for any boundary, so the live
-	// ingester sets them all at its next look and the run waits once.
+	// Every name is checked above, so a refused run has requested nothing. Every request
+	// is recorded before the run waits for any boundary, so the live ingester sets them
+	// all at its next look and the run waits once.
 	for _, migration := range migrations {
 		if IsOnRequest(migration.Name()) {
 			if err := r.request(ctx, migration); err != nil {

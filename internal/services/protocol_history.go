@@ -93,22 +93,6 @@ func (m *protocolHistory) Name() string { return ProtocolHistoryMigrationName(m.
 
 func (m *protocolHistory) Tables() []string { return []string{"state_changes"} }
 
-// Prepare refuses to start before the protocol's contracts are classified: history
-// written against an incomplete membership has no rows for the missing contracts.
-func (m *protocolHistory) Prepare(ctx context.Context, deps datamigrations.Deps) error {
-	protocols, err := deps.Models.Protocols.GetByIDs(ctx, []string{m.protocolID})
-	if err != nil {
-		return fmt.Errorf("reading protocol %s: %w", m.protocolID, err)
-	}
-	if len(protocols) == 0 {
-		return fmt.Errorf("protocol %s is not registered: run the schema migrations first", m.protocolID)
-	}
-	if protocols[0].ClassificationStatus != data.StatusSuccess {
-		return fmt.Errorf("the contracts of protocol %s are not classified (status %s): run this migration with --rpc-url set so its contracts can be classified", m.protocolID, protocols[0].ClassificationStatus)
-	}
-	return nil
-}
-
 func (m *protocolHistory) Extract(ctx context.Context, deps datamigrations.Deps, ledger xdr.LedgerCloseMeta) ([]any, error) {
 	seq := ledger.LedgerSequence()
 	row := protocolHistoryLedger{sequence: seq, closedAt: ledger.ClosedAt()}

@@ -389,21 +389,6 @@ func TestProtocolHistory_ClearsALedgerWithoutEvents(t *testing.T) {
 	f.requireDone(t, ctx)
 }
 
-func TestProtocolHistory_PrepareRefusesAnUnclassifiedProtocol(t *testing.T) {
-	ctx := context.Background()
-	f := newHistoryFixture(t, ctx)
-	_, err := f.pool.Exec(ctx, `UPDATE protocols SET classification_status = 'in_progress' WHERE id = $1`, f.protocolID)
-	require.NoError(t, err)
-
-	err = f.runner.Run(ctx, f.name)
-	require.ErrorContains(t, err, "are not classified (status in_progress)")
-
-	assert.Equal(t, f.classic, f.rows(t, ctx), "nothing is written")
-	row := f.row(t, ctx)
-	assert.Equal(t, data.DataMigrationPending, row.Status)
-	assert.Nil(t, row.StartedAt)
-}
-
 // Two workers write different ledgers of one compressed chunk whose rows share accounts,
 // so both rewrite the same compressed batches.
 func TestProtocolHistory_TwoWorkersShareACompressedChunk(t *testing.T) {
