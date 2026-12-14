@@ -130,7 +130,7 @@ func TestRunner_OnRequest_WaitsForTheBoundary(t *testing.T) {
 		row, err := f.waitForRequest(ctx)
 		if err == nil {
 			requested <- row
-			_, err = f.models.DataMigrations.SetBoundary(ctx, f.pool, onRequestMigration, f.latest+1)
+			err = f.models.DataMigrations.SetBoundary(ctx, f.pool, onRequestMigration, f.latest+1)
 		}
 		ingesterErr <- err
 	}()

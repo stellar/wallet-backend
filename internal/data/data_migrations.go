@@ -58,18 +58,16 @@ func (m *DataMigrationModel) Request(ctx context.Context, name string) error {
 }
 
 // SetBoundary gives a requested migration its boundary ledger: the first ledger whose
-// rows the live ingester writes. It reports whether it set one; a row that has a
-// boundary keeps it.
-func (m *DataMigrationModel) SetBoundary(ctx context.Context, q db.Querier, name string, boundary uint32) (bool, error) {
+// rows the live ingester writes. A row that has a boundary keeps it.
+func (m *DataMigrationModel) SetBoundary(ctx context.Context, q db.Querier, name string, boundary uint32) error {
 	const query = `
 		UPDATE data_migrations SET boundary_ledger = $2, cursor_ledger = $2
 		WHERE name = $1 AND boundary_ledger = 0
 	`
-	tag, err := q.Exec(ctx, query, name, int64(boundary))
-	if err != nil {
-		return false, fmt.Errorf("setting the boundary of data migration %s: %w", name, err)
+	if _, err := q.Exec(ctx, query, name, int64(boundary)); err != nil {
+		return fmt.Errorf("setting the boundary of data migration %s: %w", name, err)
 	}
-	return tag.RowsAffected() > 0, nil
+	return nil
 }
 
 // Restart puts a migration back to pending with its cursor at the given ledger, so the

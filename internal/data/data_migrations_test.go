@@ -122,17 +122,13 @@ func Test_DataMigrationModel(t *testing.T) {
 		assert.Zero(t, row.BoundaryLedger, "a requested migration has no boundary")
 		assert.Zero(t, row.CursorLedger)
 
-		set, err := m.SetBoundary(ctx, pool, name, 500)
-		require.NoError(t, err)
-		assert.True(t, set)
+		require.NoError(t, m.SetBoundary(ctx, pool, name, 500))
 		row = get(t, name)
 		assert.Equal(t, uint32(500), row.BoundaryLedger)
 		assert.Equal(t, uint32(500), row.CursorLedger)
 
-		set, err = m.SetBoundary(ctx, pool, name, 900)
-		require.NoError(t, err)
-		assert.False(t, set, "a row with a boundary keeps it")
-		assert.Equal(t, uint32(500), get(t, name).BoundaryLedger)
+		require.NoError(t, m.SetBoundary(ctx, pool, name, 900))
+		assert.Equal(t, uint32(500), get(t, name).BoundaryLedger, "a row with a boundary keeps it")
 
 		// A second request leaves the row alone.
 		require.NoError(t, m.Request(ctx, name))

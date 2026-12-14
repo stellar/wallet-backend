@@ -152,8 +152,7 @@ func Test_recordBatchPersisted_BoundaryWriteFails(t *testing.T) {
 		{
 			name: "committed",
 			set: func(ctx context.Context, models *data.Models, name string, boundary uint32) error {
-				_, err := models.DataMigrations.SetBoundary(ctx, models.DB, name, boundary)
-				require.NoError(t, err)
+				require.NoError(t, models.DataMigrations.SetBoundary(ctx, models.DB, name, boundary))
 				return writeErr
 			},
 			wantBoundary: 100,

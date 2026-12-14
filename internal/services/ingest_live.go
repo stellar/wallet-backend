@@ -1117,8 +1117,7 @@ var errHistoryBoundaryUnknown = errors.New("the protocol history boundary is unk
 
 // setHistoryBoundary gives a requested history migration its boundary ledger.
 var setHistoryBoundary = func(ctx context.Context, models *data.Models, name string, boundary uint32) error {
-	_, err := models.DataMigrations.SetBoundary(ctx, models.DB, name, boundary)
-	return err //nolint:wrapcheck // SetBoundary names the migration
+	return models.DataMigrations.SetBoundary(ctx, models.DB, name, boundary) //nolint:wrapcheck // SetBoundary names the migration
 }
 
 // syncProtocolHistoryBoundaries learns, for each protocol whose history boundary is not

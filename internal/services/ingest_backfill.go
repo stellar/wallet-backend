@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"sync"
 	"time"
 
@@ -116,7 +115,6 @@ func (m *ingestService) startBackfilling(ctx context.Context, startLedger, endLe
 	for protocolID := range m.protocolProcessors {
 		protocolIDs = append(protocolIDs, protocolID)
 	}
-	sort.Strings(protocolIDs)
 	if m.backfillHistories, err = enabledProtocolHistories(ctx, m.models, protocolIDs); err != nil {
 		return fmt.Errorf("finding protocols with history turned on: %w", err)
 	}

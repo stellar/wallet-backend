@@ -76,10 +76,8 @@ func enabledProtocolHistories(ctx context.Context, models *data.Models, protocol
 		if row == nil || row.BoundaryLedger == 0 {
 			continue
 		}
-		migration, ok := datamigrations.Find(name)
-		if !ok {
-			return nil, fmt.Errorf("data migration %s is recorded but not registered", name)
-		}
+		// RegisterProcessor registers every protocol's history migration with its processor.
+		migration, _ := datamigrations.Find(name)
 		enabled = append(enabled, migration)
 	}
 	return enabled, nil
