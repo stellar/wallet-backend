@@ -1,7 +1,7 @@
 // Package infrastructure provides Soroban transaction helpers for integration tests.
 //
 // This file drives a deployed BlendStack (blend_setup.go) through the pool/backstop/emitter
-// operations exercised by the protocol-migrate and live-ingestion integration test suites.
+// operations exercised by the data-migrate and live-ingestion integration test suites.
 package infrastructure
 
 import (
@@ -16,7 +16,7 @@ import (
 // Blend fixture amounts, named so test suites (a later task) can assert exact values rather than
 // re-deriving them from the ops below. All reserve-token amounts are in stroops (7 decimals).
 const (
-	// Phase 1 — protocol-migrate coverage (history + current-state migration).
+	// Phase 1 — data-migrate coverage (history + current-state migration).
 	BlendSupplierSupplyUSDC           = 10_000_000_000 // Supplier PoolSubmit: Supply USDC (1,000 USDC)
 	BlendSupplierSupplyXLM            = 10_000_000_000 // Supplier PoolSubmit: Supply XLM, native (1,000 XLM; borrow liquidity)
 	BlendSupplierSupplyCollateralUSDC = 5_000_000_000  // Supplier PoolSubmit: SupplyCollateral USDC (500 USDC)
@@ -45,7 +45,7 @@ const (
 	blendBLNDPrice               = 500_000
 )
 
-// SubmitBlendPhase1Ops executes the Blend operations covered by the protocol-migrate
+// SubmitBlendPhase1Ops executes the Blend operations covered by the data-migrate
 // (history + current-state) integration path: a supplier depositing liquidity and collateral,
 // and a borrower posting collateral, borrowing, and partially repaying.
 func (s *SharedContainers) SubmitBlendPhase1Ops(ctx context.Context, t *testing.T, stack *BlendStack) {

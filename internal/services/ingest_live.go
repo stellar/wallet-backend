@@ -358,9 +358,9 @@ func (m *ingestService) stageCoordinatedWrites(
 
 	// 3. Per-protocol CAS-gated state production. The compare-and-swap on each
 	// protocol cursor is the authoritative gate — exactly one of live ingestion or
-	// protocol-migrate wins a given ledger. Staging (ProcessLedger) and persistence
-	// run only for cursors that win the swap, so a protocol still backfilling (its
-	// cursor behind tip) costs a single CAS and a continue.
+	// a current-state data-migrate run wins a given ledger. Staging (ProcessLedger)
+	// and persistence run only for cursors that win the swap, so a protocol still
+	// backfilling (its cursor behind tip) costs a single CAS and a continue.
 	if len(m.protocolProcessors) > 0 {
 		contractEvents := buffer.GetContractEvents()
 		expected := strconv.FormatUint(uint64(ledgerSeq-1), 10)
@@ -1189,7 +1189,7 @@ func (m *ingestService) snapshotProtocolCursors(ctx context.Context) error {
 
 // reprobeProtocolCursors re-checks the ingest_store rows for protocols whose history or
 // current-state cursor was missing at the last snapshot/re-probe, promoting missing ->
-// existing when a protocol-setup/migrate run has initialized the row since (so production
+// existing when a data-migrate run has initialized the row since (so production
 // starts without a restart). Cursors already known to exist are never re-checked here — a row
 // vanishing after having existed is the genuine incident casProtocolCursor's error path
 // handles. Runs outside any transaction, after every persisted batch; a DB error is

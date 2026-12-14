@@ -10,7 +10,7 @@
 //
 // Each ledger must be rewritable on its own, from that ledger's data alone. State that
 // depends on earlier ledgers (running totals such as protocol balances) is rebuilt by
-// `protocol-migrate current-state --rebuild` instead.
+// `data-migrate run <protocol>-current-state --redo` instead.
 package datamigrations
 
 import (

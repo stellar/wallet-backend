@@ -2298,7 +2298,7 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 		require.NoError(t, svc.snapshotProtocolCursors(ctx))
 		assert.False(t, svc.protocolCursors.currentStateExists["testproto"])
 
-		// A protocol-setup run initializes the cursor afterward, without a restart.
+		// A data-migrate run initializes the cursor afterward, without a restart.
 		setupProtocolCursors(t, ctx, pool, 99)
 		svc.reprobeProtocolCursors(ctx)
 		assert.True(t, svc.protocolCursors.currentStateExists["testproto"])
