@@ -143,33 +143,27 @@ func Test_recordBatchPersisted_BoundaryWriteFails(t *testing.T) {
 	writeErr := errors.New("connection lost at commit")
 	testCases := []struct {
 		name string
-		// set replaces the boundary write; it returns writeErr.
-		set          func(ctx context.Context, models *data.Models, name string, boundary uint32) error
-		wantErr      bool
-		wantBoundary uint32
+		// firstWrite replaces the first boundary write; it returns writeErr. The second
+		// write is the real one unless secondFails.
+		firstWrite  func(ctx context.Context, models *data.Models, name string, boundary uint32)
+		secondFails bool
+		wantErr     bool
 	}{
 		{
-			name: "committed",
-			set: func(ctx context.Context, models *data.Models, name string, boundary uint32) error {
+			name: "first_write_committed",
+			firstWrite: func(ctx context.Context, models *data.Models, name string, boundary uint32) {
 				require.NoError(t, models.DataMigrations.SetBoundary(ctx, models.DB, name, boundary))
-				return writeErr
-			},
-			wantBoundary: 100,
-		},
-		{
-			name: "not_written",
-			set: func(context.Context, *data.Models, string, uint32) error {
-				return writeErr
 			},
 		},
 		{
-			name: "read_back_fails",
-			set: func(ctx context.Context, models *data.Models, _ string, _ uint32) error {
-				_, err := models.DB.Exec(ctx, `ALTER TABLE data_migrations RENAME TO data_migrations_gone`)
-				require.NoError(t, err)
-				return writeErr
-			},
-			wantErr: true,
+			name:       "first_write_not_written",
+			firstWrite: func(context.Context, *data.Models, string, uint32) {},
+		},
+		{
+			name:        "second_write_fails",
+			firstWrite:  func(context.Context, *data.Models, string, uint32) {},
+			secondFails: true,
+			wantErr:     true,
 		},
 	}
 	for _, tc := range testCases {
@@ -177,7 +171,18 @@ func Test_recordBatchPersisted_BoundaryWriteFails(t *testing.T) {
 			ctx, svc, models, processor := newHistoryBoundaryService(t)
 			require.NoError(t, models.DataMigrations.Request(ctx, testprotoHistory))
 			original := setHistoryBoundary
-			setHistoryBoundary = tc.set
+			writes := 0
+			setHistoryBoundary = func(ctx context.Context, models *data.Models, name string, boundary uint32) error {
+				writes++
+				if writes == 1 {
+					tc.firstWrite(ctx, models, name, boundary)
+					return writeErr
+				}
+				if tc.secondFails {
+					return writeErr
+				}
+				return original(ctx, models, name, boundary)
+			}
 			t.Cleanup(func() { setHistoryBoundary = original })
 
 			batch := []processedLedger{{seq: 99, buffer: indexer.NewIndexerBuffer()}}
@@ -190,11 +195,14 @@ func Test_recordBatchPersisted_BoundaryWriteFails(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantBoundary, svc.protocolCursors.historyBoundary["testproto"])
+			assert.Equal(t, uint32(100), svc.protocolCursors.historyBoundary["testproto"])
+			row, err := models.DataMigrations.Get(ctx, testprotoHistory)
+			require.NoError(t, err)
+			assert.Equal(t, uint32(100), row.BoundaryLedger)
 
-			// The next batch writes the protocol's history only once the boundary is set.
+			// The next batch writes the protocol's history from the boundary.
 			persistOneLedger(t, ctx, svc, processor, 100)
-			assert.Equal(t, tc.wantBoundary, historyWritten(t, ctx, models))
+			assert.Equal(t, uint32(100), historyWritten(t, ctx, models))
 		})
 	}
 }
