@@ -202,8 +202,8 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 				Workers: workers,
 				Redo:    redo,
 			}
-			if err := runner.Run(ctx, args...); err != nil {
-				return fmt.Errorf("running data migration %s: %w", strings.Join(args, ", "), err)
+			if err := runner.Run(ctx, names.walk...); err != nil {
+				return fmt.Errorf("running data migration %s: %w", strings.Join(names.walk, ", "), err)
 			}
 			return nil
 		},
