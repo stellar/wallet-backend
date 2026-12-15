@@ -188,7 +188,7 @@ A ledger fetch in backfill retries up to 10 times with the same waits as live fe
 
 A ledger with no transactions has no row in `transactions`. Gap detection lists it as a gap, so backfill fetches it again and writes nothing.
 
-Backfill writes only `transactions`, `transactions_accounts`, `operations`, `operations_accounts`, and `state_changes`, plus `oldest_ingest_ledger`. It does not write balance tables, protocol tables, or `latest_ingest_ledger`, and it does not change TimescaleDB policies or run the pool-size check. That is why it does not take the live ingester's lock and can run while the live ingester runs. When it has gaps to fill it takes the [data migration lock](../deploy/data-migrations.md#the-lock), so it does not run at the same time as another backfill or a run of dated or history migrations.
+Backfill writes only `transactions`, `transactions_accounts`, `operations`, `operations_accounts`, and `state_changes`, plus `oldest_ingest_ledger`. It does not write balance tables, protocol tables, or `latest_ingest_ledger`, and it does not change TimescaleDB policies or run the pool-size check. That is why it does not take the live ingester's lock and can run while the live ingester runs. When it has gaps to fill it takes the [data migration lock](../deploy/data-migrations.md#what-occurs-during-a-run), so it does not run at the same time as another backfill or a run of release migrations or protocol history.
 
 A cancelled backfill exits with an error, not status 0. Batches that never started are logged as `Backfill batches cancelled before starting`. Rerun it with the same range. Gap detection skips what was written.
 

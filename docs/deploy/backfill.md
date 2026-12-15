@@ -19,7 +19,7 @@ Live ingestion starts at the checkpoint ledger it bootstrapped from. To serve ol
    SELECT key, value FROM ingest_store WHERE key IN ('oldest_ingest_ledger', 'latest_ingest_ledger');
    ```
 
-2. Run a backfill alongside the live ingester. `END_LEDGER` must be at or below `latest_ingest_ledger`. A backfill takes the lock that runs of dated and protocol history [data migrations](data-migrations.md#the-lock) take, so it does not run while one of them runs, and two backfills do not run at the same time. The second one exits with `another data migration or a backfill is running`.
+2. Run a backfill alongside the live ingester. `END_LEDGER` must be at or below `latest_ingest_ledger`. A backfill takes the lock that runs of release migrations and protocol history [data migrations](data-migrations.md#what-occurs-during-a-run) take, so it does not run while one of them runs, and two backfills do not run at the same time. The second one exits with `another data migration or a backfill is running`.
 
    ```bash
    INGESTION_MODE=backfill \

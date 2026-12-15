@@ -220,7 +220,7 @@ Recorded by `data-migrate run` with `<protocol>-current-state` names. Loop serie
 
 ### Data migration
 
-Recorded by `data-migrate run` for dated migrations and protocols' history. `name` is the migration name, for example `sep41-history`. See [data migrations](data-migrations.md).
+Recorded by `data-migrate run` for release migrations and protocol history. `name` is the migration name, for example `sep41-history`. See [data migrations](data-migrations.md).
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |

@@ -21,7 +21,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 | --- | --- |
 | A new or corrected column on `transactions`, `operations`, `state_changes`, or the participant tables | A data migration |
 | Added or removed rows in those tables | A data migration that follows [Changing the set of rows](#changing-the-set-of-rows) |
-| A protocol's current state, which is a running total over earlier ledgers | `data-migrate run <protocol>-current-state --redo --start-ledger <LEDGER>`. See [data migrations](../deploy/data-migrations.md#writing-a-protocol-again-with---redo) |
+| A protocol's current state, which is a running total over earlier ledgers | `data-migrate run <protocol>-current-state --redo --start-ledger <LEDGER>`. See [data migrations](../deploy/data-migrations.md#the-effects-of---redo) |
 | A protocol's state changes | `data-migrate run <protocol>-history --redo`. Every protocol has this migration already |
 
 ## Steps
@@ -147,7 +147,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 
 6. **Document it for operators.**
 
-   Add a row to the table of known migrations in [Data migrations](../deploy/data-migrations.md#what-a-data-migration-is), and a release note in [upgrading](../deploy/upgrading.md#release-notes) that names the migration and the step to run it.
+   Add a row to the table of release migrations in [Data migrations](../deploy/data-migrations.md#release-migrations-in-this-release), and a release note in [upgrading](../deploy/upgrading.md#release-notes) that names the migration and the step to run it.
 
    Verify: `make docs-check` passes.
 
@@ -193,7 +193,7 @@ Files touched for `2026-11-10-transactions-memo`:
 | `internal/datamigrations/migration.go` | Registers it in `All` |
 | `internal/datamigrations/runner_test.go` | Runner tests on `2026-11-10-transactions-memo` |
 | `internal/integrationtests/memo_migration_test.go` | End-to-end migration test |
-| `docs/deploy/data-migrations.md` | Known migrations table |
+| `docs/deploy/data-migrations.md` | Release migrations table |
 | `docs/deploy/upgrading.md` | Release note |
 
 ## Where in the code

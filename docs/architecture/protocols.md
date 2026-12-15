@@ -129,7 +129,7 @@ Factories receive one `ProtocolDeps` value. Adding a protocol needs no extra wir
 
 ## Protocol migrations
 
-A protocol turned on after ingestion started has no rows for the ledgers already ingested. Two data migrations fill them, one for each kind of row. An operator runs both with `data-migrate run`. See [data migrations](../deploy/data-migrations.md#turning-on-a-protocol).
+A protocol turned on after ingestion started has no rows for the ledgers already ingested. Two data migrations fill them, one for each kind of row. An operator runs both with `data-migrate run`. See [Turn on a protocol](../deploy/protocols.md#turn-on-a-protocol).
 
 | Migration | Builds | Order | Progress kept in |
 | --- | --- | --- | --- |
@@ -138,13 +138,13 @@ A protocol turned on after ingestion started has no rows for the ledgers already
 
 Current state is a running total of deltas. A current-state migration must start at or before the first ledger that touched any of the protocol's contracts, or the totals are wrong. History rows of a ledger depend on that ledger alone, so history is written like any other data migration.
 
-The operator's steps are in [protocols](../deploy/protocols.md#order-of-operations). Both migrations need live ingestion running, as explained below.
+The operator's steps are in [protocols](../deploy/protocols.md#turn-on-a-protocol). Both migrations need live ingestion running, as explained below.
 
 ### History
 
 1. **Request.** The run inserts the migration's row in `data_migrations` with no boundary ledger.
 2. **Boundary.** The live ingester looks for requested history migrations at startup and after every batch it persists. It sets the boundary to the next ledger it writes, and from that ledger on writes the protocol's history rows in the same transactions as the rest of the ledger.
-3. **Rewrite.** The run waits for the boundary, then goes through the data migration runner: below the boundary, newest first, in slices split between workers, under the lock it shares with dated migrations and backfill. For each batch it deletes the protocol's rows for those ledgers, inside the protocol's `state_change_id` range, and inserts the rows it extracted, in one transaction. A second run over the same ledgers leaves the same rows.
+3. **Rewrite.** The run waits for the boundary, then goes through the data migration runner: below the boundary, newest first, in slices split between workers, under the lock it shares with release migrations and backfill. For each batch it deletes the protocol's rows for those ledgers, inside the protocol's `state_change_id` range, and inserts the rows it extracted, in one transaction. A second run over the same ledgers leaves the same rows.
 4. **Done.** At `oldest_ingest_ledger` the migration is `done`.
 
 The run reads the protocol's contracts once, at the first ledger with contract events, and processes every ledger against that list. Live ingestion writes only from the boundary on and the run writes only below it, so the two need no cursor. A backfill writes the history rows of every protocol whose history has a boundary, for the ledgers it ingests.
@@ -194,7 +194,7 @@ While the migration is behind, live ingestion's CAS fails on every ledger and it
 
 ### Redo
 
-`--redo` classifies the protocol's contracts again, then writes the migration again. What it does for each kind is in [data migrations](../deploy/data-migrations.md#writing-a-protocol-again-with---redo). A history redo deletes nothing up front: each batch replaces its own ledgers. The current-state wipe runs on the connection that holds the advisory lock. If that session dies, the wipe cannot commit under a lock another run has since taken.
+`--redo` classifies the protocol's contracts again, then writes the migration again. What it does for each kind is in [data migrations](../deploy/data-migrations.md#the-effects-of---redo). A history redo deletes nothing up front: each batch replaces its own ledgers. The current-state wipe runs on the connection that holds the advisory lock. If that session dies, the wipe cannot commit under a lock another run has since taken.
 
 ## SEP-41
 

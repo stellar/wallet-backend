@@ -184,7 +184,7 @@ Other bookkeeping objects:
 | Object | Kind | Created by | Role |
 | --- | --- | --- | --- |
 | `gorp_migrations` | Table | `migrate up` (sql-migrate) | One row per applied migration file |
-| `data_migrations` | Table | Migration | One row per data migration, keyed on `name`: status, boundary ledger, cursor, and last error. The live ingester inserts the row of a dated migration; `data-migrate run` inserts the row of a protocol's history migration, which the live ingester gives a boundary. `data-migrate run` advances both. See [database](database.md#data-migrations) |
+| `data_migrations` | Table | Migration | One row per data migration, keyed on `name`: status, boundary ledger, cursor, and last error. The live ingester inserts the row of a release migration; `data-migrate run` inserts the row of a protocol's history migration, which the live ingester gives a boundary. `data-migrate run` advances both. See [database](database.md#data-migrations) |
 | `refresh_updated_at_column` | Function | Migration | Trigger function that sets `updated_at` |
 | `contract_tokens_set_updated_at` | Trigger | Migration | Runs `refresh_updated_at_column` on every `contract_tokens` update |
 | `reconcile_oldest_cursor` | Function and TimescaleDB job | Live ingester, only when `RETENTION_PERIOD` is set | Raises `oldest_ingest_ledger` after retention drops chunks |
