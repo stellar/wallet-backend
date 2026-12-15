@@ -186,21 +186,27 @@ Pause these jobs for the full time of the run:
 | --- | --- | --- | --- |
 | Hash table maintenance | `transaction_hashes_maintenance` | `--tx-hash-maintenance-interval`, default `1 day`. One job for each `--tx-hash-maintenance-workers` | The cleanup and recompression of the lookup table wait |
 | Compression policy on the table that the run writes | `policy_compression` | The schedule of TimescaleDB, or `--compression-schedule-interval` | The newest closed chunk stays uncompressed |
+| Retention policy, only with `RETENTION_PERIOD` | `policy_retention` | The schedule of TimescaleDB | The database keeps the chunks that are older than the retention period |
+| Oldest ledger job, only with `RETENTION_PERIOD` | `reconcile_oldest_cursor` | 1 hour | `oldest_ingest_ledger` does not move up. No chunk is dropped, so it stays correct |
 
 | When | Do |
 | --- | --- |
 | Before the run | Run the statement below |
-| After each restart of the ingester during the run | Run the statement again. The live ingester sets `transaction_hashes_maintenance` back to scheduled when it starts. It does not change the compression policy |
+| After each restart of the ingester during the run | Run the statement again. The live ingester sets `transaction_hashes_maintenance` back to scheduled when it starts. It does not change the schedule of the other jobs |
 | After the run | Run the statement with `scheduled => true` |
 
 ```sql
 SELECT alter_job(job_id, scheduled => false)
 FROM timescaledb_information.jobs
-WHERE proc_name = 'transaction_hashes_maintenance'
+WHERE proc_name IN ('transaction_hashes_maintenance', 'policy_retention', 'reconcile_oldest_cursor')
    OR (proc_name = 'policy_compression' AND hypertable_name IN ('transactions', 'operations', 'state_changes'));
 ```
 
 The `hypertable_name` list gives the tables that the run writes. `2026-11-10-transactions-memo` writes `transactions`, `2026-12-01-operations-successful` writes `operations`, and a protocol history writes `state_changes`. Keep only the tables of the migrations that you run. This advice comes from the timeline of one slowdown. It was not tested in a second run.
+
+With `RETENTION_PERIOD`, pause the retention policy and the oldest ledger job for a second reason. Then no chunk is dropped during the run, and the oldest ledger in the database does not change. If the retention policy drops a chunk during a run of a protocol history, the run can write the rows of the protocol for ledgers that the database dropped. Those rows stay until the retention policy drops their chunk again.
+
+A run writes only the ledgers that are in the database. Thus, with `RETENTION_PERIOD`, a release migration and a protocol history go back as far as the retention period. The protocol current state is not in the retention policy. It must start from the first change of state of the protocol.
 
 ### Workers
 
