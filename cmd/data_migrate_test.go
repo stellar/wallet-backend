@@ -42,12 +42,12 @@ func TestSplitMigrationNames(t *testing.T) {
 		wantErr          string
 	}{
 		{
-			name:     "a dated migration",
+			name:     "a release migration",
 			args:     []string{"2026-11-10-transactions-memo"},
 			wantWalk: []string{"2026-11-10-transactions-memo"},
 		},
 		{
-			name:        "a dated migration and a protocol's history share a run",
+			name:        "a release migration and a protocol's history share a run",
 			args:        []string{"2026-11-10-transactions-memo", "sep41-history"},
 			wantWalk:    []string{"2026-11-10-transactions-memo", "sep41-history"},
 			wantHistory: []string{"SEP41"},
@@ -91,7 +91,7 @@ func TestCheckRunNames(t *testing.T) {
 		currentStateFlags []string
 		wantErr           string
 	}{
-		{name: "a dated migration", args: []string{"2026-11-10-transactions-memo"}},
+		{name: "a release migration", args: []string{"2026-11-10-transactions-memo"}},
 		{name: "a redo of a protocol's history", args: []string{"sep41-history"}, redo: true},
 		{name: "a redo of a protocol's current state", args: []string{"sep41-current-state"}, redo: true, currentStateFlags: []string{"--start-ledger"}},
 		{name: "current-state flags with a current-state name", args: []string{"sep41-current-state"}, currentStateFlags: []string{"--start-ledger", "--window-size"}},
@@ -100,11 +100,11 @@ func TestCheckRunNames(t *testing.T) {
 			args:    []string{"sep41"},
 			wantErr: `unknown data migration "sep41", known: 2026-11-10-transactions-memo`,
 		},
-		{name: "a dated name given twice", args: []string{"2026-11-10-transactions-memo", "2026-11-10-transactions-memo"}, wantErr: `data migration "2026-11-10-transactions-memo" is named twice`},
+		{name: "a release migration name given twice", args: []string{"2026-11-10-transactions-memo", "2026-11-10-transactions-memo"}, wantErr: `data migration "2026-11-10-transactions-memo" is named twice`},
 		{name: "a history name given twice", args: []string{"sep41-history", "sep41-history"}, wantErr: `data migration "sep41-history" is named twice`},
 		{name: "a current-state name given twice", args: []string{"sep41-current-state", "sep41-current-state"}, wantErr: `data migration "sep41-current-state" is named twice`},
 		{
-			name:    "a redo of a dated migration",
+			name:    "a redo of a release migration",
 			args:    []string{"sep41-history", "2026-11-10-transactions-memo"},
 			redo:    true,
 			wantErr: "data migration 2026-11-10-transactions-memo cannot be redone",
@@ -146,7 +146,7 @@ func TestDataMigrateRun_RefusesBeforeOpeningTheDatabase(t *testing.T) {
 	}{
 		{name: "an unknown name", args: []string{"sep41"}, wantErr: `unknown data migration "sep41"`},
 		{name: "a name given twice", args: []string{"sep41-current-state", "sep41-current-state", "--start-ledger", "10"}, wantErr: "is named twice"},
-		{name: "a redo of a dated migration", args: []string{"sep41-history", "2026-11-10-transactions-memo", "--redo"}, wantErr: "cannot be redone"},
+		{name: "a redo of a release migration", args: []string{"sep41-history", "2026-11-10-transactions-memo", "--redo"}, wantErr: "cannot be redone"},
 		{name: "both kinds", args: []string{"sep41-history", "sep41-current-state"}, wantErr: "a protocol's current state runs on its own"},
 		{name: "--start-ledger with a history", args: []string{"sep41-history", "--start-ledger", "10"}, wantErr: "--start-ledger only applies"},
 		{name: "--window-size with a history", args: []string{"sep41-history", "--window-size", "100"}, wantErr: "--window-size only applies"},

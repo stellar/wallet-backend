@@ -25,8 +25,8 @@ import (
 
 // migrationNames is what the names given to `data-migrate run` select.
 type migrationNames struct {
-	// walk are the migrations that run newest first below a boundary ledger: the dated
-	// ones and protocols' history.
+	// walk are the migrations that run newest first below a boundary ledger: the release
+	// migrations and protocols' history.
 	walk []string
 	// historyProtocols are the protocols whose history is among walk.
 	historyProtocols []string
@@ -71,7 +71,7 @@ func splitMigrationNames(names []string) (migrationNames, error) {
 
 // checkRunNames sorts the names given to `data-migrate run` and refuses, before the run
 // does anything, what the run would refuse later: an unknown name, a name given twice,
-// --redo with a dated migration, both kinds of names, and a current-state flag
+// --redo with a release migration, both kinds of names, and a current-state flag
 // (currentStateFlags, the ones set on the command line) without a current-state name.
 func checkRunNames(args []string, redo bool, currentStateFlags []string) (migrationNames, error) {
 	names, err := splitMigrationNames(args)

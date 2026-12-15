@@ -271,7 +271,7 @@ func (r *Runner) waitForBoundary(ctx context.Context, name string) error {
 	}
 }
 
-// loadRow returns the migration's row, ready to walk from. A dated migration must have
+// loadRow returns the migration's row, ready to walk from. A release migration must have
 // been recorded by the live ingester. A migration that is turned on by running it has its
 // row and boundary by the time the lock is taken; with Redo a done migration's cursor is
 // put above the latest ingested ledger first.

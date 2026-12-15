@@ -405,7 +405,7 @@ func TestProtocolHistory_TwoWorkersShareACompressedChunk(t *testing.T) {
 	f.requireDone(t, ctx)
 }
 
-// The protocol history migration and a dated migration of another table share one walk.
+// The protocol history migration and a release migration of another table share one walk.
 func TestProtocolHistory_RunsWithTheMemoMigration(t *testing.T) {
 	const memoMigration = "2026-11-10-transactions-memo"
 	ctx := context.Background()
