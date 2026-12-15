@@ -49,7 +49,7 @@ The commands use SEP-41. For Blend, use `blend` in place of `sep41`.
 
 2. Start the live ingester on the release binary. Keep it in operation. The two migrations cannot finish without it.
 
-3. Set `RPC_URL`. The first run for a protocol finds the contracts of the protocol, and it reads their bytecode from RPC.
+3. Set `RPC_URL`. The first run for a protocol finds the contracts of the protocol, and it reads their bytecode from RPC. The run reads the ledgers from the datastore, not from RPC.
 
 4. Run the protocol history.
 
