@@ -32,8 +32,8 @@ import (
 	ingestutils "github.com/stellar/wallet-backend/internal/utils"
 )
 
-// knownDataMigrations lists every migration name the binary knows: the dated ones, then
-// the ones that are turned on by running them.
+// knownDataMigrations lists every migration name the binary knows: the release migrations,
+// then the ones that are turned on by running them.
 func knownDataMigrations() []datamigrations.Migration {
 	return append(append([]datamigrations.Migration{}, datamigrations.All...), datamigrations.OnRequest()...)
 }
@@ -43,8 +43,14 @@ type dataMigrateCmd struct{}
 func (c *dataMigrateCmd) Command() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "data-migrate",
-		Short: "Rewrite history rows ingested before a release changed what the indexer writes",
-		Long:  "Parent command for data migrations. The live ingester records each migration with its boundary ledger; `run` rewrites the ledgers below it and `status` shows progress.",
+		Short: "Run data migrations and show their status",
+		Long: "A data migration changes data that is already in the database.\n" +
+			"There are two groups of data migrations:\n" +
+			"  - Release migrations come with a release. Each deployment runs them one time after the upgrade.\n" +
+			"  - Protocol migrations turn on a protocol. Run them only if you want that protocol.\n" +
+			"\n" +
+			"Run `data-migrate status` to see each migration and the command for it.\n" +
+			"Run `data-migrate run <name>` to run a migration. Nothing runs if you do not name it.",
 		Run: func(cmd *cobra.Command, args []string) {
 			if err := cmd.Help(); err != nil {
 				log.Fatalf("Error calling help command: %s", err.Error())
@@ -80,7 +86,7 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 		utils.LogLevelOption(&logLevel),
 		{
 			Name: "data-migration-workers",
-			Usage: fmt.Sprintf("Workers that rewrite history at the same time, from 1 to %d. Each adds one reader on the ledger source and one writer on the database.",
+			Usage: fmt.Sprintf("The number of workers that write history at the same time, from 1 to %d. Each worker adds one reader on the ledger source and one writer on the database. A <protocol>-current-state run does not use workers.",
 				int(db.DefaultMaxConns)-datamigrations.ConnsBesidesWorkers),
 			OptType:     types.Int,
 			ConfigKey:   &workers,
@@ -94,12 +100,23 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "run <name> [<name>...]",
-		Short: "Run one or more data migrations to completion",
-		Long: "Runs the named migrations while ingestion and the API keep running. `data-migrate status` lists the names. " +
-			"Dated migrations and a protocol's history (<protocol>-history) rewrite the ledgers below their boundaries, newest first; several of them in one run read each ledger once, and only one such run goes at a time. " +
-			"A protocol's current state (<protocol>-current-state) is built from --start-ledger forward until live ingestion takes over; it runs in a command of its own, which can go at the same time as the other kind. " +
-			"The first run for a protocol classifies its contracts, and a run with --redo classifies them again; both need --rpc-url. " +
-			"An interrupted run resumes when it is started again.",
+		Short: "Run the data migrations that you name",
+		Long: "This command runs the data migrations that you name. Live ingestion and the API continue during the run.\n" +
+			"Run `data-migrate status` to see each migration and the command for it.\n" +
+			"\n" +
+			"Release migrations:\n" +
+			"  Run them after an upgrade. Give their names, for example 2026-11-10-transactions-memo.\n" +
+			"  You can give many names in one command.\n" +
+			"\n" +
+			"Protocol migrations:\n" +
+			"  Run them only to turn on a protocol. Each protocol has two:\n" +
+			"    <protocol>-history                               the history of the protocol\n" +
+			"    <protocol>-current-state --start-ledger <LEDGER> the current state of the protocol\n" +
+			"  Run the two in separate commands. The two commands can run at the same time.\n" +
+			"  The first run for a protocol finds the contracts of the protocol, so --rpc-url is necessary.\n" +
+			"  A run with --redo finds the contracts again, so --rpc-url is necessary for it too.\n" +
+			"\n" +
+			"If a run stops, start the same command again. The run continues from where it stopped.",
 		Args: cobra.MinimumNArgs(1),
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
 			if err := cfgOpts.RequireE(); err != nil {
@@ -212,10 +229,10 @@ func (c *dataMigrateCmd) runCommand() *cobra.Command {
 	if err := cfgOpts.Init(cmd); err != nil {
 		log.Fatalf("Error initializing a config option: %s", err.Error())
 	}
-	cmd.Flags().IntVar(&metricsPort, "metrics-port", 0, "Port to expose Prometheus /metrics on. 0 disables (default).")
-	cmd.Flags().BoolVar(&redo, "redo", false, "Write the named migrations again, and classify the named protocols' contracts again (needs --rpc-url). For a protocol's history: every ledger ingested so far once it is done; a history that is not done continues from its cursor. For a protocol's current state: delete its rows and build them again from --start-ledger. Not for dated migrations.")
-	cmd.Flags().Uint32Var(&startLedger, "start-ledger", 0, "Ledger to build a protocol's current state from. Required for <protocol>-current-state names and refused with the others.")
-	cmd.Flags().Uint32Var(&windowSize, "window-size", 100, "Ledgers a current-state run commits together (0 or 1 commits every ledger). Only for <protocol>-current-state names; refused with the others.")
+	cmd.Flags().IntVar(&metricsPort, "metrics-port", 0, "The port for the Prometheus /metrics endpoint. 0 is the default and turns off the endpoint.")
+	cmd.Flags().BoolVar(&redo, "redo", false, "Write the named protocol migrations again. The run first finds the contracts of each protocol again, so --rpc-url is necessary. For a <protocol>-history that is done, the run writes all ledgers again. For a <protocol>-history that is not done, the run continues from where it stopped. For a <protocol>-current-state, the run deletes the current state and builds it again from --start-ledger. You cannot use --redo with release migrations.")
+	cmd.Flags().Uint32Var(&startLedger, "start-ledger", 0, "The ledger from which a <protocol>-current-state run builds the current state. It is necessary for <protocol>-current-state names. You cannot use it with other names.")
+	cmd.Flags().Uint32Var(&windowSize, "window-size", 100, "The number of ledgers that a <protocol>-current-state run commits in one transaction. 0 and 1 commit each ledger in its own transaction. You cannot use it with other names.")
 
 	return cmd
 }
@@ -229,8 +246,10 @@ func (c *dataMigrateCmd) statusCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show every migration this binary knows, its progress and the command that runs it",
-		Args:  cobra.NoArgs,
+		Short: "Show each data migration, its status, and the command to run for it",
+		Long: "This command shows each data migration that this release knows. One line is one migration.\n" +
+			"For a migration that is not done, the TO RUN column shows what to do.",
+		Args: cobra.NoArgs,
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
 			if err := cfgOpts.RequireE(); err != nil {
 				return fmt.Errorf("requiring values of config options: %w", err)
@@ -271,7 +290,7 @@ func (c *dataMigrateCmd) statusCommand() *cobra.Command {
 			for _, m := range knownDataMigrations() {
 				row, ok := recorded[m.Name()]
 				if !ok {
-					// A dated migration is recorded by the live ingester. One that is
+					// A release migration is recorded by the live ingester. One that is
 					// turned on by running it has no row until its first run.
 					status := "not recorded"
 					toRun := "restart the live ingester on this release"
