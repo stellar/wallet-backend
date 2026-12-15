@@ -56,6 +56,9 @@ type Query {
     UNSUPPORTED_TRANSACTION; a transaction the network would reject (e.g.
     insufficient balance, or any operation of a multi-operation transaction
     failing) is rejected as SIMULATION_FAILED with the reason.
+
+    tokenIds lists up to 100 token contract IDs (C...) whose metadata is
+    returned in tokens along with the tokens the state changes reference.
     """
-    simulateStateChanges(transactionXdr: String!): SimulatedStateChanges!
+    simulateStateChanges(transactionXdr: String!, tokenIds: [String!]): SimulatedStateChanges!
 }

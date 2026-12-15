@@ -45,7 +45,7 @@ func TestResolveSimulatedTokens(t *testing.T) {
 			{TokenID: validAddress(indexed)}, // duplicate, must not repeat in the query
 			{TokenID: validAddress(unindexed)},
 			{}, // no token at all (e.g. a signer change)
-		})
+		}, nil)
 		require.NoError(t, err)
 		require.Len(t, tokens, 1, "the unindexed token has no metadata entry")
 		assert.Equal(t, indexed, tokens[0].TokenID)
@@ -55,9 +55,24 @@ func TestResolveSimulatedTokens(t *testing.T) {
 		mockContract.AssertExpectations(t)
 	})
 
+	t.Run("🟢 adds the extra token IDs to the same query, without repeats", func(t *testing.T) {
+		mockContract := &data.ContractModelMock{}
+		mockContract.On("GetTokenMetadataByContractIDs", mock.Anything, ids).
+			Return([]data.Contract{{ContractID: unindexed, Decimals: 6}, {ContractID: indexed, Decimals: 7}}, nil).Once()
+		r := &Resolver{models: &data.Models{Contract: mockContract}}
+
+		tokens, err := r.resolveSimulatedTokens(ctx, []types.StateChange{{TokenID: validAddress(indexed)}}, []string{indexed, unindexed, unindexed})
+		require.NoError(t, err)
+		require.Len(t, tokens, 2)
+		assert.Equal(t, indexed, tokens[0].TokenID, "state change tokens come first")
+		assert.Equal(t, unindexed, tokens[1].TokenID)
+		assert.Equal(t, uint32(6), tokens[1].Decimals)
+		mockContract.AssertExpectations(t)
+	})
+
 	t.Run("🟢 no token references means no query and an empty list", func(t *testing.T) {
 		r := &Resolver{models: &data.Models{Contract: &data.ContractModelMock{}}}
-		tokens, err := r.resolveSimulatedTokens(ctx, []types.StateChange{{}})
+		tokens, err := r.resolveSimulatedTokens(ctx, []types.StateChange{{}}, nil)
 		require.NoError(t, err)
 		assert.NotNil(t, tokens)
 		assert.Empty(t, tokens)

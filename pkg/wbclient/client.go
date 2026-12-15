@@ -744,9 +744,15 @@ func (c *Client) GetAccountBlendPositions(ctx context.Context, address string) (
 // are not required. A transaction that cannot be previewed comes back as a
 // GraphQLErrors whose Extensions["code"] is INVALID_TRANSACTION_XDR,
 // UNSUPPORTED_TRANSACTION, or SIMULATION_FAILED.
-func (c *Client) SimulateStateChanges(ctx context.Context, transactionXDR string) (*types.SimulatedStateChanges, error) {
+//
+// tokenIDs are token contract IDs whose metadata is returned in Tokens along
+// with the tokens the state changes reference.
+func (c *Client) SimulateStateChanges(ctx context.Context, transactionXDR string, tokenIDs ...string) (*types.SimulatedStateChanges, error) {
 	variables := map[string]any{
 		"transactionXdr": transactionXDR,
+	}
+	if len(tokenIDs) > 0 {
+		variables["tokenIds"] = tokenIDs
 	}
 
 	data, err := executeGraphQL[SimulateStateChangesData](c, ctx, buildSimulateStateChangesQuery(), variables)

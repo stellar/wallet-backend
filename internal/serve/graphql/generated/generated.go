@@ -552,7 +552,7 @@ type ComplexityRoot struct {
 		BlendPool            func(childComplexity int, address string) int
 		BlendPools           func(childComplexity int, first *int32, after *string, last *int32, before *string) int
 		OperationByID        func(childComplexity int, id int64) int
-		SimulateStateChanges func(childComplexity int, transactionXdr string) int
+		SimulateStateChanges func(childComplexity int, transactionXdr string, tokenIds []string) int
 		TransactionByHash    func(childComplexity int, hash string) int
 	}
 
@@ -1156,7 +1156,7 @@ type QueryResolver interface {
 	OperationByID(ctx context.Context, id int64) (*types.Operation, error)
 	BlendPools(ctx context.Context, first *int32, after *string, last *int32, before *string) (*BlendPoolConnection, error)
 	BlendPool(ctx context.Context, address string) (*BlendPool, error)
-	SimulateStateChanges(ctx context.Context, transactionXdr string) (*SimulatedStateChanges, error)
+	SimulateStateChanges(ctx context.Context, transactionXdr string, tokenIds []string) (*SimulatedStateChanges, error)
 }
 type SignerAddedChangeResolver interface {
 	Category(ctx context.Context, obj *types.SignerAddedChangeModel) (types.StateChangeCategory, error)
@@ -3466,7 +3466,7 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 			return 0, false
 		}
 
-		return e.ComplexityRoot.Query.SimulateStateChanges(childComplexity, args["transactionXdr"].(string)), true
+		return e.ComplexityRoot.Query.SimulateStateChanges(childComplexity, args["transactionXdr"].(string), args["tokenIds"].([]string)), true
 	case "Query.transactionByHash":
 		if e.ComplexityRoot.Query.TransactionByHash == nil {
 			break
@@ -6135,8 +6135,11 @@ type Query {
     UNSUPPORTED_TRANSACTION; a transaction the network would reject (e.g.
     insufficient balance, or any operation of a multi-operation transaction
     failing) is rejected as SIMULATION_FAILED with the reason.
+
+    tokenIds lists up to 100 token contract IDs (C...) whose metadata is
+    returned in tokens along with the tokens the state changes reference.
     """
-    simulateStateChanges(transactionXdr: String!): SimulatedStateChanges!
+    simulateStateChanges(transactionXdr: String!, tokenIds: [String!]): SimulatedStateChanges!
 }
 `, BuiltIn: false},
 	{Name: "../schema/scalars.graphqls", Input: `"""RFC 3339 timestamp."""
@@ -7765,6 +7768,11 @@ func (ec *executionContext) field_Query_simulateStateChanges_args(ctx context.Co
 		return nil, err
 	}
 	args["transactionXdr"] = arg0
+	arg1, err := graphql.ProcessArgField(ctx, rawArgs, "tokenIds", ec.unmarshalOString2ᚕstringᚄ)
+	if err != nil {
+		return nil, err
+	}
+	args["tokenIds"] = arg1
 	return args, nil
 }
 
@@ -19997,7 +20005,7 @@ func (ec *executionContext) _Query_simulateStateChanges(ctx context.Context, fie
 		ec.fieldContext_Query_simulateStateChanges,
 		func(ctx context.Context) (any, error) {
 			fc := graphql.GetFieldContext(ctx)
-			return ec.Resolvers.Query().SimulateStateChanges(ctx, fc.Args["transactionXdr"].(string))
+			return ec.Resolvers.Query().SimulateStateChanges(ctx, fc.Args["transactionXdr"].(string), fc.Args["tokenIds"].([]string))
 		},
 		nil,
 		ec.marshalNSimulatedStateChanges2ᚖgithubᚗcomᚋstellarᚋwalletᚑbackendᚋinternalᚋserveᚋgraphqlᚋgeneratedᚐSimulatedStateChanges,
@@ -44037,6 +44045,42 @@ func (ec *executionContext) marshalOStateChangeReason2ᚖgithubᚗcomᚋstellar�
 	_ = ctx
 	res := graphql.MarshalString(string(*v))
 	return res
+}
+
+func (ec *executionContext) unmarshalOString2ᚕstringᚄ(ctx context.Context, v any) ([]string, error) {
+	if v == nil {
+		return nil, nil
+	}
+	var vSlice []any
+	vSlice = graphql.CoerceList(v)
+	var err error
+	res := make([]string, len(vSlice))
+	for i := range vSlice {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithIndex(i))
+		res[i], err = ec.unmarshalNString2string(ctx, vSlice[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+func (ec *executionContext) marshalOString2ᚕstringᚄ(ctx context.Context, sel ast.SelectionSet, v []string) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	ret := make(graphql.Array, len(v))
+	for i := range v {
+		ret[i] = ec.marshalNString2string(ctx, sel, v[i])
+	}
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
 }
 
 func (ec *executionContext) unmarshalOString2ᚖstring(ctx context.Context, v any) (*string, error) {

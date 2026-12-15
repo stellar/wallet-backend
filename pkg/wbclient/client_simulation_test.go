@@ -78,8 +78,13 @@ func TestSimulateStateChanges(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, result.StateChanges)
 		assert.Empty(t, result.Tokens)
-		assert.Contains(t, received.Query, "simulateStateChanges(transactionXdr: $transactionXdr)")
+		assert.Contains(t, received.Query, "simulateStateChanges(transactionXdr: $transactionXdr, tokenIds: $tokenIds)")
 		assert.Equal(t, "AAAA", received.Variables["transactionXdr"])
+		assert.NotContains(t, received.Variables, "tokenIds")
+
+		_, err = NewClient(srv.URL, nil).SimulateStateChanges(ctx, "AAAA", "CTOKEN1", "CTOKEN2")
+		require.NoError(t, err)
+		assert.Equal(t, []any{"CTOKEN1", "CTOKEN2"}, received.Variables["tokenIds"])
 	})
 
 	t.Run("returns the server's error code for a transaction that cannot be previewed", func(t *testing.T) {

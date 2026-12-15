@@ -12,6 +12,7 @@ import (
 
 	"github.com/stellar/wallet-backend/internal/indexer/types"
 	graphql1 "github.com/stellar/wallet-backend/internal/serve/graphql/generated"
+	"github.com/stellar/wallet-backend/internal/utils"
 )
 
 // convertToSimulatedStateChanges resolves the concrete simulated GraphQL type for
@@ -379,23 +380,44 @@ func (r *Resolver) convertToSimulatedStateChange(sc types.StateChange) (graphql1
 		sc.StateChangeCategory, sc.StateChangeReason)
 }
 
-// resolveSimulatedTokens looks up registry metadata for every token the
-// simulated state changes reference, in one batched contract_tokens query.
-// Tokens that have never been indexed are simply absent from the result, so
-// the client renders their display data as unavailable.
-func (r *Resolver) resolveSimulatedTokens(ctx context.Context, stateChanges []types.StateChange) ([]*graphql1.SimulatedTokenMetadata, error) {
-	seen := map[string]struct{}{}
-	ids := make([]string, 0, len(stateChanges))
-	for _, sc := range stateChanges {
-		if !sc.TokenID.Valid {
-			continue
+// maxSimulatedTokenIDs caps the token IDs a caller can ask metadata for.
+const maxSimulatedTokenIDs = 100
+
+// validateSimulatedTokenIDs rejects a tokenIds argument that is too long or
+// holds a value that is not a contract ID.
+func validateSimulatedTokenIDs(tokenIDs []string) error {
+	if len(tokenIDs) > maxSimulatedTokenIDs {
+		return badUserInputError(fmt.Sprintf("tokenIds must have at most %d items", maxSimulatedTokenIDs))
+	}
+	for _, id := range tokenIDs {
+		if !utils.IsContractAddress(id) {
+			return badUserInputError("tokenIds must be contract IDs")
 		}
-		id := string(sc.TokenID.AddressBytea)
+	}
+	return nil
+}
+
+// resolveSimulatedTokens looks up registry metadata for every token the
+// simulated state changes reference, followed by extraTokenIDs, in one batched
+// contract_tokens query. Tokens that have never been indexed are simply absent
+// from the result, so the client renders their display data as unavailable.
+func (r *Resolver) resolveSimulatedTokens(ctx context.Context, stateChanges []types.StateChange, extraTokenIDs []string) ([]*graphql1.SimulatedTokenMetadata, error) {
+	seen := map[string]struct{}{}
+	ids := make([]string, 0, len(stateChanges)+len(extraTokenIDs))
+	add := func(id string) {
 		if _, ok := seen[id]; ok {
-			continue
+			return
 		}
 		seen[id] = struct{}{}
 		ids = append(ids, id)
+	}
+	for _, sc := range stateChanges {
+		if sc.TokenID.Valid {
+			add(string(sc.TokenID.AddressBytea))
+		}
+	}
+	for _, id := range extraTokenIDs {
+		add(id)
 	}
 
 	tokens := make([]*graphql1.SimulatedTokenMetadata, 0, len(ids))

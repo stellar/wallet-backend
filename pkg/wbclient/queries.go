@@ -717,8 +717,8 @@ const simulatedStateChangeFragments = `
 // buildSimulateStateChangesQuery builds the GraphQL query for simulating a transaction's state changes
 func buildSimulateStateChangesQuery() string {
 	return fmt.Sprintf(`
-		query SimulateStateChanges($transactionXdr: String!) {
-			simulateStateChanges(transactionXdr: $transactionXdr) {
+		query SimulateStateChanges($transactionXdr: String!, $tokenIds: [String!]) {
+			simulateStateChanges(transactionXdr: $transactionXdr, tokenIds: $tokenIds) {
 				latestLedger
 				stateChanges {
 					%s
