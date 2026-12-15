@@ -80,7 +80,7 @@ func Effects(operation *TransactionOperationWrapper) ([]EffectOutput, error) {
 	case xdr.OperationTypeChangeTrust:
 		err = wrapper.addChangeTrustEffects()
 	case xdr.OperationTypeAllowTrust:
-		wrapper.addAllowTrustEffects()
+		err = wrapper.addAllowTrustEffects()
 	case xdr.OperationTypeManageData:
 		err = wrapper.addManageDataEffects()
 	case xdr.OperationTypeSetTrustLineFlags:
@@ -304,7 +304,7 @@ func (e *effectsWrapper) addChangeTrustEffects() error {
 	return nil
 }
 
-func (e *effectsWrapper) addAllowTrustEffects() {
+func (e *effectsWrapper) addAllowTrustEffects() error {
 	source := e.operation.SourceAccount()
 	op := e.operation.Operation.Body.MustAllowTrustOp()
 	asset := op.Asset.ToAsset(source.ToAccountId())
@@ -316,27 +316,67 @@ func (e *effectsWrapper) addAllowTrustEffects() {
 		panic(fmt.Errorf("failed to add asset details: %w", err))
 	}
 
+	var setFlags xdr.Uint32
 	switch {
 	case xdr.TrustLineFlags(op.Authorize).IsAuthorized():
-		e.addMuxed(&source, EffectTrustlineFlagsUpdated, details)
-		// Forward compatibility
-		setFlags := xdr.Uint32(xdr.TrustLineFlagsAuthorizedFlag)
-		e.addTrustLineFlagsEffect(&source, &op.Trustor, asset, &setFlags, nil)
+		setFlags = xdr.Uint32(xdr.TrustLineFlagsAuthorizedFlag)
 	case xdr.TrustLineFlags(op.Authorize).IsAuthorizedToMaintainLiabilitiesFlag():
-		e.addMuxed(
-			&source,
-			EffectTrustlineFlagsUpdated,
-			details,
-		)
-		// Forward compatibility
-		setFlags := xdr.Uint32(xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag)
-		e.addTrustLineFlagsEffect(&source, &op.Trustor, asset, &setFlags, nil)
+		setFlags = xdr.Uint32(xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag)
 	default:
 		e.addMuxed(&source, EffectTrustlineFlagsUpdated, details)
 		// Forward compatibility, show both as cleared
-		clearFlags := xdr.Uint32(xdr.TrustLineFlagsAuthorizedFlag | xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag)
+		clearFlags := xdr.Uint32(trustLineAuthFlags)
 		e.addTrustLineFlagsEffect(&source, &op.Trustor, asset, nil, &clearFlags)
+		return nil
 	}
+
+	// AllowTrust replaces the trustline's authorization bits rather than adding
+	// to them, so moving between AUTHORIZED and AUTHORIZED_TO_MAINTAIN_LIABILITIES
+	// turns the previous level off. The operation only carries the requested
+	// level, so the bit that was turned off comes from the trustline's state
+	// before and after the operation.
+	clearedFlags, err := e.allowTrustClearedAuthFlags(op.Trustor, asset)
+	if err != nil {
+		return err
+	}
+	var clearFlags *xdr.Uint32
+	if clearedFlags != 0 {
+		clearFlags = &clearedFlags
+	}
+
+	e.addMuxed(&source, EffectTrustlineFlagsUpdated, details)
+	// Forward compatibility
+	e.addTrustLineFlagsEffect(&source, &op.Trustor, asset, &setFlags, clearFlags)
+	return nil
+}
+
+// trustLineAuthFlags are the trustline flags that AllowTrust overwrites.
+const trustLineAuthFlags = xdr.TrustLineFlagsAuthorizedFlag | xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag
+
+// allowTrustClearedAuthFlags returns the authorization flags that were set on
+// the trustor's trustline for asset before the operation and are not set after
+// it. It returns 0 when no authorization flag was turned off (e.g. the trustline
+// was already at the requested level or was unauthorized), and when the
+// operation's ledger changes hold no update to that trustline.
+func (e *effectsWrapper) allowTrustClearedAuthFlags(trustor xdr.AccountId, asset xdr.Asset) (xdr.Uint32, error) {
+	changes, err := e.operation.Changes()
+	if err != nil {
+		return 0, fmt.Errorf("getting operation changes: %w", err)
+	}
+
+	tlAsset := asset.ToTrustLineAsset()
+	for _, change := range changes {
+		if change.Type != xdr.LedgerEntryTypeTrustline || change.Pre == nil || change.Post == nil {
+			continue
+		}
+		before := change.Pre.Data.MustTrustLine()
+		after := change.Post.Data.MustTrustLine()
+		if !before.AccountId.Equals(trustor) || !before.Asset.Equals(tlAsset) {
+			continue
+		}
+		return before.Flags &^ after.Flags & xdr.Uint32(trustLineAuthFlags), nil
+	}
+	return 0, nil
 }
 
 func (e *effectsWrapper) addManageDataEffects() error {

@@ -1,0 +1,170 @@
+package processors
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stellar/go-stellar-sdk/xdr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/stellar/wallet-backend/internal/indexer/types"
+)
+
+// stellar-core's AllowTrust replaces the trustline's authorization bits
+// (AllowTrustOpFrame clears TRUSTLINE_AUTH_FLAGS before setting the new level),
+// so moving a trustline between AUTHORIZED and AUTHORIZED_TO_MAINTAIN_LIABILITIES
+// turns the previous flag off. The CLEAR is derived from the trustline's state
+// before and after the operation.
+func TestAllowTrustLevelChangeRecordsClear(t *testing.T) {
+	issuer := xdr.MustAddress("GDRW375MAYR46ODGF2WGANQC2RRZL7O246DYHHCGWTV2RE7IHE2QUQLD")
+	src := issuer.ToMuxedAccount()
+	code := xdr.AssetCode4{'U', 'S', 'D', 0}
+	asset := xdr.Asset{
+		Type:      xdr.AssetTypeAssetTypeCreditAlphanum4,
+		AlphaNum4: &xdr.AlphaNum4{AssetCode: code, Issuer: issuer},
+	}
+
+	const (
+		auth     = uint32(xdr.TrustLineFlagsAuthorizedFlag)
+		maintain = uint32(xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag)
+		clawback = uint32(xdr.TrustLineFlagsTrustlineClawbackEnabledFlag)
+	)
+
+	// trustlineChangesFor builds the State/Updated pair stellar-core emits for
+	// account's trustline to trustlineAsset when its flags go from `before` to `after`.
+	trustlineChangesFor := func(account xdr.AccountId, trustlineAsset xdr.Asset, before, after uint32) xdr.LedgerEntryChanges {
+		pre := trustlineLedgerEntry(account, trustlineAsset, 0)
+		pre.Data.TrustLine.Flags = xdr.Uint32(before)
+		post := trustlineLedgerEntry(account, trustlineAsset, 0)
+		post.Data.TrustLine.Flags = xdr.Uint32(after)
+		return xdr.LedgerEntryChanges{
+			{Type: xdr.LedgerEntryChangeTypeLedgerEntryState, State: pre},
+			{Type: xdr.LedgerEntryChangeTypeLedgerEntryUpdated, Updated: post},
+		}
+	}
+	trustlineChanges := func(trustlineAsset xdr.Asset, before, after uint32) xdr.LedgerEntryChanges {
+		return trustlineChangesFor(trustor, trustlineAsset, before, after)
+	}
+
+	type authRow struct {
+		reason types.StateChangeReason
+		flags  int16
+	}
+
+	// authRows returns every BALANCE_AUTHORIZATION row the operation produces,
+	// so duplicate or extra rows fail the comparison.
+	authRows := func(t *testing.T, level uint32, ledgerChanges xdr.LedgerEntryChanges) []authRow {
+		t.Helper()
+		op := xdr.Operation{SourceAccount: &src, Body: xdr.OperationBody{
+			Type: xdr.OperationTypeAllowTrust,
+			AllowTrustOp: &xdr.AllowTrustOp{
+				Trustor:   trustor,
+				Asset:     xdr.AssetCode{Type: xdr.AssetTypeAssetTypeCreditAlphanum4, AssetCode4: &code},
+				Authorize: xdr.Uint32(level),
+			},
+		}}
+		tx := createTx(op, ledgerChanges, nil, false)
+		o, ok := tx.GetOperation(0)
+		require.True(t, ok)
+		changes, err := NewEffectsProcessor(networkPassphrase, nil).ProcessOperation(context.Background(),
+			&TransactionOperationWrapper{Index: 0, Operation: o, Transaction: &tx, LedgerSequence: 12345})
+		require.NoError(t, err)
+		var rows []authRow
+		for _, c := range changes {
+			if c.StateChangeCategory != types.StateChangeCategoryBalanceAuthorization {
+				continue
+			}
+			t.Logf("authorize=%d: %s %v", level, c.StateChangeReason, types.DecodeTrustlineFlags(c.Flags.Int16))
+			rows = append(rows, authRow{reason: c.StateChangeReason, flags: c.Flags.Int16})
+		}
+		return rows
+	}
+
+	otherAsset := xdr.MustNewCreditAsset("EUR", issuer.Address())
+	otherTrustor := xdr.MustAddress("GCQZP3IU7XU6EJ63JZXKCQOYT2RNXN3HB5CNHENNUEUHSMA4VUJJJSEN")
+
+	testCases := []struct {
+		name      string
+		level     uint32
+		changes   xdr.LedgerEntryChanges
+		wantSet   int16
+		wantClear int16
+	}{
+		{
+			name:      "authorized to maintain liabilities from authorized",
+			level:     maintain,
+			changes:   trustlineChanges(asset, auth, maintain),
+			wantSet:   types.FlagBitAuthorizedToMaintainLiabilities,
+			wantClear: types.FlagBitAuthorized,
+		},
+		{
+			name:      "authorized from authorized to maintain liabilities",
+			level:     auth,
+			changes:   trustlineChanges(asset, maintain, auth),
+			wantSet:   types.FlagBitAuthorized,
+			wantClear: types.FlagBitAuthorizedToMaintainLiabilities,
+		},
+		{
+			name:      "clawback flag is never cleared",
+			level:     maintain,
+			changes:   trustlineChanges(asset, auth|clawback, maintain|clawback),
+			wantSet:   types.FlagBitAuthorizedToMaintainLiabilities,
+			wantClear: types.FlagBitAuthorized,
+		},
+		{
+			name:    "previously unauthorized records set only",
+			level:   auth,
+			changes: trustlineChanges(asset, 0, auth),
+			wantSet: types.FlagBitAuthorized,
+		},
+		{
+			// stellar-core sets the trustline's flags even when they do not
+			// change, so the meta can still hold an unchanged trustline.
+			name:    "already at level records set only",
+			level:   auth,
+			changes: trustlineChanges(asset, auth, auth),
+			wantSet: types.FlagBitAuthorized,
+		},
+		{
+			// Defensive: meta without the trustline (e.g. protocol <= 2, where
+			// AllowTrust on the source account itself returns before loading it).
+			name:    "no trustline change records set only",
+			level:   auth,
+			changes: nil,
+			wantSet: types.FlagBitAuthorized,
+		},
+		{
+			name:    "same trustor other asset is ignored",
+			level:   maintain,
+			changes: trustlineChanges(otherAsset, auth, maintain),
+			wantSet: types.FlagBitAuthorizedToMaintainLiabilities,
+		},
+		{
+			name:    "same asset other trustor is ignored",
+			level:   maintain,
+			changes: trustlineChangesFor(otherTrustor, asset, auth, maintain),
+			wantSet: types.FlagBitAuthorizedToMaintainLiabilities,
+		},
+		{
+			name:      "deauthorize clears both flags",
+			level:     0,
+			changes:   trustlineChanges(asset, auth, 0),
+			wantClear: types.FlagBitAuthorized | types.FlagBitAuthorizedToMaintainLiabilities,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Expect exactly one SET row and one CLEAR row, each only when it has flags.
+			var want []authRow
+			if tc.wantSet != 0 {
+				want = append(want, authRow{reason: types.StateChangeReasonSet, flags: tc.wantSet})
+			}
+			if tc.wantClear != 0 {
+				want = append(want, authRow{reason: types.StateChangeReasonClear, flags: tc.wantClear})
+			}
+			assert.ElementsMatch(t, want, authRows(t, tc.level, tc.changes))
+		})
+	}
+}
