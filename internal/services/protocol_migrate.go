@@ -48,33 +48,7 @@ type protocolTracker struct {
 	pending uint32
 }
 
-// migrationStrategy holds the injection points that differ between
-// history and current-state migration. Plain struct with function fields
-// rather than an interface, to avoid over-abstraction.
-type migrationStrategy struct {
-	// Label is a human-readable name for log/error messages (e.g., "history", "current state").
-	Label string
-
-	// Mode selects which staged sets processors build for this strategy.
-	Mode StagingMode
-
-	// UpdateMigrationStatus updates the migration status for the given protocol IDs.
-	UpdateMigrationStatus func(ctx context.Context, dbTx pgx.Tx, protocolIDs []string, status string) error
-
-	// MigrationStatusField extracts the relevant migration status from a protocol record.
-	MigrationStatusField func(p *data.Protocols) string
-
-	// CursorName returns the ingest_store key for a protocol's migration cursor.
-	CursorName func(protocolID string) string
-
-	// Persist writes the strategy-specific data within a CAS transaction.
-	Persist func(ctx context.Context, dbTx pgx.Tx, processor ProtocolProcessor) error
-
-	// ResolveStartLedger returns the first ledger sequence to consider for migration.
-	ResolveStartLedger func(ctx context.Context) (uint32, error)
-}
-
-// protocolMigrateEngine is the shared migration engine parameterized by a strategy.
+// protocolMigrateEngine folds protocols' current state forward from startLedger.
 type protocolMigrateEngine struct {
 	db                     *pgxpool.Pool
 	ledgerBackend          ledgerbackend.LedgerBackend
@@ -83,7 +57,8 @@ type protocolMigrateEngine struct {
 	ingestStore            *data.IngestStoreModel
 	networkPassphrase      string
 	processors             map[string]ProtocolProcessor
-	strategy               migrationStrategy
+	// startLedger is the first ledger a protocol without a current-state cursor folds.
+	startLedger uint32
 	// windowSize is the number of ledgers coalesced into one commit. 0 means 1 (commit every ledger).
 	windowSize uint32
 	// metrics records migration progress/throughput/outcome. Always non-nil:
@@ -94,7 +69,7 @@ type protocolMigrateEngine struct {
 	tipProvider func() (uint32, error)
 }
 
-// Run performs migration for the given protocol IDs using the configured strategy.
+// Run performs current-state migration for the given protocol IDs.
 func (s *protocolMigrateEngine) Run(ctx context.Context, protocolIDs []string) error {
 	// Phase 1: Validate
 	activeProtocolIDs, err := s.validate(ctx, protocolIDs)
@@ -103,14 +78,14 @@ func (s *protocolMigrateEngine) Run(ctx context.Context, protocolIDs []string) e
 	}
 
 	if len(activeProtocolIDs) == 0 {
-		log.Ctx(ctx).Infof("All protocols already completed %s migration, nothing to do", s.strategy.Label)
+		log.Ctx(ctx).Infof("All protocols already completed current state migration, nothing to do")
 		return nil
 	}
 
 	if txErr := db.RunInTransaction(ctx, s.db, func(dbTx pgx.Tx) error {
-		return s.strategy.UpdateMigrationStatus(ctx, dbTx, activeProtocolIDs, data.StatusInProgress)
+		return s.protocolsModel.UpdateCurrentStateMigrationStatus(ctx, dbTx, activeProtocolIDs, data.StatusInProgress)
 	}); txErr != nil {
-		return fmt.Errorf("setting %s migration status to in_progress: %w", s.strategy.Label, txErr)
+		return fmt.Errorf("setting current state migration status to in_progress: %w", txErr)
 	}
 	for _, pid := range activeProtocolIDs {
 		s.metrics.Status.WithLabelValues(pid).Set(metrics.MigrationStatusInProgress)
@@ -125,7 +100,7 @@ func (s *protocolMigrateEngine) Run(ctx context.Context, protocolIDs []string) e
 		// Mark handed-off protocols as success — live ingestion owns them now
 		if len(handedOffIDs) > 0 {
 			if txErr := db.RunInTransaction(cleanupCtx, s.db, func(dbTx pgx.Tx) error {
-				return s.strategy.UpdateMigrationStatus(cleanupCtx, dbTx, handedOffIDs, data.StatusSuccess)
+				return s.protocolsModel.UpdateCurrentStateMigrationStatus(cleanupCtx, dbTx, handedOffIDs, data.StatusSuccess)
 			}); txErr != nil {
 				log.Ctx(ctx).Errorf("error setting handed-off protocols to success: %v", txErr)
 			}
@@ -135,9 +110,9 @@ func (s *protocolMigrateEngine) Run(ctx context.Context, protocolIDs []string) e
 		failedIDs := subtract(activeProtocolIDs, handedOffIDs)
 		if len(failedIDs) > 0 {
 			if txErr := db.RunInTransaction(cleanupCtx, s.db, func(dbTx pgx.Tx) error {
-				return s.strategy.UpdateMigrationStatus(cleanupCtx, dbTx, failedIDs, data.StatusFailed)
+				return s.protocolsModel.UpdateCurrentStateMigrationStatus(cleanupCtx, dbTx, failedIDs, data.StatusFailed)
 			}); txErr != nil {
-				log.Ctx(ctx).Errorf("error setting %s migration status to failed: %v", s.strategy.Label, txErr)
+				log.Ctx(ctx).Errorf("error setting current state migration status to failed: %v", txErr)
 			}
 		}
 		for _, pid := range handedOffIDs {
@@ -152,15 +127,15 @@ func (s *protocolMigrateEngine) Run(ctx context.Context, protocolIDs []string) e
 
 	// Phase 3: Set status to success
 	if txErr := db.RunInTransaction(ctx, s.db, func(dbTx pgx.Tx) error {
-		return s.strategy.UpdateMigrationStatus(ctx, dbTx, activeProtocolIDs, data.StatusSuccess)
+		return s.protocolsModel.UpdateCurrentStateMigrationStatus(ctx, dbTx, activeProtocolIDs, data.StatusSuccess)
 	}); txErr != nil {
-		return fmt.Errorf("setting %s migration status to success: %w", s.strategy.Label, txErr)
+		return fmt.Errorf("setting current state migration status to success: %w", txErr)
 	}
 	for _, pid := range activeProtocolIDs {
 		s.metrics.Status.WithLabelValues(pid).Set(metrics.MigrationStatusSuccess)
 	}
 
-	log.Ctx(ctx).Infof("%s migration completed successfully for protocols: %v", s.strategy.Label, activeProtocolIDs)
+	log.Ctx(ctx).Infof("current state migration completed successfully for protocols: %v", activeProtocolIDs)
 	return nil
 }
 
@@ -213,8 +188,8 @@ func (s *protocolMigrateEngine) validate(ctx context.Context, protocolIDs []stri
 		if p.ClassificationStatus != data.StatusSuccess {
 			return nil, fmt.Errorf("protocol %q classification not complete (status: %s)", pid, p.ClassificationStatus)
 		}
-		if s.strategy.MigrationStatusField(p) == data.StatusSuccess {
-			log.Ctx(ctx).Infof("Protocol %q %s migration already completed, skipping", pid, s.strategy.Label)
+		if p.CurrentStateMigrationStatus == data.StatusSuccess {
+			log.Ctx(ctx).Infof("Protocol %q current state migration already completed, skipping", pid)
 			continue
 		}
 		active = append(active, pid)
@@ -248,8 +223,8 @@ func (s *protocolMigrateEngine) validateRebuild(ctx context.Context, protocolIDs
 		if p.ClassificationStatus != data.StatusSuccess {
 			return fmt.Errorf("protocol %q classification not complete (status: %s)", pid, p.ClassificationStatus)
 		}
-		if s.strategy.MigrationStatusField(p) == data.StatusInProgress {
-			return fmt.Errorf("protocol %q %s migration is marked in_progress; investigate the dead run before rebuilding", pid, s.strategy.Label)
+		if p.CurrentStateMigrationStatus == data.StatusInProgress {
+			return fmt.Errorf("protocol %q current state migration is marked in_progress; investigate the dead run before rebuilding", pid)
 		}
 	}
 	return nil
@@ -286,18 +261,15 @@ func (t stageTimers) breakdown() string {
 // processAllProtocols runs migration for all protocols using ledger-first iteration.
 // Each ledger is fetched once and processed by all eligible protocols, avoiding redundant RPC calls.
 func (s *protocolMigrateEngine) processAllProtocols(ctx context.Context, protocolIDs []string) ([]string, error) {
-	startLedgerBase, err := s.strategy.ResolveStartLedger(ctx)
-	if err != nil {
-		return nil, err
-	}
+	startLedgerBase := s.startLedger
 
 	// Initialize trackers: read/initialize cursor for each protocol
 	trackers := make([]*protocolTracker, 0, len(protocolIDs))
 	for _, pid := range protocolIDs {
-		cursorName := s.strategy.CursorName(pid)
+		cursorName := utils.ProtocolCurrentStateCursorName(pid)
 		cursorValue, readErr := s.ingestStore.Get(ctx, cursorName)
 		if readErr != nil {
-			return nil, fmt.Errorf("reading %s cursor for %s: %w", s.strategy.Label, pid, readErr)
+			return nil, fmt.Errorf("reading current state cursor for %s: %w", pid, readErr)
 		}
 
 		if cursorValue == 0 {
@@ -305,7 +277,7 @@ func (s *protocolMigrateEngine) processAllProtocols(ctx context.Context, protoco
 			if initErr := db.RunInTransaction(ctx, s.db, func(dbTx pgx.Tx) error {
 				return s.ingestStore.Update(ctx, dbTx, cursorName, initValue)
 			}); initErr != nil {
-				return nil, fmt.Errorf("initializing %s cursor for %s: %w", s.strategy.Label, pid, initErr)
+				return nil, fmt.Errorf("initializing current state cursor for %s: %w", pid, initErr)
 			}
 			cursorValue = initValue
 		}
@@ -477,7 +449,7 @@ func (s *protocolMigrateEngine) processAllProtocols(ctx context.Context, protoco
 				LedgerCloseTime:     ledgerCloseTime,
 				ContractEvents:      ledgerEvents,
 				ProtocolContracts:   contractsByProtocol[t.protocolID],
-				StagingMode:         s.strategy.Mode,
+				StagingMode:         StagingModeCurrentState,
 				ContractDataChanges: ledgerContractDataChanges,
 			}
 			processStart := time.Now()
@@ -672,10 +644,10 @@ func (s *protocolMigrateEngine) flushWindow(ctx context.Context, t *protocolTrac
 		var casErr error
 		swapped, casErr = s.ingestStore.CompareAndSwap(ctx, dbTx, t.cursorName, expected, next)
 		if casErr != nil {
-			return fmt.Errorf("CAS %s cursor for %s: %w", s.strategy.Label, t.protocolID, casErr)
+			return fmt.Errorf("CAS current state cursor for %s: %w", t.protocolID, casErr)
 		}
 		if swapped {
-			return s.strategy.Persist(ctx, dbTx, t.processor)
+			return t.processor.PersistCurrentState(ctx, dbTx)
 		}
 		return nil
 	}); txErr != nil {

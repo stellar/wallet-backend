@@ -702,55 +702,43 @@ func (m *StateChangeModel) BatchGetByOperationIDs(ctx context.Context, operation
 	return stateChanges, nil
 }
 
-// DeleteNamespaceLedgerRange deletes one protocol's state-change rows for the
-// inclusive ledger range [fromLedger, toLedger] and returns how many went.
-// base is the protocol's state_change_id namespace base
-// (ProtocolProcessor.StateChangeOrdinalBase).
+// ReplaceableRange is a run of consecutive ledgers with the close times of its first
+// and last ledger.
+type ReplaceableRange struct {
+	FromLedger, ToLedger     uint32
+	FromClosedAt, ToClosedAt time.Time
+}
+
+// DeleteProtocolRows deletes one protocol's state-change rows for the ledgers of r, on
+// dbTx, and returns how many went. base is the protocol's state_change_id namespace base
+// (ProtocolProcessor.StateChangeOrdinalBase), so rows of classic operations and of other
+// protocols are never matched.
 //
-// Both predicates prune compressed batches without decompressing them: to_id
-// carries the ledger in its high 32 bits, and both columns are compression
-// orderby columns with per-batch min/max metadata. Runs in its own
-// transaction, begun on beginner, with the DML decompression cap lifted —
-// callers bound the per-statement work by slicing the ledger range (see
-// historyRebuildDeleteSlice), not via the cap.
-func (m *StateChangeModel) DeleteNamespaceLedgerRange(ctx context.Context, beginner db.TxBeginner, base int64, fromLedger, toLedger uint32) (int64, error) {
+// The ledger_created_at bounds keep the delete to the chunks the ledgers are in: without
+// them every chunk is a target. A delete in a compressed chunk moves each whole batch it
+// touches back to the rowstore, so the caller lifts the per-transaction decompression
+// limit on dbTx.
+func (m *StateChangeModel) DeleteProtocolRows(ctx context.Context, dbTx pgx.Tx, base int64, r ReplaceableRange) (int64, error) {
 	const query = `
 		DELETE FROM state_changes
 		WHERE state_change_id >= $1 AND state_change_id < $2
 		  AND to_id >= $3 AND to_id <= $4
+		  AND ledger_created_at BETWEEN $5 AND $6
 	`
-	// toid packs the ledger into the high 32 bits of a signed int64, so a ledger
-	// above MaxInt32 wraps negative and the to_id bounds below match no rows — a
-	// wipe that deletes nothing, leaving the re-migration to collide on
-	// already-present state_change_ids. Mainnet is four orders of magnitude below
-	// this; the check makes that failure loud rather than silent.
-	if fromLedger > math.MaxInt32 || toLedger > math.MaxInt32 {
-		return 0, fmt.Errorf("ledger range [%d,%d] exceeds the largest toid ledger %d", fromLedger, toLedger, int64(math.MaxInt32))
+	if r.FromLedger > math.MaxInt32 || r.ToLedger > math.MaxInt32 {
+		return 0, fmt.Errorf("ledger range [%d,%d] exceeds the largest toid ledger %d", r.FromLedger, r.ToLedger, int64(math.MaxInt32))
 	}
-	fromToID := toid.New(int32(fromLedger), 0, 0).ToInt64()
-	// AfterLedger is the MAXIMUM to_id within toLedger (not the first of
-	// toLedger+1), hence the inclusive upper bound above.
-	maxToID := toid.AfterLedger(int32(toLedger)).ToInt64()
+	fromToID := toid.New(int32(r.FromLedger), 0, 0).ToInt64()
+	// AfterLedger is the largest to_id within ToLedger, hence the inclusive upper bound.
+	maxToID := toid.AfterLedger(int32(r.ToLedger)).ToInt64()
 
-	var deleted int64
 	start := time.Now()
-	err := db.RunInTransaction(ctx, beginner, func(dbTx pgx.Tx) error {
-		if _, execErr := dbTx.Exec(ctx, "SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0"); execErr != nil {
-			return fmt.Errorf("lifting DML decompression cap: %w", execErr)
-		}
-		tag, execErr := dbTx.Exec(ctx, query, base, base+types.StateChangeOrdinalNamespaceWidth, fromToID, maxToID)
-		if execErr != nil {
-			return fmt.Errorf("executing namespace-range delete: %w", execErr)
-		}
-		deleted = tag.RowsAffected()
-		return nil
-	})
-	duration := time.Since(start).Seconds()
-	m.Metrics.QueryDuration.WithLabelValues("DeleteNamespaceLedgerRange", "state_changes").Observe(duration)
-	m.Metrics.QueriesTotal.WithLabelValues("DeleteNamespaceLedgerRange", "state_changes").Inc()
+	tag, err := dbTx.Exec(ctx, query, base, base+types.StateChangeOrdinalNamespaceWidth, fromToID, maxToID, r.FromClosedAt, r.ToClosedAt)
+	m.Metrics.QueryDuration.WithLabelValues("DeleteProtocolRows", "state_changes").Observe(time.Since(start).Seconds())
+	m.Metrics.QueriesTotal.WithLabelValues("DeleteProtocolRows", "state_changes").Inc()
 	if err != nil {
-		m.Metrics.QueryErrors.WithLabelValues("DeleteNamespaceLedgerRange", "state_changes", utils.GetDBErrorType(err)).Inc()
-		return 0, fmt.Errorf("deleting state changes in namespace %d for ledgers [%d,%d]: %w", base, fromLedger, toLedger, err)
+		m.Metrics.QueryErrors.WithLabelValues("DeleteProtocolRows", "state_changes", utils.GetDBErrorType(err)).Inc()
+		return 0, fmt.Errorf("deleting state changes in namespace %d for ledgers [%d,%d]: %w", base, r.FromLedger, r.ToLedger, err)
 	}
-	return deleted, nil
+	return tag.RowsAffected(), nil
 }

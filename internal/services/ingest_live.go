@@ -393,15 +393,12 @@ func (m *ingestService) stageCoordinatedWrites(
 			// ever sees ErrCASCursorMissing for a cursor that existed as of the last
 			// snapshot/re-probe, i.e. a genuine incident, not the operationally normal
 			// not-yet-initialized case.
-			var historySwapped, currentStateSwapped bool
-			if m.protocolCursors.historyExists[protocolID] {
-				var casErr error
-				historyCursor := utils.ProtocolHistoryCursorName(protocolID)
-				historySwapped, casErr = m.casProtocolCursor(ctx, dbTx, historyCursor, expected, next)
-				if casErr != nil {
-					return casErr
-				}
-			}
+			// History has no cursor to swap: live ingestion writes it for every ledger
+			// from the protocol's history boundary on, and the history data migration
+			// writes only below the boundary (see syncProtocolHistoryBoundaries).
+			historyBoundary := m.protocolCursors.historyBoundary[protocolID]
+			historySwapped := historyBoundary != 0 && ledgerSeq >= historyBoundary
+			var currentStateSwapped bool
 			if m.protocolCursors.currentStateExists[protocolID] {
 				var casErr error
 				currentStateCursor := utils.ProtocolCurrentStateCursorName(protocolID)
@@ -617,6 +614,9 @@ func (m *ingestService) startLiveIngestion(ctx context.Context) error {
 			if err := m.models.DataMigrations.InsertIfMissing(ctx, m.models.DB, migration.Name(), data.DataMigrationPending, latestIngestedLedger+1); err != nil {
 				return fmt.Errorf("recording data migration boundary: %w", err)
 			}
+		}
+		if err := m.syncProtocolHistoryBoundaries(ctx, latestIngestedLedger+1); err != nil {
+			return fmt.Errorf("reading protocol history boundaries: %w", err)
 		}
 
 		// Initialize metrics from DB state so Prometheus reflects backfill progress after restart
@@ -1064,15 +1064,11 @@ func (m *ingestService) recordBatchPersisted(ctx context.Context, batch []proces
 		// Publish the just-ingested ledger for the lag updater goroutine.
 		latestIngested.Store(pl.seq)
 
-		// Periodically sync oldest ledger metric from DB (picks up changes from backfill jobs),
-		// and re-probe protocol cursors that were missing at the last snapshot/re-probe (picks
-		// up a protocol-setup/migrate run that has initialized one since — see
-		// reprobeProtocolCursors).
+		// Periodically sync oldest ledger metric from DB (picks up changes from backfill jobs).
 		if pl.seq%oldestLedgerSyncInterval == 0 {
 			if oldest, syncErr := m.models.IngestStore.Get(ctx, data.OldestLedgerCursorName); syncErr == nil {
 				m.appMetrics.Ingestion.OldestLedger.Set(float64(oldest))
 			}
-			m.reprobeProtocolCursors(ctx)
 		}
 
 		log.Ctx(ctx).Infof("Ingested ledger %d in %.4fs", pl.seq, ledgerDuration.Seconds())
@@ -1082,6 +1078,18 @@ func (m *ingestService) recordBatchPersisted(ctx context.Context, batch []proces
 		case <-ctx.Done():
 			return fmt.Errorf("pipeline cancelled: %w", ctx.Err())
 		}
+	}
+
+	// A protocol that a data-migrate run has just turned on is picked up after the batch
+	// that was just persisted, so the run waits for one batch, not for a fixed number of
+	// ledgers. Both lookups are only made for a protocol that is not turned on yet.
+	m.reprobeProtocolCursors(ctx)
+	// The whole batch is persisted, so a history boundary is the first ledger after it.
+	if err := m.syncProtocolHistoryBoundaries(ctx, batch[len(batch)-1].seq+1); err != nil {
+		if errors.Is(err, errHistoryBoundaryUnknown) {
+			return err
+		}
+		log.Ctx(ctx).Warnf("checking for requested protocol history: %v", err)
 	}
 	return nil
 }
@@ -1095,8 +1103,59 @@ func (m *ingestService) recordBatchPersisted(ctx context.Context, batch []proces
 // (persistProcessedLedgers) — including retried persistLedgerData attempts,
 // which run synchronously on it — so it needs no locking.
 type protocolCursorSnapshot struct {
-	historyExists      map[string]bool
+	// historyBoundary is, per protocol, the first ledger whose history rows live
+	// ingestion writes. Zero means the protocol's history is not turned on.
+	historyBoundary    map[string]uint32
 	currentStateExists map[string]bool
+}
+
+// errHistoryBoundaryUnknown means a boundary write failed twice, so whether live ingestion
+// must write the protocol's history from the next ledger is unknown. Writing another
+// batch could skip that history for good; a restart reads the row again before it writes
+// anything.
+var errHistoryBoundaryUnknown = errors.New("the protocol history boundary is unknown")
+
+// setHistoryBoundary gives a requested history migration its boundary ledger.
+var setHistoryBoundary = func(ctx context.Context, models *data.Models, name string, boundary uint32) error {
+	return models.DataMigrations.SetBoundary(ctx, models.DB, name, boundary) //nolint:wrapcheck // SetBoundary names the migration
+}
+
+// syncProtocolHistoryBoundaries learns, for each protocol whose history boundary is not
+// known yet, whether its history data migration has been asked for, and gives a
+// requested one its boundary: nextLedger, the next ledger live ingestion persists. From
+// that ledger on stageCoordinatedWrites writes the protocol's history rows.
+//
+// A boundary write can commit even though it returns an error, so a failed write is
+// made a second time. When that fails too, it returns an error that wraps
+// errHistoryBoundaryUnknown.
+func (m *ingestService) syncProtocolHistoryBoundaries(ctx context.Context, nextLedger uint32) error {
+	for protocolID := range m.protocolProcessors {
+		if m.protocolCursors.historyBoundary[protocolID] != 0 {
+			continue
+		}
+		name := ProtocolHistoryMigrationName(protocolID)
+		row, err := m.models.DataMigrations.Get(ctx, name)
+		if err != nil {
+			return fmt.Errorf("reading data migration %s: %w", name, err)
+		}
+		if row == nil {
+			continue
+		}
+		if row.BoundaryLedger == 0 {
+			if setErr := setHistoryBoundary(ctx, m.models, name, nextLedger); setErr != nil {
+				// The failed write can still commit, also after this point. The second
+				// write of the same ledger waits for the first one's row lock, so once it
+				// succeeds the row holds nextLedger whichever of the two wrote it.
+				if retryErr := setHistoryBoundary(ctx, m.models, name, nextLedger); retryErr != nil {
+					return fmt.Errorf("%w: setting the boundary of %s: %w; setting it again: %w", errHistoryBoundaryUnknown, name, setErr, retryErr)
+				}
+			}
+			row.BoundaryLedger = nextLedger
+		}
+		m.protocolCursors.historyBoundary[protocolID] = row.BoundaryLedger
+		log.Ctx(ctx).Infof("protocol %s history is written by live ingestion from ledger %d", protocolID, row.BoundaryLedger)
+	}
+	return nil
 }
 
 // snapshotProtocolCursors populates m.protocolCursors from the DB, once, so
@@ -1104,28 +1163,23 @@ type protocolCursorSnapshot struct {
 // cursors are operationally not-yet-initialized (skip the CAS silently)
 // versus expected-present (a CAS reporting the row missing is a genuine
 // incident). Called once by startLiveIngestion right after the advisory lock
-// is confirmed held; ingestLiveLedgers re-probes the still-missing subset on
-// the oldestLedgerSyncInterval cadence via reprobeProtocolCursors.
+// is confirmed held; recordBatchPersisted re-probes the still-missing subset
+// after every persisted batch via reprobeProtocolCursors.
 func (m *ingestService) snapshotProtocolCursors(ctx context.Context) error {
 	if len(m.protocolProcessors) == 0 {
 		return nil
 	}
 	keys := make([]string, 0, len(m.protocolProcessors)*2)
 	for protocolID := range m.protocolProcessors {
-		keys = append(keys, utils.ProtocolHistoryCursorName(protocolID), utils.ProtocolCurrentStateCursorName(protocolID))
+		keys = append(keys, utils.ProtocolCurrentStateCursorName(protocolID))
 	}
 	existing, err := m.models.IngestStore.GetMany(ctx, keys)
 	if err != nil {
 		return fmt.Errorf("getting protocol cursor rows: %w", err)
 	}
 	for protocolID := range m.protocolProcessors {
-		_, hExists := existing[utils.ProtocolHistoryCursorName(protocolID)]
 		_, csExists := existing[utils.ProtocolCurrentStateCursorName(protocolID)]
-		m.protocolCursors.historyExists[protocolID] = hExists
 		m.protocolCursors.currentStateExists[protocolID] = csExists
-		if !hExists {
-			log.Ctx(ctx).Infof("protocol %s history production disabled; cursor not initialized", protocolID)
-		}
 		if !csExists {
 			log.Ctx(ctx).Infof("protocol %s current-state production disabled; cursor not initialized", protocolID)
 		}
@@ -1138,15 +1192,12 @@ func (m *ingestService) snapshotProtocolCursors(ctx context.Context) error {
 // existing when a protocol-setup/migrate run has initialized the row since (so production
 // starts without a restart). Cursors already known to exist are never re-checked here — a row
 // vanishing after having existed is the genuine incident casProtocolCursor's error path
-// handles. Runs outside any transaction, on the oldestLedgerSyncInterval cadence; a DB error is
+// handles. Runs outside any transaction, after every persisted batch; a DB error is
 // logged and skipped (best-effort, like the oldest-ledger metric sync it runs alongside), not
 // fatal — the next cadence tick tries again.
 func (m *ingestService) reprobeProtocolCursors(ctx context.Context) {
 	var keys []string
 	for protocolID := range m.protocolProcessors {
-		if !m.protocolCursors.historyExists[protocolID] {
-			keys = append(keys, utils.ProtocolHistoryCursorName(protocolID))
-		}
 		if !m.protocolCursors.currentStateExists[protocolID] {
 			keys = append(keys, utils.ProtocolCurrentStateCursorName(protocolID))
 		}
@@ -1160,12 +1211,6 @@ func (m *ingestService) reprobeProtocolCursors(ctx context.Context) {
 		return
 	}
 	for protocolID := range m.protocolProcessors {
-		if !m.protocolCursors.historyExists[protocolID] {
-			if _, ok := existing[utils.ProtocolHistoryCursorName(protocolID)]; ok {
-				m.protocolCursors.historyExists[protocolID] = true
-				log.Ctx(ctx).Infof("protocol %s history cursor initialized; production enabled", protocolID)
-			}
-		}
 		if !m.protocolCursors.currentStateExists[protocolID] {
 			if _, ok := existing[utils.ProtocolCurrentStateCursorName(protocolID)]; ok {
 				m.protocolCursors.currentStateExists[protocolID] = true

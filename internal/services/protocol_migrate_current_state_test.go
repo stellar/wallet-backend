@@ -40,7 +40,7 @@ func TestCurrentStateMigrationRefusesWhileLockHeld(t *testing.T) {
 	conn, err := dbPool.Acquire(ctx)
 	require.NoError(t, err)
 	defer conn.Release()
-	lockID := migrateAdvisoryLockID(lockScopeCurrentState, "testproto")
+	lockID := migrateAdvisoryLockID("testproto")
 	acquired, err := db.AcquireAdvisoryLock(ctx, conn, lockID)
 	require.NoError(t, err)
 	require.True(t, acquired)
