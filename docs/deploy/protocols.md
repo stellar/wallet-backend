@@ -1,170 +1,139 @@
 # Protocols
 
-Step 3 of [deploying wallet-backend](README.md), and the page to return to when a release adds a protocol. After it the protocol's contracts are classified and its history and current state are filled for the ledgers already in the database. Live ingestion then keeps them current.
+Step 3 of the [deployment of wallet-backend](README.md). Also use this page when a release adds a protocol. It tells you how to turn on a protocol and how to write the data of a protocol again. The words and the commands are the same as in [data migrations](data-migrations.md).
 
 ## Contents
 
-- [When you need one](#when-you-need-one)
-- [Order of operations](#order-of-operations)
-- [protocol-setup](#protocol-setup)
-- [protocol-migrate history](#protocol-migrate-history)
-- [protocol-migrate current-state](#protocol-migrate-current-state)
-- [Monitoring](#monitoring)
-- [Resuming and failures](#resuming-and-failures)
+- [What a protocol is](#what-a-protocol-is)
+- [Turn on a protocol](#turn-on-a-protocol)
+- [Write the data of a protocol again](#write-the-data-of-a-protocol-again)
+- [How a run finds the contracts of a protocol](#how-a-run-finds-the-contracts-of-a-protocol)
 - [Where in the code](#where-in-the-code)
 
-Config names use the environment-variable form. The flags `--protocol-id`, `--window-size`, `--metrics-port`, `--rebuild`, and the `--start-ledger` of `protocol-migrate current-state` have no environment variable. Pass them on the command line.
+## What a protocol is
 
-## When you need one
+A protocol is a family of Soroban contracts that have the same interface. wallet-backend finds the family from the WASM that each contract runs. It writes the activity of these contracts as two types of rows:
 
-Live ingestion produces a protocol's data only from the moment that protocol's migration cursors exist. Ledgers ingested before then hold no rows for it. A protocol migration fills them.
+| Type | Where | Example |
+| --- | --- | --- |
+| History | `state_changes` | A SEP-41 transfer as a debit and a credit |
+| Current state | The tables of the protocol | `sep41_balances`, `blend_positions` |
 
-| You have | You run |
+This release knows two protocols:
+
+| Protocol ID | Names of its migrations | Contracts | Current-state tables |
+| --- | --- | --- | --- |
+| `SEP41` | `sep41-history`, `sep41-current-state` | Soroban tokens that use the SEP-41 interface and are not Stellar Asset Contracts | `sep41_balances`, `sep41_allowances` |
+| `BLEND` | `blend-history`, `blend-current-state` | Blend v2 lending pools and the Blend v2 backstop | `blend_pools`, `blend_reserves`, `blend_positions`, `blend_backstop_pools`, `blend_backstop_positions`, `blend_emissions`, `blend_reserve_emissions`, `blend_pool_claimed`, `blend_backstop_claimed`, `blend_auctions`, `blend_oracle_prices` |
+
+Live ingestion writes nothing for a protocol until you turn it on. Each type of row has its own protocol migration. For a comparison of the two, see [The migrations side by side](data-migrations.md#the-migrations-side-by-side).
+
+## Turn on a protocol
+
+A protocol has two migrations. Run the two. You can run them at the same time as two processes.
+
+| You have | Start at |
 | --- | --- |
-| A fresh install | `protocol-setup`, then both migrations, so live ingestion starts producing the protocol. [Install](install.md) and [Ingest](ingest.md) already did steps 1 and 2 of [Order of operations](#order-of-operations); start at step 3 |
-| A release that adds a protocol to a populated database | Every step in [Order of operations](#order-of-operations) |
-| Wrong data for a protocol that already migrated | The matching migration with `--rebuild` |
+| A new installation. [Install](install.md) and [Ingest](ingest.md) did steps 1 and 2 | Step 3 |
+| A database with data, and a release that adds a protocol | Step 1 |
 
-The only registered protocol is `SEP41`.
+The commands use SEP-41. For Blend, use `blend` in place of `sep41`.
 
-## Order of operations
-
-1. Apply migrations with the release binary. `migrate up` also inserts the protocol's row into `protocols`.
+1. Apply the schema migrations with the release binary. `migrate up` also adds the row of the protocol to `protocols`.
 
    ```bash
    DATABASE_URL=<DATABASE_URL> wallet-backend migrate up
    ```
 
-   Verify: `SELECT id, classification_status FROM protocols;` lists the protocol as `not_started`.
+   Make sure that `SELECT id, classification_status FROM protocols;` shows the protocol.
 
-2. Restart live ingestion on the release binary. It then classifies contracts deployed from this point on. Leave it running: a migration finishes only by handing off to live ingestion.
+2. Start the live ingester on the release binary. Keep it in operation. The two migrations cannot finish without it.
 
-   Verify: the log shows `protocol <ID> history production disabled; cursor not initialized` and the same line for current-state.
+3. Set `RPC_URL`. The first run for a protocol finds the contracts of the protocol, and it reads their bytecode from RPC. The run reads the ledgers from the datastore, not from RPC.
 
-3. Classify the contracts already on chain.
-
-   ```bash
-   DATABASE_URL=<DATABASE_URL> RPC_URL=<RPC_URL> NETWORK_PASSPHRASE=<NETWORK_PASSPHRASE> \
-     wallet-backend protocol-setup --protocol-id SEP41
-   ```
-
-   Verify: `classification_status` is `success`.
-
-4. Run one or both migrations. They take separate locks, so they can run at the same time.
+4. Run the protocol history.
 
    ```bash
-   wallet-backend protocol-migrate current-state --protocol-id SEP41 --start-ledger <LEDGER>
-   wallet-backend protocol-migrate history --protocol-id SEP41
+   DATABASE_URL=<DATABASE_URL> NETWORK_PASSPHRASE=<NETWORK_PASSPHRASE> RPC_URL=<RPC_URL> \
+     LEDGER_BACKEND_TYPE=datastore DATASTORE_BUCKET_PATH=<DATASTORE_BUCKET_PATH> \
+     wallet-backend data-migrate run sep41-history
    ```
 
-   Verify: `history_migration_status` and `current_state_migration_status` reach `success`, and live ingestion logs `protocol <ID> history cursor initialized; production enabled`. Live ingestion re-checks for cursors every 100 ledgers, so it needs no restart.
+   > **CAUTION:** Do not use a start ledger that is after the first change of state. The balances and the positions will then be incorrect.
 
-## protocol-setup
+5. Find the first ledger in which a contract of the protocol changed state. Use that ledger or a ledger before it as the start ledger. The ledger source must have the start ledger. Usually this makes `LEDGER_BACKEND_TYPE=datastore` necessary.
 
-Classifies contract WASMs for the given protocols. It reads WASM hashes that `protocol_wasms` holds without a protocol, fetches their bytecode from the RPC with `getLedgerEntries`, and runs each protocol's validator over them. Matches are stamped with the protocol ID, and validator side writes, such as SEP-41 token metadata in `contract_tokens`, commit in the same transaction. Hashes the RPC cannot return, because their entries expired or were evicted, are skipped.
+6. In a second process, run the protocol current state. It can run while the history run continues.
 
-| Setting | Required | Notes |
-| --- | --- | --- |
-| `DATABASE_URL` | yes | |
-| `RPC_URL` | yes | Must serve the network named by `NETWORK_PASSPHRASE` |
-| `NETWORK_PASSPHRASE` | yes | |
-| `LOG_LEVEL` | no | Default `INFO` |
-| `--protocol-id` | yes | Repeat the flag, or comma-separate, for several protocols |
+   ```bash
+   DATABASE_URL=<DATABASE_URL> NETWORK_PASSPHRASE=<NETWORK_PASSPHRASE> RPC_URL=<RPC_URL> \
+     LEDGER_BACKEND_TYPE=datastore DATASTORE_BUCKET_PATH=<DATASTORE_BUCKET_PATH> \
+     wallet-backend data-migrate run sep41-current-state --start-ledger <LEDGER>
+   ```
 
-It sets `classification_status` to `in_progress`, then to `success` or `failed`. It ends with `Protocol setup completed successfully for protocols: [<ID>]`. Rerunning it is safe: it only looks at unclassified hashes.
+7. Make sure that the two processes stop with exit status 0. Run `data-migrate status`. Make sure that `sep41-history` and `sep41-current-state` show `done`.
 
-## protocol-migrate history
+To turn on two protocols, you can give the two history names in one command: `data-migrate run sep41-history blend-history`. You can give the two current-state names in a different command: `data-migrate run sep41-current-state blend-current-state --start-ledger <LEDGER>`. Each run then reads each ledger one time for all of its names.
 
-Writes the protocol's state-change rows into `state_changes` for every ledger from `oldest_ingest_ledger` up to the point where live ingestion takes over. Backfill writes no protocol rows. After a backfill lowers `oldest_ingest_ledger`, run history with `--rebuild` to cover the older ledgers. A plain run skips a protocol whose status is `success`.
+If a run stops, start the same command again. For the messages and what to do, see [If a run stops](data-migrations.md#if-a-run-stops).
 
-| Setting | Default | Notes |
-| --- | --- | --- |
-| `DATABASE_URL`, `NETWORK_PASSPHRASE`, `LOG_LEVEL` | | Same as `ingest` |
-| `LEDGER_BACKEND_TYPE` | `rpc` | Use `datastore` for ranges older than the RPC retention window |
-| `RPC_URL` | none | Required with `rpc`. With `datastore` it is optional, and without it the run skips contract metadata and the tip gauge |
-| `DATASTORE_*` | | Same as `ingest`. See [ledger source](configuration.md#ledger-source) |
-| `GET_LEDGERS_LIMIT` | `10` | RPC backend only |
-| `--protocol-id` | none | Required, repeatable |
-| `--window-size` | `100` | Ledgers per commit. `0` or `1` commits every ledger |
-| `--metrics-port` | `0` | Port for `/metrics`. `0` turns it off |
-| `--rebuild` | `false` | Destructive. See below |
+Subsequent step: [start the API](serve.md).
 
-`--rebuild` resets the history cursor to `oldest_ingest_ledger - 1` and the status to `not_started`. It then deletes the protocol's rows in `state_changes` for ledgers `oldest_ingest_ledger` through `latest_ingest_ledger`, in slices of 10,000 ledgers, and migrates again. Live ingestion writes no history for the protocol until the rebuild reaches it, so the API returns empty or partial history for that protocol meanwhile. A rebuild refuses to start while the status is `in_progress`. Find out why the last run died first.
+## Write the data of a protocol again
 
-The run takes an advisory lock per protocol for history. A second history run or rebuild for the same protocol exits with:
+Use `--redo` in these conditions:
 
-```text
-history lock for protocol "<ID>" is held: another migration or rebuild is running
-```
+- A release corrects how the service calculates the rows of a protocol.
+- The rows of a protocol are incorrect.
+- The first run did not find some contracts, because RPC did not give their bytecode or the validator failed on them.
 
-Its cursor is the `ingest_store` key `protocol_<ID>_history_cursor`.
+`--redo` is not available for release migrations. A correction to a release migration comes as a new release migration. For each effect of `--redo`, see [The effects of --redo](data-migrations.md#the-effects-of---redo).
 
-## protocol-migrate current-state
+1. Set `RPC_URL`. Each `--redo` finds the contracts of the protocol again, and it reads their bytecode from RPC.
 
-Builds the protocol's current-state tables from `--start-ledger` up to the point where live ingestion takes over. For SEP-41 these are `sep41_balances` and `sep41_allowances`.
+2. Run `data-migrate status`. If `sep41-history` is not `done`, run `data-migrate run sep41-history` until it is `done`. A `--redo` of a history that is not done continues from the cursor. It does not write the ledgers above the cursor again.
 
-Settings are the same as `protocol-migrate history`, plus:
+3. Run the protocol history again.
 
-| Flag | Default | Notes |
-| --- | --- | --- |
-| `--start-ledger` | none | Required, above 0. Used only when the cursor does not exist yet, and by `--rebuild` |
+   ```bash
+   wallet-backend data-migrate run sep41-history --redo
+   ```
 
-Current-state values are running totals. Pick a start ledger at or before the first ledger in which any of the protocol's contracts changed state. A later start gives wrong totals. The ledger source must serve that ledger, which usually means `LEDGER_BACKEND_TYPE=datastore`.
+   > **CAUTION:** Expect empty or incomplete current state for the protocol in the API until step 4 is complete. Live ingestion also waits, for all protocols, until the delete of the current state commits.
 
-`--rebuild` runs one transaction that truncates the current-state tables (`TRUNCATE sep41_balances, sep41_allowances` for SEP-41), resets the cursor to `--start-ledger - 1`, and sets the status to `not_started`. `contract_tokens` is kept. Live ingestion stalls for every protocol while that transaction holds the cursor row, so the transaction gives up after waiting 5 seconds for a table lock. Rerun it if that happens. The API returns empty or partial balances for the protocol until the rebuild reaches live ingestion.
+4. In a second process, run the protocol current state again.
 
-The lock and its error follow the history pattern with `current-state` in place of `history`. Its cursor is `protocol_<ID>_current_state_cursor`.
+   ```bash
+   wallet-backend data-migrate run sep41-current-state --redo --start-ledger <LEDGER>
+   ```
 
-## Monitoring
+5. Run `data-migrate status`. Make sure that the two migrations show `done`.
 
-Start the run with `--metrics-port <PORT>` and scrape `http://<HOST>:<PORT>/metrics`.
+The two commands use the same settings as in [Turn on a protocol](#turn-on-a-protocol). You can run only one of them if only one type of row is incorrect.
 
-| Metric | Labels | Meaning |
-| --- | --- | --- |
-| `wallet_migration_current_ledger` | | Last ledger the loop processed |
-| `wallet_migration_ledgers_total` | | Ledgers processed. `rate()` gives ledgers per second |
-| `wallet_migration_phase_duration_seconds` | `phase` | Time per phase: `fetch`, `extract`, `process`, `flush` |
-| `wallet_migration_target_tip` | | RPC chain tip. `0` without `RPC_URL` |
-| `wallet_migration_cursor` | `protocol_id` | Committed cursor |
-| `wallet_migration_start_ledger` | `protocol_id` | Cursor when the run began. `cursor - start_ledger` is ledgers migrated |
-| `wallet_migration_handoffs_total` | `protocol_id` | Handoffs to live ingestion |
-| `wallet_migration_status` | `protocol_id` | `0` in progress, `1` success, `2` failed |
+A `--redo` of a history that is `done` reads and writes all ledgers in the database again. It is the same quantity of work as the first history run. The search for contracts always comes with a `--redo`. Thus, to get the contracts that the first run did not find, you must do a full `--redo`.
 
-Without metrics, follow the log. Every 1,000 ledgers it prints:
+## How a run finds the contracts of a protocol
 
-```text
-Progress: processed ledger <LEDGER> | <N> ledgers in <DURATION> (<RATE> l/s) | gate-wait=<P>% fetch-wait=<P>% extract=<P>% process=<P>% flush=<P>%
-```
+The search for contracts decides which WASM hashes are part of a protocol. Live ingestion examines the contracts that are deployed or upgraded in each ledger that it writes. The first `data-migrate run` for a protocol examines the contracts that were on the chain before that.
 
-Near the tip the run waits for live ingestion and logs `migration gated on live ingestion's classification frontier`. The run ends with `Protocol <ID>: CAS failed at window [<A>,<B>], handoff to live ingestion detected`, then `<history|current state> migration completed successfully for protocols: [<ID>]`.
-
-## Resuming and failures
-
-| Situation | What to do |
+| Subject | Behavior |
 | --- | --- |
-| The run exits with an error or is killed | Fix the cause and run the same command again. It resumes from its cursor, which advances one window at a time |
-| Status is `failed` | Rerun. A failed run resumes the same way |
-| The run sits at `migration gated on live ingestion's classification frontier` | Start or fix live ingestion. The migration cannot finish without it |
-| The run says `migration already completed, skipping` | The status is `success`. Use `--rebuild` to redo it |
-| `protocol "<ID>" classification not complete` | Run `protocol-setup` first |
-| `ingestion has not started yet (oldest_ingest_ledger is 0)` | Start live ingestion first. History needs ingested ledgers |
-| The lock-held error | Another run for the same protocol and scope is active. Wait for it or stop it |
-
-Next: [start the API](serve.md).
+| When it occurs | Before the migration starts, if the search for the protocol did not succeed before. With `--redo`, each time |
+| What it reads | The WASM hashes in `protocol_wasms` that are not part of a protocol. It gets their bytecode from `RPC_URL` with `getLedgerEntries`, and runs the validator of the protocol on them |
+| Bytecode that RPC cannot give | The run skips it. This occurs when the entry expired or was evicted |
+| `RPC_URL` | Necessary, also with the `datastore` backend |
+| Log lines | `classifying the contracts of <ID>`, and then `Protocol setup completed successfully for protocols: [<ID>]` |
+| After it succeeds | `classification_status` is `success`. A subsequent run without `--redo` does not do the search again |
 
 ## Where in the code
 
 | Path | Role |
 | --- | --- |
-| `cmd/protocol_setup.go` | `protocol-setup` options |
-| `cmd/protocol_migrate.go` | `protocol-migrate` options and the `/metrics` server |
-| `internal/services/protocol_setup.go` | WASM classification |
-| `internal/services/protocol_migrate.go` | Shared migration loop, gating, handoff |
-| `internal/services/protocol_migrate_history.go` | History start ledger and persistence |
-| `internal/services/protocol_migrate_current_state.go` | Current-state start ledger and persistence |
-| `internal/services/protocol_migrate_history_rebuild.go` | History wipe |
-| `internal/services/protocol_migrate_current_state_rebuild.go` | Current-state wipe |
-| `internal/services/protocol_migrate_lock.go` | Per-protocol advisory locks |
-| `internal/services/ingest_live.go` | Live cursor checks and re-probe |
-| `internal/metrics/migration.go` | Migration metrics |
-| `internal/db/migrations/protocols/001_sep41.sql` | SEP-41 registration |
+| `cmd/data_migrate_protocols.go` | Protocol names, the search for contracts on the first run, current-state runs |
+| `internal/services/protocol_setup.go` | The search for contracts that were on the chain before |
+| `internal/services/protocol_history.go` | `<protocol>-history` |
+| `internal/services/protocol_migrate.go` | `<protocol>-current-state`: the run, the wait for live ingestion, the handoff |
+| `internal/services/ingest_live.go` | Live search for contracts, the history boundary ledger, current-state cursor checks |
+| `internal/services/sep41/`, `internal/services/blend/` | The two protocols |
+| `internal/db/migrations/protocols/` | Registration of protocols |

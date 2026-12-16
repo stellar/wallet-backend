@@ -133,16 +133,15 @@ For someone with Docker who wants to see wallet-backend work on testnet. After t
 
    Verify: the three query names appear. Every type and field is listed in the [GraphQL schema reference](api/schema.md).
 
-7. **Optional: turn on SEP-41 history.** Live ingestion writes SEP-41 rows only once the protocol is set up. `protocol-setup` fetches and checks every unclassified contract WASM on testnet through the RPC, so it runs for a long time: in a test on 2026-10-13 it was still running after 10 minutes. Then `protocol-migrate history` fills SEP-41 history for the ledgers ingested so far. Both commands reuse the `migrate` service's settings.
+7. **Optional: turn on SEP-41 history.** Live ingestion writes SEP-41 rows only once the protocol is turned on. `data-migrate run sep41-history` turns it on. Its first run fetches and checks every unclassified contract WASM on testnet through the RPC, so it runs for a long time: in a test on 2026-10-13 that check was still running after 10 minutes. Then the run waits for the live ingester to pick the ledger it writes SEP-41 history from, and fills SEP-41 history for the ledgers ingested before it. The command reuses the `migrate` service's settings.
 
    ```bash
-   docker compose run --rm migrate protocol-setup --protocol-id SEP41
-   docker compose run --rm migrate protocol-migrate history --protocol-id SEP41
+   docker compose run --rm migrate data-migrate run sep41-history
    ```
 
-   Verify: the first command ends with `Protocol setup completed successfully for protocols: [SEP41]`. Within about 100 ledgers of the second finishing, `docker compose logs ingest` shows `protocol SEP41 history cursor initialized; production enabled`.
+   Verify: the run logs `Protocol setup completed successfully for protocols: [SEP41]`, and `docker compose logs ingest` shows `protocol SEP41 history is written by live ingestion from ledger <LEDGER>`. The run ends with `data migration sep41-history: done down to ledger <LEDGER>`.
 
-   SEP-41 balances need `protocol-migrate current-state` run from the first ledger with SEP-41 activity on the network. The RPC backend can serve that run only when the ledger is inside RPC retention, and on testnet it is far older than the quickstart RPC's 2,000 ledgers, so the run needs a data lake that holds it. See [Protocols](deploy/protocols.md).
+   SEP-41 balances need `data-migrate run sep41-current-state` run from the first ledger with SEP-41 activity on the network. The RPC backend can serve that run only when the ledger is inside RPC retention, and on testnet it is far older than the quickstart RPC's 2,000 ledgers, so the run needs a data lake that holds it. See [Protocols](deploy/protocols.md).
 
 8. **Stop and clean up.**
 

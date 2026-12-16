@@ -9,6 +9,7 @@ For an operator moving a running deployment to a later wallet-backend release. A
 - [Filling `transaction_hashes` for history ingested before it existed](#filling-transaction_hashes-for-history-ingested-before-it-existed)
 - [Version skew](#version-skew)
 - [Release notes](#release-notes)
+  - [Protocol migrations run through data-migrate](#protocol-migrations-run-through-data-migrate)
   - [Operations of failed transactions](#operations-of-failed-transactions)
   - [Transaction memos](#transaction-memos)
 - [Rolling back](#rolling-back)
@@ -58,7 +59,7 @@ Releases follow semantic versioning from v1.0.0.
 
    `version` prints `wallet-backend <VERSION> (commit <SHA>, <GO_VERSION>)`. A promoted image reports the release candidate it was built as, for example `v1.2.0-rc.2`. Every service also logs `wallet-backend <VERSION> (commit <SHA>)` at startup. Both `/health` calls return `"status":"ok"` once ingest is within 50 ledgers of the RPC.
 
-If the release adds a protocol, run its protocol migrations after step 5. See [protocols](protocols.md). If the release ships a data migration, run it after step 5. See [data migrations](data-migrations.md).
+If the release adds a protocol, run its protocol migrations after step 5. See [Turn on a protocol](protocols.md#turn-on-a-protocol). If the release has a release migration, run it after step 5. See [Complete an upgrade](data-migrations.md#complete-an-upgrade).
 
 ## Filling `transaction_hashes` for history ingested before it existed
 
@@ -142,11 +143,64 @@ DROP PROCEDURE populate_transaction_hashes(BIGINT);
 
 Changes that affect the upgrade itself, newest first.
 
+### Protocol migrations run through data-migrate
+
+This release removes the `protocol-setup` and `protocol-migrate` commands. The history and the current state of a protocol are protocol migrations. You run them with `data-migrate run`. The first run for a protocol finds the contracts of the protocol. Change each script and each process definition that uses the removed commands:
+
+| Old command | New command |
+| --- | --- |
+| `protocol-setup --protocol-id <ID>` | None. The first `data-migrate run` for the protocol finds its contracts, with `RPC_URL` set |
+| `protocol-migrate history --protocol-id <ID>` | `data-migrate run <protocol>-history`, for example `sep41-history` |
+| `protocol-migrate current-state --protocol-id <ID> --start-ledger <LEDGER>` | `data-migrate run <protocol>-current-state --start-ledger <LEDGER>` |
+| `--protocol-id SEP41,BLEND` | One name for each protocol: `data-migrate run sep41-history blend-history` |
+| `--rebuild` | `--redo`. See [The effects of --redo](data-migrations.md#the-effects-of---redo) |
+| SQL on the `protocols` table for the status | `data-migrate status` |
+| `wallet_migration_*` metrics | `wallet_data_migration_current_state_*`, with the same suffixes and labels. A history run reports `wallet_data_migration_cursor` and `wallet_data_migration_errors_total` with `name="<protocol>-history"` |
+| `ingest_store` key `protocol_<ID>_history_cursor` | Not read. The progress of a history run is its row in `data_migrations` |
+
+Do these steps for this release, together with the [procedure](#procedure):
+
+1. Stop each `protocol-setup` process and each `protocol-migrate` process. Do this before step 3 of the procedure.
+
+2. Upgrade the service and start the live ingester on the release image. These are steps 3 to 5 of the procedure.
+
+3. Run `data-migrate status`.
+
+   ```bash
+   DATABASE_URL=<DATABASE_URL> wallet-backend data-migrate status
+   ```
+
+4. Run the release migrations that show `pending`. Give all their names in one command. The run skips a name that is already `done`.
+
+   ```bash
+   DATABASE_URL=<DATABASE_URL> NETWORK_PASSPHRASE=<NETWORK_PASSPHRASE> \
+     LEDGER_BACKEND_TYPE=datastore DATASTORE_BUCKET_PATH=<DATASTORE_BUCKET_PATH> \
+     wallet-backend data-migrate run 2026-11-10-transactions-memo 2026-12-01-operations-successful
+   ```
+
+5. For each protocol that was on, run its protocol history. Set `RPC_URL`, because the first run finds the contracts of the protocol.
+
+   ```bash
+   DATABASE_URL=<DATABASE_URL> NETWORK_PASSPHRASE=<NETWORK_PASSPHRASE> RPC_URL=<RPC_URL> \
+     LEDGER_BACKEND_TYPE=datastore DATASTORE_BUCKET_PATH=<DATASTORE_BUCKET_PATH> \
+     wallet-backend data-migrate run sep41-history blend-history
+   ```
+
+   This step is necessary also if the old history command was complete. This release does not read the old history status. The live ingester does not write the history of a protocol until this run starts. The run writes the history again for each ledger below its boundary ledger.
+
+6. Run `data-migrate status`. Make sure that each release migration and each protocol history that you ran shows `done`.
+
+You can give the release migrations and the protocol histories in one command. The run then reads each ledger one time for all of them.
+
+The current state of a protocol keeps its status and its cursor. No step is necessary for it. `data-migrate status` shows it as `<protocol>-current-state`.
+
+A run of release migrations or protocol history and a backfill use one lock. Thus they do not run at the same time. Two backfill processes also do not run at the same time. A backfill writes the history rows of each protocol whose history is on. See [What occurs during a run](data-migrations.md#what-occurs-during-a-run).
+
 ### Operations of failed transactions
 
-The release stores `successful = false` on every operation of a failed transaction, and ships the `2026-12-01-operations-successful` [data migration](data-migrations.md) for history. Core gives an operation of a failed transaction `op_success` when the operation itself did not fail, but rolls back its effects with the rest of the transaction. Earlier releases stored such an operation with `successful = true`.
+The release stores `successful = false` on every operation of a failed transaction, and has the `2026-12-01-operations-successful` [release migration](data-migrations.md#release-migrations-in-this-release) for history. Core gives an operation of a failed transaction `op_success` when the operation itself did not fail, but rolls back its effects with the rest of the transaction. Earlier releases stored such an operation with `successful = true`.
 
-Until the data migration reaches it, an operation of a failed transaction ingested by an earlier release reports `Operation.successful` as `true`. Follow the normal [procedure](#procedure), then run the data migration. When `2026-11-10-transactions-memo` is not `done` yet, pass both names to one run, so each ledger is read once:
+Until the release migration gets to it, an operation of a failed transaction ingested by an earlier release reports `Operation.successful` as `true`. Follow the normal [procedure](#procedure), then run the release migration. When `2026-11-10-transactions-memo` is not `done` yet, pass both names to one run, so each ledger is read once:
 
 ```bash
 wallet-backend data-migrate run 2026-11-10-transactions-memo 2026-12-01-operations-successful
@@ -154,21 +208,23 @@ wallet-backend data-migrate run 2026-11-10-transactions-memo 2026-12-01-operatio
 
 ### Transaction memos
 
-The release adds `Transaction.memoType` and `Transaction.memo` to the API and ships the `2026-11-10-transactions-memo` [data migration](data-migrations.md). Follow the normal [procedure](#procedure), then run the data migration.
+The release adds `Transaction.memoType` and `Transaction.memo` to the API and has the `2026-11-10-transactions-memo` [release migration](data-migrations.md#release-migrations-in-this-release). Follow the normal [procedure](#procedure), then run the release migration.
 
 | Stage | What happens |
 | --- | --- |
 | `migrate up` | Adds nullable `memo_type` and `memo` columns to `transactions` and creates the `data_migrations` table. The column change is metadata-only, so it is fast on any history size |
 | First `ingest` start | Live ingestion writes memos from its resume ledger onward. The ingester records `2026-11-10-transactions-memo` as `pending`, with that ledger as its boundary |
-| `data-migrate run 2026-11-10-transactions-memo` | Rewrites older rows newest-first, down to `oldest_ingest_ledger`. Run it as a one-off process after the ingester has started. See [data migrations](data-migrations.md#order-of-operations) |
+| `data-migrate run 2026-11-10-transactions-memo` | Rewrites older rows newest-first, down to `oldest_ingest_ledger`. Run it as a one-off process after the ingester has started. See [Complete an upgrade](data-migrations.md#complete-an-upgrade) |
 
-Until the data migration reaches a transaction, its `memoType` and `memo` are `null`, and a memo filter does not match it. After it, `memoType` is `NONE` for a transaction without a memo.
+Until the release migration gets to a transaction, its `memoType` and `memo` are `null`, and a memo filter does not match it. After it, `memoType` is `NONE` for a transaction without a memo.
 
-If your retained history is older than the RPC retention window, run the data migration with `LEDGER_BACKEND_TYPE=datastore` and `DATASTORE_BUCKET_PATH` set. Otherwise it refuses to start.
+If your retained history is older than the RPC retention window, run the release migration with `LEDGER_BACKEND_TYPE=datastore` and `DATASTORE_BUCKET_PATH` set. Otherwise it refuses to start.
 
 ## Rolling back
 
 Rolling back after `migrate up` is not supported. To return to an earlier release, restore the database from a backup taken before the upgrade and run the earlier image against it.
+
+Once the upgraded live ingester has started, do not run an earlier release's ingester against the database. A release migration or a protocol history covers only the ledgers below its boundary ledger. The ledgers that an earlier ingester writes after the boundary ledger keep the earlier values.
 
 Lower the risk by running a new release against a copy of your data, or in a non-production environment, before it reaches production.
 

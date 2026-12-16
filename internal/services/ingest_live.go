@@ -558,7 +558,7 @@ func (m *ingestService) startLiveIngestion(ctx context.Context) error {
 		conn.Release()
 	}()
 
-	// Snapshot which protocols' history/current-state cursors already exist, once, right
+	// Snapshot which protocols' current-state cursors already exist, once, right
 	// after the lock is confirmed held. See casProtocolCursor and snapshotProtocolCursors.
 	if err := m.snapshotProtocolCursors(ctx); err != nil {
 		return fmt.Errorf("snapshotting protocol cursors: %w", err)
@@ -1094,9 +1094,9 @@ func (m *ingestService) recordBatchPersisted(ctx context.Context, batch []proces
 	return nil
 }
 
-// protocolCursorSnapshot records, per protocol, whether its history and
-// current-state ingest_store cursor rows exist. It only ever promotes an
-// entry from missing to existing (see reprobeProtocolCursors) — a row
+// protocolCursorSnapshot records, per protocol, its history boundary and
+// whether its current-state ingest_store cursor row exists. It only ever
+// promotes a cursor entry from missing to existing (see reprobeProtocolCursors) — a row
 // vanishing after having existed is the genuine incident casProtocolCursor's
 // error path handles, not something this snapshot demotes on its own. It is
 // read and mutated only from the pipeline's persist stage goroutine
@@ -1159,7 +1159,7 @@ func (m *ingestService) syncProtocolHistoryBoundaries(ctx context.Context, nextL
 }
 
 // snapshotProtocolCursors populates m.protocolCursors from the DB, once, so
-// casProtocolCursor's callers know which protocols' history/current-state
+// casProtocolCursor's callers know which protocols' current-state
 // cursors are operationally not-yet-initialized (skip the CAS silently)
 // versus expected-present (a CAS reporting the row missing is a genuine
 // incident). Called once by startLiveIngestion right after the advisory lock
@@ -1187,7 +1187,7 @@ func (m *ingestService) snapshotProtocolCursors(ctx context.Context) error {
 	return nil
 }
 
-// reprobeProtocolCursors re-checks the ingest_store rows for protocols whose history or
+// reprobeProtocolCursors re-checks the ingest_store rows for protocols whose
 // current-state cursor was missing at the last snapshot/re-probe, promoting missing ->
 // existing when a data-migrate run has initialized the row since (so production
 // starts without a restart). Cursors already known to exist are never re-checked here — a row

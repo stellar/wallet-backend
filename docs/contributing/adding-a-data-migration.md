@@ -21,8 +21,8 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 | --- | --- |
 | A new or corrected column on `transactions`, `operations`, `state_changes`, or the participant tables | A data migration |
 | Added or removed rows in those tables | A data migration that follows [Changing the set of rows](#changing-the-set-of-rows) |
-| A protocol's current state, which is a running total over earlier ledgers | `protocol-migrate current-state --rebuild`. See [protocols](../deploy/protocols.md) |
-| A protocol's state changes | `protocol-migrate history --rebuild` |
+| A protocol's current state, which is a running total over earlier ledgers | `data-migrate run <protocol>-current-state --redo --start-ledger <LEDGER>`. See [data migrations](../deploy/data-migrations.md#the-effects-of---redo) |
+| A protocol's state changes | `data-migrate run <protocol>-history --redo`. Every protocol has this migration already |
 
 ## Steps
 
@@ -147,7 +147,7 @@ A data migration rewrites each ledger from that ledger's data alone. Use it only
 
 6. **Document it for operators.**
 
-   Add a row to the table of known migrations in [Data migrations](../deploy/data-migrations.md#what-a-data-migration-is), and a release note in [upgrading](../deploy/upgrading.md#release-notes) that names the migration and the step to run it.
+   Add a row to the table of release migrations in [Data migrations](../deploy/data-migrations.md#release-migrations-in-this-release), and a release note in [upgrading](../deploy/upgrading.md#release-notes) that names the migration and the step to run it.
 
    Verify: `make docs-check` passes.
 
@@ -176,7 +176,7 @@ An `UPDATE` by key fits a fix that changes values on rows that exist. A fix that
 
 In `Apply`, replace the ledger's whole set of rows for the affected emitter: delete them, then insert the new set, both in `dbTx`. An emitter is one `state_change_id` namespace, as defined in `internal/indexer/types/types.go`: the indexer's processors each have a sub-namespace, and each protocol has its own.
 
-Model the delete on `DeleteNamespaceLedgerRange` in `internal/data/statechanges.go`. It bounds `to_id` by the ledger range and `state_change_id` by the namespace, so it prunes compressed batches without decompressing them. It opens its own transaction, so `Apply` cannot call it as it is. No shared helper for this exists yet; add one to the model that takes the caller's transaction.
+For an example, see `protocolHistory.Apply` in `internal/services/protocol_history.go`. It calls `StateChangeModel.DeleteProtocolRows` in `internal/data/statechanges.go`, then inserts the new rows, both in the runner's transaction.
 
 ## Checklist
 
@@ -193,7 +193,7 @@ Files touched for `2026-11-10-transactions-memo`:
 | `internal/datamigrations/migration.go` | Registers it in `All` |
 | `internal/datamigrations/runner_test.go` | Runner tests on `2026-11-10-transactions-memo` |
 | `internal/integrationtests/memo_migration_test.go` | End-to-end migration test |
-| `docs/deploy/data-migrations.md` | Known migrations table |
+| `docs/deploy/data-migrations.md` | Release migrations table |
 | `docs/deploy/upgrading.md` | Release note |
 
 ## Where in the code
