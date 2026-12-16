@@ -40,37 +40,85 @@ type tokenTriple struct {
 // stagedPositions is the LWW-staged state for one (pool, user) Positions
 // entry: either a full snapshot replacement (present, keyed by reserve_index)
 // or a removal. A later entry for the same key fully replaces the prior one.
+//
+// balances keeps, for every ledger of the window in which the entry changed,
+// what each reserve held on each side at the end of that ledger. It is the one
+// part that is not last-write-wins: the cost-basis fold needs the balance
+// around every withdrawal and repayment, not only the last one of the window.
 type stagedPositions struct {
-	removed bool
-	present map[uint32]tokenTriple
-	ledger  uint32
+	removed  bool
+	present  map[uint32]tokenTriple
+	ledger   uint32
+	balances []balancesAtLedger
 }
 
-// netKey identifies one (pool, user, asset) cost-basis net-delta accumulator.
+// balancesAtLedger holds, per reserve index, the supply-side tokens (supply +
+// collateral bTokens) and the debt-side tokens (liability dTokens) at the end
+// of one ledger. An index absent from a map holds nothing on that side, and a
+// removed entry has two empty maps.
+type balancesAtLedger struct {
+	ledger uint32
+	supply map[uint32]*big.Int
+	debt   map[uint32]*big.Int
+}
+
+// balancesAt returns what the reserve at idx held on each side at the end of
+// ledger. ok is false when the entry did not change in that ledger, in which
+// case the balance is not known.
+func (sp *stagedPositions) balancesAt(ledger, idx uint32) (supply, debt *big.Int, ok bool) {
+	for i := len(sp.balances) - 1; i >= 0; i-- {
+		b := sp.balances[i]
+		if b.ledger != ledger {
+			continue
+		}
+		supply, debt = new(big.Int), new(big.Int)
+		if v, held := b.supply[idx]; held {
+			supply.Set(v)
+		}
+		if v, held := b.debt[idx]; held {
+			debt.Set(v)
+		}
+		return supply, debt, true
+	}
+	return nil, nil, false
+}
+
+// netKey identifies the cost basis of one (pool, user, asset) position.
 type netKey struct {
 	Pool, User, Asset string
 }
 
-// stagedNetDelta accumulates signed cost-basis deltas for one netKey across a
-// window. ZeroBorrowed folds (bad_debt) reset borrowed to zero before any
-// delta in the same fold is added, and any later delta in the same window
-// accumulates on top of that zero (zero-then-add).
-type stagedNetDelta struct {
-	supplied, borrowed *big.Int
-	zeroBorrowed       bool
-	ledger             uint32
-}
+// basisOpKind is what a basisOp does to a cost basis.
+type basisOpKind int
 
-// auctionKey identifies one (pool, user, asset) auction-adjustment accumulator.
-type auctionKey struct {
-	Pool, User, Asset string
-}
+const (
+	// basisAdd adds an underlying amount that came into the position
+	// (supply, borrow).
+	basisAdd basisOpKind = iota
+	// basisAddTokens adds protocol tokens that came in without an underlying
+	// amount of their own (an auction filler receiving collateral or taking on
+	// a liability). They are valued at the reserve's rate when persisted.
+	basisAddTokens
+	// basisRemove takes out the same share of the cost basis as left the
+	// position (withdraw, repay, an auction taking collateral or liability).
+	basisRemove
+	// basisClear sets the cost basis to zero (bad_debt clears the liability).
+	basisClear
+)
 
-// stagedAuctionAdj accumulates signed protocol-token lot/bid deltas from
-// fill_auction events for one auctionKey across a window.
-type stagedAuctionAdj struct {
-	lot, bid *big.Int
-	ledger   uint32
+// basisOp is one event's effect on one side of a netKey's cost basis. Ops are
+// staged in chain order and folded when the window is persisted (see
+// costBasisRows), because a removal needs the position's balance around it.
+type basisOp struct {
+	ledger uint32
+	debt   bool // false: supply side (net_supplied); true: debt side (net_borrowed)
+	kind   basisOpKind
+	// amount is the signed underlying that moved; nil when the event carries
+	// none (auction fills).
+	amount *big.Int
+	// tokens is the signed change in the position's protocol tokens: positive
+	// minted or received, negative burnt or taken.
+	tokens *big.Int
 }
 
 // poolAssetKey identifies one pool reserve by (pool, asset).
@@ -211,8 +259,7 @@ type processor struct {
 	stagedStateChanges      []types.StateChange
 	stagedPools             map[string]*blenddata.Pool
 	stagedPositions         map[blenddata.PoolUserKey]*stagedPositions
-	stagedNetDeltas         map[netKey]*stagedNetDelta
-	stagedAuctionAdjs       map[auctionKey]*stagedAuctionAdj
+	stagedBasisOps          map[netKey][]basisOp
 	stagedReserves          map[poolAssetKey]*stagedReserve
 	stagedBackstopPositions map[blenddata.PoolUserKey]*stagedBackstopPosition
 	stagedBackstopPools     map[string]*stagedBackstopPool
@@ -458,64 +505,77 @@ func (p *processor) stageHistoryRow(opBuilder processors.StateChangeBuilder, row
 	p.stagedStateChanges = append(p.stagedStateChanges, b.Build())
 }
 
-// foldNetDelta accumulates fold's signed cost-basis deltas into the staged
-// net-delta accumulator for (pool, fold.User, fold.Asset). See
-// stagedNetDelta's godoc for the zero-then-add ZeroBorrowed semantics.
+// foldNetDelta stages fold's effect on the cost basis of (pool, fold.User,
+// fold.Asset): an amount that came in is added, an amount that went out removes
+// its share, and a bad_debt (ZeroBorrowed) clears the debt side.
 func (p *processor) foldNetDelta(pool string, fold NetDeltaFold) {
 	key := netKey{Pool: pool, User: fold.User, Asset: fold.Asset}
-	sd, ok := p.stagedNetDeltas[key]
-	if !ok {
-		sd = &stagedNetDelta{supplied: new(big.Int), borrowed: new(big.Int)}
-		p.stagedNetDeltas[key] = sd
-	}
 	if fold.ZeroBorrowed {
-		sd.borrowed.SetInt64(0)
-		sd.zeroBorrowed = true
+		p.stagedBasisOps[key] = append(p.stagedBasisOps[key], basisOp{
+			ledger: p.ledgerNumber, debt: true, kind: basisClear, tokens: parseTokens(fold.DTokensDelta),
+		})
 	}
-	if delta, parsed := new(big.Int).SetString(fold.NetSuppliedDelta, 10); parsed {
-		sd.supplied.Add(sd.supplied, delta)
-	} else {
-		log.Debugf("blend: skipping unparseable net-supplied delta %q for pool=%s user=%s asset=%s", fold.NetSuppliedDelta, pool, fold.User, fold.Asset)
-	}
-	if delta, parsed := new(big.Int).SetString(fold.NetBorrowedDelta, 10); parsed {
-		sd.borrowed.Add(sd.borrowed, delta)
-	} else {
-		log.Debugf("blend: skipping unparseable net-borrowed delta %q for pool=%s user=%s asset=%s", fold.NetBorrowedDelta, pool, fold.User, fold.Asset)
-	}
-	sd.ledger = p.ledgerNumber
+	p.stageMovement(key, false, fold.NetSuppliedDelta, fold.BTokensDelta)
+	p.stageMovement(key, true, fold.NetBorrowedDelta, fold.DTokensDelta)
 }
 
-// foldAuctionAdj accumulates fold's signed protocol-token lot/bid deltas into
-// the staged auction-adjustment accumulator for (pool, fold.User, fold.Asset).
-//
-// The deltas stay in protocol-token units here; ApplyAuctionAdjustments values
-// them at the b_rate/d_rate persisted for the reserve when the window commits,
-// so every fill in a multi-ledger window is converted at end-of-window rates
-// rather than at its own ledger's rates. The divergence from per-ledger
-// ingestion is bounded by the interest that accrues between a fill and window
-// close — relative error at most borrow APR × (window duration / year), ~1e-5
-// for the default 100-ledger (~8 min) window at 50% APR. It touches only the
-// interestEarned/interestPaid cost-basis display fields and applies once, to
-// windowed migration: live ingestion runs window=1, where the conversion is
-// exact.
+// stageMovement stages one side of a NetDeltaFold: a basisAdd when underlying
+// came in, a basisRemove when underlying or protocol tokens went out. The
+// tokens decide when the amount is zero: a withdrawal can burn bTokens that are
+// worth less than one unit of underlying. A side with no amount and no tokens
+// stages nothing.
+func (p *processor) stageMovement(key netKey, debt bool, underlying, tokens string) {
+	amount, parsed := new(big.Int).SetString(underlying, 10)
+	if !parsed {
+		log.Debugf("blend: skipping unparseable cost-basis amount %q for pool=%s user=%s asset=%s", underlying, key.Pool, key.User, key.Asset)
+		return
+	}
+	tokenDelta := parseTokens(tokens)
+	if amount.Sign() == 0 && tokenDelta.Sign() == 0 {
+		return
+	}
+	kind := basisAdd
+	if amount.Sign() < 0 || (amount.Sign() == 0 && tokenDelta.Sign() < 0) {
+		kind = basisRemove
+	}
+	p.stagedBasisOps[key] = append(p.stagedBasisOps[key], basisOp{
+		ledger: p.ledgerNumber, debt: debt, kind: kind, amount: amount, tokens: tokenDelta,
+	})
+}
+
+// foldAuctionAdj stages an auction fill's effect on the cost basis of (pool,
+// fold.User, fold.Asset). The account that lost collateral or liability loses
+// the same share of its cost basis. The filler that received them gains their
+// value at the reserve's rate (see blenddata.BasisChange.AddTokens).
 func (p *processor) foldAuctionAdj(pool string, fold AuctionFold) {
-	key := auctionKey{Pool: pool, User: fold.User, Asset: fold.Asset}
-	sa, ok := p.stagedAuctionAdjs[key]
-	if !ok {
-		sa = &stagedAuctionAdj{lot: new(big.Int), bid: new(big.Int)}
-		p.stagedAuctionAdjs[key] = sa
+	key := netKey{Pool: pool, User: fold.User, Asset: fold.Asset}
+	for _, side := range []struct {
+		debt   bool
+		tokens string
+	}{{false, fold.LotBTokensDelta}, {true, fold.BidDTokensDelta}} {
+		tokens, parsed := new(big.Int).SetString(side.tokens, 10)
+		if !parsed {
+			log.Debugf("blend: skipping unparseable auction amount %q for pool=%s user=%s asset=%s", side.tokens, pool, fold.User, fold.Asset)
+			continue
+		}
+		if tokens.Sign() == 0 {
+			continue
+		}
+		kind := basisAddTokens
+		if tokens.Sign() < 0 {
+			kind = basisRemove
+		}
+		p.stagedBasisOps[key] = append(p.stagedBasisOps[key], basisOp{ledger: p.ledgerNumber, debt: side.debt, kind: kind, tokens: tokens})
 	}
-	if delta, parsed := new(big.Int).SetString(fold.LotBTokensDelta, 10); parsed {
-		sa.lot.Add(sa.lot, delta)
-	} else {
-		log.Debugf("blend: skipping unparseable lot delta %q for pool=%s user=%s asset=%s", fold.LotBTokensDelta, pool, fold.User, fold.Asset)
+}
+
+// parseTokens parses a signed protocol-token amount, reading an empty or
+// malformed one as zero.
+func parseTokens(s string) *big.Int {
+	if n, ok := new(big.Int).SetString(s, 10); ok {
+		return n
 	}
-	if delta, parsed := new(big.Int).SetString(fold.BidDTokensDelta, 10); parsed {
-		sa.bid.Add(sa.bid, delta)
-	} else {
-		log.Debugf("blend: skipping unparseable bid delta %q for pool=%s user=%s asset=%s", fold.BidDTokensDelta, pool, fold.User, fold.Asset)
-	}
-	sa.ledger = p.ledgerNumber
+	return new(big.Int)
 }
 
 // foldPoolClaim accumulates a pool-source claim's BLND amount into the staged
@@ -697,14 +757,28 @@ func (p *processor) stagePoolInstance(addr string, decoded DecodedEntry) {
 // stagePositions replaces (LWW) or removes the staged Positions snapshot for
 // (pool, decoded.User). A snapshot's present set is the union of reserve
 // indexes across Collateral/Liabilities/Supply, each defaulting to "0" in
-// whichever of the three maps didn't carry that index.
+// whichever of the three maps didn't carry that index. Either way it records
+// what each reserve held at the end of this ledger (see stagedPositions.balances).
 func (p *processor) stagePositions(pool string, decoded DecodedEntry) {
 	key := blenddata.PoolUserKey{Pool: pool, User: decoded.User}
-	if decoded.Removed {
-		p.stagedPositions[key] = &stagedPositions{removed: true, ledger: p.ledgerNumber}
+	if !decoded.Removed && decoded.Positions == nil {
 		return
 	}
-	if decoded.Positions == nil {
+
+	// Carry the balance history over from the entry this one replaces. A second
+	// change in the same ledger replaces that ledger's record: only the balance
+	// at the end of a ledger counts.
+	var balances []balancesAtLedger
+	if prev, ok := p.stagedPositions[key]; ok {
+		balances = prev.balances
+	}
+	if n := len(balances); n > 0 && balances[n-1].ledger == p.ledgerNumber {
+		balances = balances[:n-1]
+	}
+	now := balancesAtLedger{ledger: p.ledgerNumber, supply: map[uint32]*big.Int{}, debt: map[uint32]*big.Int{}}
+
+	if decoded.Removed {
+		p.stagedPositions[key] = &stagedPositions{removed: true, ledger: p.ledgerNumber, balances: append(balances, now)}
 		return
 	}
 
@@ -730,7 +804,11 @@ func (p *processor) stagePositions(pool string, decoded DecodedEntry) {
 		t.liability = v
 		present[idx] = t
 	}
-	p.stagedPositions[key] = &stagedPositions{present: present, ledger: p.ledgerNumber}
+	for idx, t := range present {
+		now.supply[idx] = new(big.Int).Add(parseTokens(t.supply), parseTokens(t.collateral))
+		now.debt[idx] = parseTokens(t.liability)
+	}
+	p.stagedPositions[key] = &stagedPositions{present: present, ledger: p.ledgerNumber, balances: append(balances, now)}
 }
 
 // stageResConfig merges (LWW) a reserve's config half into its staged row,
@@ -908,8 +986,7 @@ func (p *processor) Reset() {
 	p.stagedStateChanges = nil
 	p.stagedPools = map[string]*blenddata.Pool{}
 	p.stagedPositions = map[blenddata.PoolUserKey]*stagedPositions{}
-	p.stagedNetDeltas = map[netKey]*stagedNetDelta{}
-	p.stagedAuctionAdjs = map[auctionKey]*stagedAuctionAdj{}
+	p.stagedBasisOps = map[netKey][]basisOp{}
 	p.stagedReserves = map[poolAssetKey]*stagedReserve{}
 	p.stagedBackstopPositions = map[blenddata.PoolUserKey]*stagedBackstopPosition{}
 	p.stagedBackstopPools = map[string]*stagedBackstopPool{}
@@ -951,10 +1028,10 @@ func (p *processor) WipeCurrentState(ctx context.Context, dbTx pgx.Tx) error {
 
 // PersistCurrentState writes every staged current-state set in the order
 // required by cross-table dependencies:
-//  1. pools, then reserves — net-delta/auction-adjustment SQL resolves an
-//     asset to a reserve_index via blend_reserves, so reserves must exist
-//     before positions are applied.
-//  2. positions: delete removed groups, then zero/upsert/apply-deltas, so a
+//  1. pools, then reserves — the cost-basis SQL resolves an asset to a
+//     reserve_index via blend_reserves, so reserves must exist before
+//     positions are applied.
+//  2. positions: delete removed groups, then zero/upsert/cost basis, so a
 //     Positions entry removed and re-created within the same window nets to
 //     the recreate rather than a delete-after-upsert race.
 //  3. backstop positions, backstop pools, reserve emissions, user emissions,
@@ -1150,7 +1227,7 @@ func (p *processor) persistReserves(ctx context.Context, dbTx pgx.Tx) error {
 
 // persistPositions applies every staged position mutation in the order
 // DeleteByPoolUser -> ZeroAbsentReserves -> BatchUpsertSnapshots ->
-// BatchApplyNetDeltas -> ApplyAuctionAdjustments. Each staged (pool, user)
+// BatchApplyCostBasis, the last with the rows costBasisRows folds. Each staged (pool, user)
 // key is either a removal or a snapshot (never both), so delete and
 // zero/upsert never target the same key within one window.
 func (p *processor) persistPositions(ctx context.Context, dbTx pgx.Tx) error {
@@ -1194,34 +1271,188 @@ func (p *processor) persistPositions(ctx context.Context, dbTx pgx.Tx) error {
 		}
 	}
 
-	if len(p.stagedNetDeltas) > 0 {
-		netDeltaRows := make([]blenddata.PositionNetDelta, 0, len(p.stagedNetDeltas))
-		for key, sd := range p.stagedNetDeltas {
-			netDeltaRows = append(netDeltaRows, blenddata.PositionNetDelta{
-				Pool: key.Pool, User: key.User, Asset: key.Asset,
-				NetSuppliedDelta: sd.supplied.String(), NetBorrowedDelta: sd.borrowed.String(),
-				ZeroBorrowed: sd.zeroBorrowed, LedgerNumber: sd.ledger,
-			})
-		}
-		if err := p.positions.BatchApplyNetDeltas(ctx, dbTx, netDeltaRows); err != nil {
-			return fmt.Errorf("applying %d blend position net deltas for ledger %d: %w", len(netDeltaRows), p.ledgerNumber, err)
-		}
+	basisRows, err := p.costBasisRows(ctx, dbTx)
+	if err != nil {
+		return err
 	}
-
-	if len(p.stagedAuctionAdjs) > 0 {
-		auctionRows := make([]blenddata.PositionAuctionAdjustment, 0, len(p.stagedAuctionAdjs))
-		for key, sa := range p.stagedAuctionAdjs {
-			auctionRows = append(auctionRows, blenddata.PositionAuctionAdjustment{
-				Pool: key.Pool, User: key.User, Asset: key.Asset,
-				LotBTokensDelta: sa.lot.String(), BidDTokensDelta: sa.bid.String(),
-				LedgerNumber: sa.ledger,
-			})
-		}
-		if err := p.positions.ApplyAuctionAdjustments(ctx, dbTx, auctionRows); err != nil {
-			return fmt.Errorf("applying %d blend position auction adjustments for ledger %d: %w", len(auctionRows), p.ledgerNumber, err)
+	if len(basisRows) > 0 {
+		if err := p.positions.BatchApplyCostBasis(ctx, dbTx, basisRows); err != nil {
+			return fmt.Errorf("applying %d blend position cost-basis updates for ledger %d: %w", len(basisRows), p.ledgerNumber, err)
 		}
 	}
 	return nil
+}
+
+// costBasisRows folds the staged basisOps into one cost-basis update per
+// (pool, user, asset).
+//
+// The cost basis of a side is what the account put into the tokens it still
+// holds there. Underlying that comes in is added. When tokens leave, the same
+// share of the cost basis leaves with them: withdrawing 60 of a position worth
+// 110 removes 60/110 of its cost basis. A full exit therefore leaves zero, and
+// the next deposit starts a new cost basis. The supply side (supply +
+// collateral bTokens, net_supplied) and the debt side (liability dTokens,
+// net_borrowed) are folded independently.
+//
+// The share that stays is (tokens after) / (tokens before). Both come from the
+// Positions entry: its balance at the end of a ledger, walked back through that
+// ledger's ops. Balances are keyed by reserve index and ops by asset, so this
+// reads the pools' (asset, index) pairs from blend_reserves. It must run after
+// persistReserves in the same transaction to see reserves created in the
+// window.
+//
+// Every op either scales the cost basis or adds to it, so any run of ops is
+// one scale and one add. That keeps the result the same however the ledgers
+// are grouped into windows, up to the rounding applied when a row is written.
+func (p *processor) costBasisRows(ctx context.Context, dbTx pgx.Tx) ([]blenddata.PositionBasisUpdate, error) {
+	if len(p.stagedBasisOps) == 0 {
+		return nil, nil
+	}
+
+	poolSet := map[string]struct{}{}
+	for key := range p.stagedBasisOps {
+		poolSet[key.Pool] = struct{}{}
+	}
+	pools := make([]string, 0, len(poolSet))
+	for pool := range poolSet {
+		pools = append(pools, pool)
+	}
+	reserveIndexes, err := p.reserves.GetAssetIndexes(ctx, dbTx, pools)
+	if err != nil {
+		return nil, fmt.Errorf("reading blend reserve indexes for ledger %d: %w", p.ledgerNumber, err)
+	}
+	indexByAsset := make(map[poolAssetKey]uint32, len(reserveIndexes))
+	for _, r := range reserveIndexes {
+		indexByAsset[poolAssetKey{Pool: r.Pool, Asset: r.Asset}] = uint32(r.ReserveIndex)
+	}
+
+	rows := make([]blenddata.PositionBasisUpdate, 0, len(p.stagedBasisOps))
+	for key, ops := range p.stagedBasisOps {
+		sp := p.stagedPositions[blenddata.PoolUserKey{Pool: key.Pool, User: key.User}]
+		idx, indexed := indexByAsset[poolAssetKey{Pool: key.Pool, Asset: key.Asset}]
+
+		supplied, borrowed := newBasisFold(), newBasisFold()
+		for start := 0; start < len(ops); {
+			end := start
+			for end < len(ops) && ops[end].ledger == ops[start].ledger {
+				end++
+			}
+			var supplyEnd, debtEnd *big.Int
+			if sp != nil && indexed {
+				supplyEnd, debtEnd, _ = sp.balancesAt(ops[start].ledger, idx)
+			}
+			supplied.apply(ops[start:end], false, supplyEnd)
+			borrowed.apply(ops[start:end], true, debtEnd)
+			supplied.limitPrecision()
+			borrowed.limitPrecision()
+			start = end
+		}
+		rows = append(rows, blenddata.PositionBasisUpdate{
+			Pool: key.Pool, User: key.User, Asset: key.Asset,
+			Supplied: supplied.change(), Borrowed: borrowed.change(),
+			LedgerNumber: ops[len(ops)-1].ledger,
+		})
+	}
+	return rows, nil
+}
+
+// basisFold is the combined effect of a run of basisOps on one cost basis:
+// new = old × factor + add + addTokens × rate.
+type basisFold struct {
+	factor, add, addTokens *big.Rat
+}
+
+func newBasisFold() *basisFold {
+	return &basisFold{factor: big.NewRat(1, 1), add: new(big.Rat), addTokens: new(big.Rat)}
+}
+
+// scale keeps share of everything folded so far.
+func (b *basisFold) scale(share *big.Rat) {
+	b.factor.Mul(b.factor, share)
+	b.add.Mul(b.add, share)
+	b.addTokens.Mul(b.addTokens, share)
+}
+
+// apply folds one ledger's ops for one side, in chain order. end is that
+// side's balance at the end of the ledger, or nil when it is not known (no
+// Positions entry was staged for the ledger, or the asset has no reserve row).
+// A removal whose balance is not known subtracts what left instead of scaling.
+func (b *basisFold) apply(ops []basisOp, debt bool, end *big.Int) {
+	// The balance right after each op, walking back from the end of the ledger.
+	after := make([]*big.Int, len(ops))
+	if end != nil {
+		balance := new(big.Int).Set(end)
+		for i := len(ops) - 1; i >= 0; i-- {
+			if ops[i].debt != debt {
+				continue
+			}
+			after[i] = new(big.Int).Set(balance)
+			balance.Sub(balance, ops[i].tokens)
+		}
+	}
+
+	for i, op := range ops {
+		if op.debt != debt {
+			continue
+		}
+		switch op.kind {
+		case basisAdd:
+			b.add.Add(b.add, new(big.Rat).SetInt(op.amount))
+		case basisAddTokens:
+			b.addTokens.Add(b.addTokens, new(big.Rat).SetInt(op.tokens))
+		case basisClear:
+			b.scale(new(big.Rat))
+		case basisRemove:
+			switch {
+			case after[i] != nil:
+				b.scale(keptShare(after[i], op.tokens))
+			case op.amount != nil:
+				b.add.Add(b.add, new(big.Rat).SetInt(op.amount))
+			default:
+				b.addTokens.Add(b.addTokens, new(big.Rat).SetInt(op.tokens))
+			}
+		}
+	}
+}
+
+// keptShare returns the share of a position that stays when tokens (negative)
+// leave it and after is what it holds afterwards: after / (after - tokens),
+// kept within [0, 1].
+func keptShare(after, tokens *big.Int) *big.Rat {
+	if after.Sign() <= 0 {
+		return new(big.Rat)
+	}
+	before := new(big.Int).Sub(after, tokens)
+	if before.Cmp(after) <= 0 {
+		return big.NewRat(1, 1)
+	}
+	return new(big.Rat).SetFrac(after, before)
+}
+
+// basisDigits is the number of decimal places a basisFold is kept and written
+// with. A factor is at most 1, so for a cost basis of up to 30 digits the error
+// in the product stays far below one unit.
+const basisDigits = 40
+
+// limitPrecision rounds the fold to basisDigits decimal places. The exact
+// fractions grow with every removal, so a window with thousands of ops for one
+// position would otherwise get slower with each one.
+func (b *basisFold) limitPrecision() {
+	for _, r := range []*big.Rat{b.factor, b.add, b.addTokens} {
+		if r.IsInt() {
+			continue
+		}
+		// FloatString yields a plain decimal, which SetString always parses.
+		r.SetString(r.FloatString(basisDigits))
+	}
+}
+
+func (b *basisFold) change() blenddata.BasisChange {
+	return blenddata.BasisChange{
+		Factor:    b.factor.FloatString(basisDigits),
+		Add:       b.add.FloatString(basisDigits),
+		AddTokens: b.addTokens.FloatString(basisDigits),
+	}
 }
 
 // persistBackstopPositions deletes removed backstop positions and upserts

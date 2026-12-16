@@ -150,7 +150,7 @@ func TestPositionModel_BatchUpsertSnapshots(t *testing.T) {
 
 	t.Run("re-upsert replaces token columns without touching net_supplied/net_borrowed", func(t *testing.T) {
 		userAddr := keypair.MustRandom().Address()
-		// Seed net_supplied/net_borrowed via a net-delta application first.
+		// Seed net_supplied/net_borrowed via a cost-basis update first.
 		runInTx(t, ctx, pool, func(tx pgx.Tx) {
 			require.NoError(t, m.BatchUpsertSnapshots(ctx, tx, []blend.PositionSnapshot{{
 				Pool: poolAddr, User: userAddr, ReserveIndex: 1,
@@ -161,9 +161,9 @@ func TestPositionModel_BatchUpsertSnapshots(t *testing.T) {
 		assetForUpsertNetTest := keypair.MustRandom().Address()
 		insertReserve(t, ctx, pool, poolAddr, assetForUpsertNetTest, 1, "1000000000000", "1000000000000")
 		runInTx(t, ctx, pool, func(tx pgx.Tx) {
-			require.NoError(t, m.BatchApplyNetDeltas(ctx, tx, []blend.PositionNetDelta{{
+			require.NoError(t, m.BatchApplyCostBasis(ctx, tx, []blend.PositionBasisUpdate{{
 				Pool: poolAddr, User: userAddr, Asset: assetForUpsertNetTest,
-				NetSuppliedDelta: "777", NetBorrowedDelta: "888", LedgerNumber: 6,
+				Supplied: basisChange("1", "777", "0"), Borrowed: basisChange("1", "888", "0"), LedgerNumber: 6,
 			}}))
 		})
 		row, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 1)
@@ -271,47 +271,112 @@ func TestPositionModel_ZeroAbsentReserves(t *testing.T) {
 	})
 }
 
-func TestPositionModel_BatchApplyNetDeltas(t *testing.T) {
+// basisChange builds a BasisChange: new = old × factor + add + addTokens × rate.
+func basisChange(factor, add, addTokens string) blend.BasisChange {
+	return blend.BasisChange{Factor: factor, Add: add, AddTokens: addTokens}
+}
+
+// unchanged leaves a cost-basis column as it is.
+var unchanged = basisChange("1", "0", "0")
+
+func TestPositionModel_BatchApplyCostBasis(t *testing.T) {
 	ctx, pool, m, cleanup := newPositionsFixture(t)
 	defer cleanup()
 
 	poolAddr := keypair.MustRandom().Address()
 	assetAddr := keypair.MustRandom().Address()
+	// b_rate = 1.1 and d_rate = 1.05, both scaled by 1e12.
 	insertReserve(t, ctx, pool, poolAddr, assetAddr, 3, "1100000000000", "1050000000000")
 
-	t.Run("adds server-side to existing net values", func(t *testing.T) {
-		userAddr := keypair.MustRandom().Address()
-		insertPosition(t, ctx, pool, poolAddr, userAddr, 3, "0", "0", "0", "1000", "500")
+	testCases := []struct {
+		name               string
+		netSupplied        string // stored before the update
+		netBorrowed        string
+		supplied, borrowed blend.BasisChange
+		wantSupplied       string
+		wantBorrowed       string
+	}{
+		{
+			name:        "adds underlying that came in",
+			netSupplied: "1000", netBorrowed: "500",
+			supplied: basisChange("1", "250", "0"), borrowed: basisChange("1", "100", "0"),
+			wantSupplied: "1250", wantBorrowed: "600",
+		},
+		{
+			// Withdraw 60 of a position worth 110: 50/110 of the cost basis stays.
+			name:        "keeps the share of the cost basis that stays",
+			netSupplied: "1000000000", netBorrowed: "500",
+			supplied: basisChange("0.4545454545454545454545454545454545454545", "0", "0"), borrowed: unchanged,
+			wantSupplied: "454545455", wantBorrowed: "500",
+		},
+		{
+			name:        "a factor of zero leaves only what came in afterwards",
+			netSupplied: "1000", netBorrowed: "9999999",
+			supplied: basisChange("0", "50", "0"), borrowed: basisChange("0", "0", "0"),
+			wantSupplied: "50", wantBorrowed: "0",
+		},
+		{
+			name:        "scales, then adds",
+			netSupplied: "1000", netBorrowed: "400",
+			supplied: basisChange("0.5", "20", "0"), borrowed: basisChange("0.25", "7", "0"),
+			wantSupplied: "520", wantBorrowed: "107",
+		},
+		{
+			// 1000 bTokens × 1.1 = 1100; 2000 dTokens × 1.05 = 2100.
+			name:        "values received protocol tokens at the reserve's rates",
+			netSupplied: "0", netBorrowed: "0",
+			supplied: basisChange("1", "0", "1000"), borrowed: basisChange("1", "0", "2000"),
+			wantSupplied: "1100", wantBorrowed: "2100",
+		},
+		{
+			// 333 × 1.1 = 366.3 and 333 × 1.05 = 349.65.
+			name:        "rounds the result to the nearest whole number",
+			netSupplied: "0", netBorrowed: "0",
+			supplied: basisChange("1", "0", "333"), borrowed: basisChange("1", "0", "333"),
+			wantSupplied: "366", wantBorrowed: "350",
+		},
+		{
+			// A third of 300 is 100: a factor rounded down in its last place
+			// must not land on 99.
+			name:        "an exact share gives an exact result",
+			netSupplied: "300", netBorrowed: "0",
+			supplied: basisChange("0.3333333333333333333333333333333333333333", "0", "0"), borrowed: unchanged,
+			wantSupplied: "100", wantBorrowed: "0",
+		},
+		{
+			// -333 × 1.1 = -366.3; -0.4 is nearer to 0 than to -1.
+			name:        "rounds a negative result to the nearest whole number",
+			netSupplied: "0", netBorrowed: "0",
+			supplied: basisChange("1", "0", "-333"), borrowed: basisChange("1", "-0.4", "0"),
+			wantSupplied: "-366", wantBorrowed: "0",
+		},
+		{
+			name:        "combines all three terms",
+			netSupplied: "1000", netBorrowed: "1000",
+			supplied: basisChange("0.5", "10.75", "100"), borrowed: basisChange("0.1", "5", "100"),
+			wantSupplied: "621", wantBorrowed: "210",
+		},
+	}
+	for i, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			userAddr := keypair.MustRandom().Address()
+			insertPosition(t, ctx, pool, poolAddr, userAddr, 3, "0", "0", "0", tc.netSupplied, tc.netBorrowed)
+			ledger := uint32(40 + i)
 
-		runInTx(t, ctx, pool, func(tx pgx.Tx) {
-			require.NoError(t, m.BatchApplyNetDeltas(ctx, tx, []blend.PositionNetDelta{{
-				Pool: poolAddr, User: userAddr, Asset: assetAddr,
-				NetSuppliedDelta: "250", NetBorrowedDelta: "100", LedgerNumber: 42,
-			}}))
+			runInTx(t, ctx, pool, func(tx pgx.Tx) {
+				require.NoError(t, m.BatchApplyCostBasis(ctx, tx, []blend.PositionBasisUpdate{{
+					Pool: poolAddr, User: userAddr, Asset: assetAddr,
+					Supplied: tc.supplied, Borrowed: tc.borrowed, LedgerNumber: ledger,
+				}}))
+			})
+
+			row, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 3)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantSupplied, row.NetSupplied)
+			assert.Equal(t, tc.wantBorrowed, row.NetBorrowed)
+			assert.Equal(t, int32(ledger), row.LastModifiedLedger)
 		})
-
-		row, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 3)
-		require.True(t, ok)
-		assert.Equal(t, "1250", row.NetSupplied)
-		assert.Equal(t, "600", row.NetBorrowed)
-		assert.Equal(t, int32(42), row.LastModifiedLedger)
-	})
-
-	t.Run("ZeroBorrowed replaces net_borrowed instead of adding", func(t *testing.T) {
-		userAddr := keypair.MustRandom().Address()
-		insertPosition(t, ctx, pool, poolAddr, userAddr, 3, "0", "0", "0", "1000", "9999999")
-
-		runInTx(t, ctx, pool, func(tx pgx.Tx) {
-			require.NoError(t, m.BatchApplyNetDeltas(ctx, tx, []blend.PositionNetDelta{{
-				Pool: poolAddr, User: userAddr, Asset: assetAddr,
-				NetSuppliedDelta: "0", NetBorrowedDelta: "0", ZeroBorrowed: true, LedgerNumber: 43,
-			}}))
-		})
-
-		row, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 3)
-		require.True(t, ok)
-		assert.Equal(t, "0", row.NetBorrowed, "bad-debt fold must replace, not add")
-	})
+	}
 
 	t.Run("unknown asset with no blend_reserves row changes nothing and errors nothing", func(t *testing.T) {
 		userAddr := keypair.MustRandom().Address()
@@ -319,9 +384,9 @@ func TestPositionModel_BatchApplyNetDeltas(t *testing.T) {
 		unknownAsset := keypair.MustRandom().Address()
 
 		runInTx(t, ctx, pool, func(tx pgx.Tx) {
-			require.NoError(t, m.BatchApplyNetDeltas(ctx, tx, []blend.PositionNetDelta{{
+			require.NoError(t, m.BatchApplyCostBasis(ctx, tx, []blend.PositionBasisUpdate{{
 				Pool: poolAddr, User: userAddr, Asset: unknownAsset,
-				NetSuppliedDelta: "250", NetBorrowedDelta: "100", LedgerNumber: 44,
+				Supplied: basisChange("0", "250", "0"), Borrowed: basisChange("0", "100", "0"), LedgerNumber: 44,
 			}}))
 		})
 
@@ -332,138 +397,22 @@ func TestPositionModel_BatchApplyNetDeltas(t *testing.T) {
 		assert.Equal(t, int32(insertPositionLedger), row.LastModifiedLedger)
 	})
 
-	t.Run("is a no-op when no deltas are staged", func(t *testing.T) {
-		require.NoError(t, m.BatchApplyNetDeltas(ctx, nil, nil))
+	t.Run("is a no-op when no updates are staged", func(t *testing.T) {
+		require.NoError(t, m.BatchApplyCostBasis(ctx, nil, nil))
 	})
 
 	t.Run("rejects duplicate (pool, user, asset) keys", func(t *testing.T) {
-		// UPDATE ... FROM would apply only one of the two source rows, and
-		// merging them here would be order-dependent because of ZeroBorrowed —
-		// the model demands pre-aggregated input instead.
+		// UPDATE ... FROM would apply only one of the two source rows, and the
+		// two do not commute, so the model demands one combined update per key.
 		userAddr := keypair.MustRandom().Address()
 		tx, err := pool.Begin(ctx)
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback(ctx) }()
-		err = m.BatchApplyNetDeltas(ctx, tx, []blend.PositionNetDelta{
-			{Pool: poolAddr, User: userAddr, Asset: assetAddr, NetSuppliedDelta: "10", NetBorrowedDelta: "0", LedgerNumber: 5},
-			{Pool: poolAddr, User: userAddr, Asset: assetAddr, NetSuppliedDelta: "20", NetBorrowedDelta: "0", LedgerNumber: 5},
+		err = m.BatchApplyCostBasis(ctx, tx, []blend.PositionBasisUpdate{
+			{Pool: poolAddr, User: userAddr, Asset: assetAddr, Supplied: basisChange("1", "10", "0"), Borrowed: unchanged, LedgerNumber: 5},
+			{Pool: poolAddr, User: userAddr, Asset: assetAddr, Supplied: basisChange("1", "20", "0"), Borrowed: unchanged, LedgerNumber: 5},
 		})
-		require.ErrorContains(t, err, "pre-aggregated")
-	})
-}
-
-func TestPositionModel_ApplyAuctionAdjustments(t *testing.T) {
-	ctx, pool, m, cleanup := newPositionsFixture(t)
-	defer cleanup()
-
-	poolAddr := keypair.MustRandom().Address()
-	assetAddr := keypair.MustRandom().Address()
-	// b_rate = 1.1 (scaled by 1e12), d_rate = 1.05 (scaled by 1e12).
-	insertReserve(t, ctx, pool, poolAddr, assetAddr, 4, "1100000000000", "1050000000000")
-
-	t.Run("values protocol-token deltas at current rates", func(t *testing.T) {
-		userAddr := keypair.MustRandom().Address()
-		insertPosition(t, ctx, pool, poolAddr, userAddr, 4, "0", "0", "0", "0", "0")
-
-		runInTx(t, ctx, pool, func(tx pgx.Tx) {
-			require.NoError(t, m.ApplyAuctionAdjustments(ctx, tx, []blend.PositionAuctionAdjustment{{
-				Pool: poolAddr, User: userAddr, Asset: assetAddr,
-				LotBTokensDelta: "1000", BidDTokensDelta: "1000", LedgerNumber: 77,
-			}}))
-		})
-
-		row, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 4)
-		require.True(t, ok)
-		// 1000 lot b-tokens * 1.1 b_rate = 1100 underlying added to net_supplied.
-		assert.Equal(t, "1100", row.NetSupplied)
-		// 1000 bid d-tokens * 1.05 d_rate = 1050 underlying added to net_borrowed.
-		assert.Equal(t, "1050", row.NetBorrowed)
-		assert.Equal(t, int32(77), row.LastModifiedLedger)
-	})
-
-	t.Run("floors the converted underlying toward zero (matching fixed_mul_floor)", func(t *testing.T) {
-		// A filler gains lot / owes bid (positive deltas); the liquidated user's
-		// deltas are negative. 333 * 1.1 = 366.3 and 333 * 1.05 = 349.65 — both
-		// have a fractional tail that must be dropped toward zero, so the negative
-		// (user) side lands on -366 / -349, NOT the -367 / -350 that floor would give.
-		fillerAddr := keypair.MustRandom().Address()
-		userAddr := keypair.MustRandom().Address()
-		insertPosition(t, ctx, pool, poolAddr, fillerAddr, 4, "0", "0", "0", "0", "0")
-		insertPosition(t, ctx, pool, poolAddr, userAddr, 4, "0", "0", "0", "0", "0")
-
-		runInTx(t, ctx, pool, func(tx pgx.Tx) {
-			require.NoError(t, m.ApplyAuctionAdjustments(ctx, tx, []blend.PositionAuctionAdjustment{
-				{Pool: poolAddr, User: fillerAddr, Asset: assetAddr, LotBTokensDelta: "333", BidDTokensDelta: "333", LedgerNumber: 90},
-				{Pool: poolAddr, User: userAddr, Asset: assetAddr, LotBTokensDelta: "-333", BidDTokensDelta: "-333", LedgerNumber: 90},
-			}))
-		})
-
-		filler, ok := getPosition(t, ctx, pool, poolAddr, fillerAddr, 4)
-		require.True(t, ok)
-		assert.Equal(t, "366", filler.NetSupplied, "trunc(366.3) = 366")
-		assert.Equal(t, "349", filler.NetBorrowed, "trunc(349.65) = 349")
-
-		user, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 4)
-		require.True(t, ok)
-		assert.Equal(t, "-366", user.NetSupplied, "trunc(-366.3) = -366, not floor's -367")
-		assert.Equal(t, "-349", user.NetBorrowed, "trunc(-349.65) = -349, not floor's -350")
-	})
-
-	t.Run("sums duplicate (pool, user, asset) adjustments before applying", func(t *testing.T) {
-		userAddr := keypair.MustRandom().Address()
-		insertPosition(t, ctx, pool, poolAddr, userAddr, 4, "0", "0", "0", "0", "0")
-
-		// Two fills against the same position in one batch: without the
-		// GROUP BY pre-aggregation, UPDATE ... FROM would apply only one.
-		runInTx(t, ctx, pool, func(tx pgx.Tx) {
-			require.NoError(t, m.ApplyAuctionAdjustments(ctx, tx, []blend.PositionAuctionAdjustment{
-				{Pool: poolAddr, User: userAddr, Asset: assetAddr, LotBTokensDelta: "1000", BidDTokensDelta: "1000", LedgerNumber: 77},
-				{Pool: poolAddr, User: userAddr, Asset: assetAddr, LotBTokensDelta: "500", BidDTokensDelta: "500", LedgerNumber: 78},
-			}))
-		})
-
-		row, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 4)
-		require.True(t, ok)
-		// (1000 + 500) lot b-tokens * 1.1 b_rate = 1650 underlying.
-		assert.Equal(t, "1650", row.NetSupplied)
-		// (1000 + 500) bid d-tokens * 1.05 d_rate = 1575 underlying.
-		assert.Equal(t, "1575", row.NetBorrowed)
-		assert.Equal(t, int32(78), row.LastModifiedLedger, "ledger takes the MAX across the batch")
-	})
-
-	t.Run("aggregates before flooring, so folded fills round once not per-fill", func(t *testing.T) {
-		// Documents the rounding order. Flooring doesn't distribute over
-		// addition: at b_rate 1.1, two fills of 5 give trunc(10 * 1.1) = 11 here,
-		// where per-fill flooring would give trunc(5.5) * 2 = 10. Same 1-stroop
-		// skew on the negative (liquidated user) side. If the conversion ever moves
-		// inside the GROUP BY, these expectations become 10 / 20 and -10 / -20.
-		fillerAddr := keypair.MustRandom().Address()
-		userAddr := keypair.MustRandom().Address()
-		insertPosition(t, ctx, pool, poolAddr, fillerAddr, 4, "0", "0", "0", "0", "0")
-		insertPosition(t, ctx, pool, poolAddr, userAddr, 4, "0", "0", "0", "0", "0")
-
-		runInTx(t, ctx, pool, func(tx pgx.Tx) {
-			require.NoError(t, m.ApplyAuctionAdjustments(ctx, tx, []blend.PositionAuctionAdjustment{
-				{Pool: poolAddr, User: fillerAddr, Asset: assetAddr, LotBTokensDelta: "5", BidDTokensDelta: "10", LedgerNumber: 91},
-				{Pool: poolAddr, User: fillerAddr, Asset: assetAddr, LotBTokensDelta: "5", BidDTokensDelta: "10", LedgerNumber: 92},
-				{Pool: poolAddr, User: userAddr, Asset: assetAddr, LotBTokensDelta: "-5", BidDTokensDelta: "-10", LedgerNumber: 91},
-				{Pool: poolAddr, User: userAddr, Asset: assetAddr, LotBTokensDelta: "-5", BidDTokensDelta: "-10", LedgerNumber: 92},
-			}))
-		})
-
-		filler, ok := getPosition(t, ctx, pool, poolAddr, fillerAddr, 4)
-		require.True(t, ok)
-		assert.Equal(t, "11", filler.NetSupplied, "trunc((5+5) * 1.1) = 11, not trunc(5.5) * 2 = 10")
-		assert.Equal(t, "21", filler.NetBorrowed, "trunc((10+10) * 1.05) = 21, not trunc(10.5) * 2 = 20")
-
-		user, ok := getPosition(t, ctx, pool, poolAddr, userAddr, 4)
-		require.True(t, ok)
-		assert.Equal(t, "-11", user.NetSupplied, "same skew, more negative")
-		assert.Equal(t, "-21", user.NetBorrowed)
-	})
-
-	t.Run("is a no-op when no adjustments are staged", func(t *testing.T) {
-		require.NoError(t, m.ApplyAuctionAdjustments(ctx, nil, nil))
+		require.ErrorContains(t, err, "combined per key")
 	})
 }
 

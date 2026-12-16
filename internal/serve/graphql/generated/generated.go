@@ -4487,28 +4487,34 @@ type BlendReservePosition {
   """
   emissionsBorrowApr: Float
   """
-  Lifetime interest earned on the supply side of this reserve: the current
-  underlying value of the account's supply+collateral bTokens (at projected,
-  as-of-now rates) minus the net principal it contributed — a cost basis
-  tracked across the account's whole deposit/withdraw history. Token-denominated:
-  a raw integer at the reserve asset's decimals (tokenDecimals), so multiply by
-  priceUsd for a USD value. A liquidation reduces the cost basis by the seized
-  collateral's underlying value at the reserve's rate when the fill is
-  processed, so collateral lost to a fill cancels out instead of being reported
-  as earned interest. Survives a full exit: a position zeroed to no tokens still
-  reports the earnings realized up to the exit (current value 0 minus the
-  negative leftover cost basis). May be slightly negative from cost-basis dust
-  truncation or bRate movement after an exit.
+  Interest held in what the account still supplies to this reserve: the current
+  underlying value of its supply+collateral bTokens (at projected, as-of-now
+  rates) minus its cost basis, which is what it put into the tokens it still
+  holds. A deposit adds its amount to the cost basis, and a withdrawal removes
+  the same share of the cost basis as it removes of the position: deposit 100,
+  let it grow to 110 and withdraw 60, and 60/110 of the cost basis leaves, so
+  the cost basis is 45.45 and interestEarned is 4.55, not 10. Interest that left
+  with a withdrawal is not included, and a full withdrawal leaves a cost basis
+  of 0, so a fully exited reserve reads 0. Moving funds between supply and
+  collateral counts as a withdrawal followed by a deposit of the amount moved.
+  A liquidation removes the seized share of the cost basis; the filler's cost
+  basis grows by the value it received. Current value minus interestEarned is
+  the deposited principal still in. Token-denominated: a raw integer at the
+  reserve asset's decimals (tokenDecimals), so multiply by priceUsd for a USD
+  value. May be off by a few of the asset's smallest units from rounding.
   """
   interestEarned: String!
   """
-  Lifetime interest paid on the debt side of this reserve, mirroring
-  interestEarned: the current underlying value of the account's liability
-  dTokens (at projected, as-of-now rates) minus its net borrowed principal
-  (cost basis tracked from borrow/repay history). Token-denominated (raw
-  integer at tokenDecimals; use priceUsd for USD), lifetime, and survives a
-  full exit the same way. May be slightly negative for the same dust/rate
-  reasons.
+  Interest owed on what the account still borrows from this reserve, mirroring
+  interestEarned: the current underlying value of its liability dTokens (at
+  projected, as-of-now rates) minus its cost basis, which is what it borrowed
+  for the debt it still holds. A borrow adds its amount to the cost basis, and
+  a repayment removes the same share of the cost basis as it removes of the
+  debt, so interest already repaid is not included and a fully repaid debt
+  reads 0. The debt side is independent of the supply side. A liquidation
+  removes the share of the liability taken. Token-denominated (raw integer at
+  tokenDecimals; use priceUsd for USD). May be off by a few of the asset's
+  smallest units from rounding.
   """
   interestPaid: String!
   emissionsEarnedBlnd: String!

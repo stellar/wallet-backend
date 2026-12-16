@@ -111,6 +111,45 @@ func findReservePositionByAsset(reserves []wbtypes.BlendReservePosition, assetID
 	return nil
 }
 
+// latestBlendChange returns the amount of address's most recent Blend state
+// change with the given category and reason.
+func latestBlendChange(ctx context.Context, t *testing.T, pool *pgxpool.Pool, address, category, reason string) *big.Int {
+	t.Helper()
+	raw, err := indexertypes.AddressBytea(address).Value()
+	require.NoError(t, err)
+	accountID, ok := raw.([]byte)
+	require.True(t, ok)
+
+	var amount string
+	err = pool.QueryRow(ctx,
+		`SELECT amount FROM state_changes
+		 WHERE account_id = $1 AND state_change_category = $2 AND state_change_reason = $3
+		 ORDER BY ledger_number DESC LIMIT 1`,
+		accountID, category, reason).Scan(&amount)
+	require.NoErrorf(t, err, "reading %s's latest %s/%s state change", address, category, reason)
+	return parseBigIntStr(t, amount)
+}
+
+// latestBlendChangeTokens returns the protocol tokens (key_value field "bTokens"
+// or "dTokens") minted or burnt by address's most recent Blend state change
+// with the given category and reason.
+func latestBlendChangeTokens(ctx context.Context, t *testing.T, pool *pgxpool.Pool, address, category, reason, field string) *big.Int {
+	t.Helper()
+	raw, err := indexertypes.AddressBytea(address).Value()
+	require.NoError(t, err)
+	accountID, ok := raw.([]byte)
+	require.True(t, ok)
+
+	var tokens string
+	err = pool.QueryRow(ctx,
+		`SELECT key_value->>$4 FROM state_changes
+		 WHERE account_id = $1 AND state_change_category = $2 AND state_change_reason = $3
+		 ORDER BY ledger_number DESC LIMIT 1`,
+		accountID, category, reason, field).Scan(&tokens)
+	require.NoErrorf(t, err, "reading %s of %s's latest %s/%s state change", field, address, category, reason)
+	return parseBigIntStr(t, tokens)
+}
+
 // ============================================================================
 // BlendMigrationTestSuite
 // ============================================================================
@@ -379,9 +418,16 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	s.Assert().Greater(parseBigIntStr(s.T(), borrowerUSDC.CollateralBTokens).Sign(), 0)
 	s.Assert().Greater(parseBigIntStr(s.T(), borrowerXLM.LiabilityDTokens).Sign(), 0)
 
-	expectedBorrowerNetBorrowedXLM := big.NewInt(infrastructure.BlendBorrowerBorrowXLM - infrastructure.BlendBorrowerRepayXLM)
-	s.Assert().Zero(parseBlendDecimalToBigInt(s.T(), borrowerXLM.NetBorrowed).Cmp(expectedBorrowerNetBorrowedXLM),
-		"borrower's XLM net_borrowed should equal BorrowXLM - RepayXLM")
+	// The partial repayment removes its share of the cost basis: the dTokens
+	// left over the dTokens held before it.
+	liabilityAfter := parseBigIntStr(s.T(), borrowerXLM.LiabilityDTokens)
+	repaidDTokens := latestBlendChangeTokens(ctx, s.T(), pool, stack.Borrower.Address(), "BLEND_DEBT", "REPAY", "dTokens")
+	liabilityBefore := new(big.Int).Add(liabilityAfter, repaidDTokens)
+	expectedBorrowerNetBorrowedXLM := new(big.Int).Mul(big.NewInt(infrastructure.BlendBorrowerBorrowXLM), liabilityAfter)
+	expectedBorrowerNetBorrowedXLM.Quo(expectedBorrowerNetBorrowedXLM, liabilityBefore)
+	gotBorrowerNetBorrowedXLM := parseBlendDecimalToBigInt(s.T(), borrowerXLM.NetBorrowed)
+	s.Assert().LessOrEqualf(new(big.Int).Abs(new(big.Int).Sub(gotBorrowerNetBorrowedXLM, expectedBorrowerNetBorrowedXLM)).Int64(), int64(1),
+		"borrower's XLM net_borrowed should be BorrowXLM × %s/%s = %s, got %s", liabilityAfter, liabilityBefore, expectedBorrowerNetBorrowedXLM, gotBorrowerNetBorrowedXLM)
 
 	// blend_backstop_positions: whale.
 	backstopPositions, err := models.Blend.BackstopPositions.GetByAccount(ctx, stack.Whale.Address())
@@ -406,6 +452,9 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	s.Assert().Equal(1, s.countBlendCategoryReason(ctx, pool, stack.Borrower.Address(), "BLEND_DEBT", "BORROW"))
 	s.Assert().Equal(1, s.countBlendCategoryReason(ctx, pool, stack.Borrower.Address(), "BLEND_DEBT", "REPAY"))
 	s.Assert().Equal(1, s.countBlendCategoryReason(ctx, pool, stack.Whale.Address(), "BLEND_BACKSTOP", "CREDIT"))
+
+	// blend_positions: reopener, closed and reopened inside one current-state window.
+	s.assertReopenerAfterReopen(ctx, pool, models, stack)
 
 	s.assertAllBlendPoolIDs(ctx, pool, stack.PoolID)
 
@@ -493,6 +542,32 @@ func (s *BlendMigrationTestSuite) runHistoryRebuild(ctx context.Context, pool *p
 	s.Require().Len(protocols, 1)
 	s.Assert().Equal(data.StatusSuccess, protocols[0].HistoryMigrationStatus)
 	s.Assert().Equal(data.StatusSuccess, protocols[0].CurrentStateMigrationStatus)
+}
+
+// assertReopenerAfterReopen asserts the reopener's XLM row after phase 1, which fully closed its
+// XLM supply and debt in one ledger and opened both again in a later one. The cost basis holds
+// only what was supplied and borrowed after the close.
+func (s *BlendMigrationTestSuite) assertReopenerAfterReopen(ctx context.Context, pool *pgxpool.Pool, models *data.Models, stack *infrastructure.BlendStack) {
+	reopener := stack.Reopener.Address()
+	positions, err := models.Blend.Positions.GetByAccount(ctx, reopener)
+	s.Require().NoError(err)
+	xlm := findPositionByIndex(positions, 1)
+	s.Require().NotNil(xlm)
+	s.Assert().Greater(parseBigIntStr(s.T(), xlm.SupplyBTokens).Sign(), 0)
+	s.Assert().Greater(parseBigIntStr(s.T(), xlm.LiabilityDTokens).Sign(), 0)
+	s.Assert().Zerof(parseBlendDecimalToBigInt(s.T(), xlm.NetSupplied).Cmp(big.NewInt(infrastructure.BlendReopenerResupplyXLM)),
+		"net_supplied should equal the supply made after the full close, got %s", xlm.NetSupplied)
+	s.Assert().Zerof(parseBlendDecimalToBigInt(s.T(), xlm.NetBorrowed).Cmp(big.NewInt(infrastructure.BlendReopenerReborrowXLM)),
+		"net_borrowed should equal the borrow made after the full close, got %s", xlm.NetBorrowed)
+
+	// The close paid out more than was supplied and repaid more than was borrowed, so a cost
+	// basis carried across it would differ from the amounts above by the accrued interest.
+	withdrawn := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_SUPPLY", "DEBIT")
+	s.Assert().Greaterf(withdrawn.Cmp(big.NewInt(infrastructure.BlendReopenerSupplyXLM)), 0,
+		"the full withdrawal should include accrued supply interest, got %s", withdrawn)
+	repaid := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_DEBT", "REPAY")
+	s.Assert().Greaterf(repaid.Cmp(big.NewInt(infrastructure.BlendReopenerBorrowXLM)), 0,
+		"the full repayment should include accrued debt interest, got %s", repaid)
 }
 
 // countNonBlendStateChanges counts the state changes owned by every namespace
@@ -630,9 +705,30 @@ func (s *BlendLiveIngestionTestSuite) TestBlendLiveIngestion() {
 	}, 90*time.Second, 5*time.Second, "expected 4 fresh blend_oracle_prices rows within 90s")
 
 	// ------------------------------------------------------------------
-	// Step 3: phase-2 ops, observing the whale's queued backstop position
-	// mid-flight (between queue and dequeue).
+	// Step 3: the reopener fully closes its XLM supply and debt and opens
+	// both again in a later ledger, with the closed row read in between.
+	// It runs before phase 2, whose USDC price crash leaves the reopener's
+	// USDC collateral too small to borrow against. Then phase-2 ops,
+	// observing the whale's queued backstop position mid-flight (between
+	// queue and dequeue).
 	// ------------------------------------------------------------------
+	var reopenerClosed *blenddata.Position
+	s.testEnv.Containers.SubmitBlendCloseAndReopen(ctx, s.T(), stack,
+		infrastructure.BlendReopenerLiveResupplyXLM, infrastructure.BlendReopenerLiveReborrowXLM, func() {
+			s.Require().Eventually(func() bool {
+				positions, posErr := models.Blend.Positions.GetByAccount(ctx, stack.Reopener.Address())
+				if posErr != nil {
+					return false
+				}
+				xlm := findPositionByIndex(positions, 1)
+				if xlm == nil || !isZeroAmount(xlm.SupplyBTokens) || !isZeroAmount(xlm.CollateralBTokens) || !isZeroAmount(xlm.LiabilityDTokens) {
+					return false
+				}
+				reopenerClosed = xlm
+				return true
+			}, 60*time.Second, time.Second, "live ingestion should index the reopener's full close")
+		})
+
 	var whaleQueuedPositions *wbtypes.BlendAccountPositions
 	s.testEnv.Containers.SubmitBlendPhase2Ops(ctx, s.T(), stack, func() {
 		s.Require().NoError(s.testEnv.Containers.WaitForIngestCatchup(ctx))
@@ -703,6 +799,18 @@ func (s *BlendLiveIngestionTestSuite) TestBlendLiveIngestion() {
 	// Step 11: post-liquidation positions (DB-level).
 	// ------------------------------------------------------------------
 	s.assertPostLiquidationPositions(ctx, models, stack)
+
+	// ------------------------------------------------------------------
+	// Step 12: reopener cost basis across the live close and reopen.
+	// ------------------------------------------------------------------
+	s.assertReopenerPositions(ctx, pool, models, stack, reopenerClosed)
+}
+
+// isZeroAmount reports whether a Blend integer column holds zero. It does not
+// fail the test, so it is safe inside an Eventually condition.
+func isZeroAmount(s string) bool {
+	n, ok := new(big.Int).SetString(s, 10)
+	return ok && n.Sign() == 0
 }
 
 // assertQueuedWhalePositions asserts the whale's backstop position while its
@@ -1010,4 +1118,59 @@ func (s *BlendLiveIngestionTestSuite) assertPostLiquidationPositions(ctx context
 	fillerUSDC := findPositionByIndex(fillerPositions, 0)
 	s.Require().NotNil(fillerUSDC)
 	s.Assert().Greater(parseBigIntStr(s.T(), fillerUSDC.CollateralBTokens).Sign(), 0)
+}
+
+// assertReopenerPositions asserts the reopener's XLM position across the live full close and
+// reopen. closed is the row read between the two transactions.
+func (s *BlendLiveIngestionTestSuite) assertReopenerPositions(ctx context.Context, pool *pgxpool.Pool, models *data.Models, stack *infrastructure.BlendStack, closed *blenddata.Position) {
+	reopener := stack.Reopener.Address()
+
+	// A side with no tokens left has no cost basis.
+	s.Require().NotNil(closed)
+	s.Assert().Zerof(parseBlendDecimalToBigInt(s.T(), closed.NetSupplied).Sign(),
+		"net_supplied should be 0 once the whole supply is withdrawn, got %s", closed.NetSupplied)
+	s.Assert().Zerof(parseBlendDecimalToBigInt(s.T(), closed.NetBorrowed).Sign(),
+		"net_borrowed should be 0 once the whole debt is repaid, got %s", closed.NetBorrowed)
+
+	// After the reopen, the cost basis holds only what was supplied and borrowed after the close.
+	positions, err := models.Blend.Positions.GetByAccount(ctx, reopener)
+	s.Require().NoError(err)
+	xlm := findPositionByIndex(positions, 1)
+	s.Require().NotNil(xlm)
+	s.Assert().Zerof(parseBlendDecimalToBigInt(s.T(), xlm.NetSupplied).Cmp(big.NewInt(infrastructure.BlendReopenerLiveResupplyXLM)),
+		"net_supplied should equal the supply made after the full close, got %s", xlm.NetSupplied)
+	s.Assert().Zerof(parseBlendDecimalToBigInt(s.T(), xlm.NetBorrowed).Cmp(big.NewInt(infrastructure.BlendReopenerLiveReborrowXLM)),
+		"net_borrowed should equal the borrow made after the full close, got %s", xlm.NetBorrowed)
+
+	// Interest the close realized: what it paid out and repaid beyond phase 1's reopen amounts.
+	withdrawn := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_SUPPLY", "DEBIT")
+	realizedEarned := new(big.Int).Sub(withdrawn, big.NewInt(infrastructure.BlendReopenerResupplyXLM))
+	s.Require().Greaterf(realizedEarned.Sign(), 0, "the full withdrawal should include accrued supply interest, got %s", withdrawn)
+	repaid := latestBlendChange(ctx, s.T(), pool, reopener, "BLEND_DEBT", "REPAY")
+	realizedPaid := new(big.Int).Sub(repaid, big.NewInt(infrastructure.BlendReopenerReborrowXLM))
+	s.Require().Greaterf(realizedPaid.Sign(), 0, "the full repayment should include accrued debt interest, got %s", repaid)
+
+	// GraphQL interest covers the reopened position only: small amounts accruing since the reopen
+	// at low utilization, far below what the close realized. A cost basis carried across the
+	// close would report at least the realized amount.
+	gqlPositions, err := s.testEnv.WBClient.GetAccountBlendPositions(ctx, reopener)
+	s.Require().NoError(err)
+	s.Require().NotNil(gqlPositions)
+	s.Require().Len(gqlPositions.Pools, 1)
+	xlmPos := findReservePositionByAsset(gqlPositions.Pools[0].Reserves, stack.XLMTokenID)
+	s.Require().NotNil(xlmPos)
+	s.Assert().Greater(parseBigIntStr(s.T(), xlmPos.SuppliedTokens).Sign(), 0)
+	s.Assert().Greater(parseBigIntStr(s.T(), xlmPos.BorrowedTokens).Sign(), 0)
+
+	earned := parseBigIntStr(s.T(), xlmPos.InterestEarned)
+	// Minting bTokens and valuing them each round down, so a fresh supply can read up to 2
+	// stroops below its deposit.
+	s.Assert().GreaterOrEqualf(earned.Cmp(big.NewInt(-2)), 0, "interestEarned %s", earned)
+	s.Assert().Lessf(new(big.Int).Mul(earned, big.NewInt(2)).Cmp(realizedEarned), 0,
+		"interestEarned %s should be under half the interest the close realized (%s)", earned, realizedEarned)
+
+	paid := parseBigIntStr(s.T(), xlmPos.InterestPaid)
+	s.Assert().GreaterOrEqualf(paid.Sign(), 0, "interestPaid %s", paid)
+	s.Assert().Lessf(new(big.Int).Mul(paid, big.NewInt(2)).Cmp(realizedPaid), 0,
+		"interestPaid %s should be under half the interest the close realized (%s)", paid, realizedPaid)
 }

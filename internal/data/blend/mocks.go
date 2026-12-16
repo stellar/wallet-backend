@@ -43,13 +43,8 @@ func (m *PositionModelMock) BatchUpsertSnapshots(ctx context.Context, dbTx pgx.T
 	return args.Error(0)
 }
 
-func (m *PositionModelMock) BatchApplyNetDeltas(ctx context.Context, dbTx pgx.Tx, deltas []PositionNetDelta) error {
-	args := m.Called(ctx, dbTx, deltas)
-	return args.Error(0)
-}
-
-func (m *PositionModelMock) ApplyAuctionAdjustments(ctx context.Context, dbTx pgx.Tx, adjs []PositionAuctionAdjustment) error {
-	args := m.Called(ctx, dbTx, adjs)
+func (m *PositionModelMock) BatchApplyCostBasis(ctx context.Context, dbTx pgx.Tx, updates []PositionBasisUpdate) error {
+	args := m.Called(ctx, dbTx, updates)
 	return args.Error(0)
 }
 
@@ -112,6 +107,14 @@ func (m *ReserveModelMock) BatchUpdateData(ctx context.Context, dbTx pgx.Tx, row
 func (m *ReserveModelMock) BatchUpdateConfig(ctx context.Context, dbTx pgx.Tx, rows []ReserveConfigUpdate) error {
 	args := m.Called(ctx, dbTx, rows)
 	return args.Error(0)
+}
+
+func (m *ReserveModelMock) GetAssetIndexes(ctx context.Context, dbTx pgx.Tx, poolIDs []string) ([]ReserveAssetIndex, error) {
+	args := m.Called(ctx, dbTx, poolIDs)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]ReserveAssetIndex), args.Error(1)
 }
 
 // BackstopPositionModelMock mocks BackstopPositionModelInterface.

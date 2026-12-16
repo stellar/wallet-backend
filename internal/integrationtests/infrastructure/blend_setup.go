@@ -53,6 +53,10 @@ type BlendStack struct {
 
 	Whale, Supplier, Borrower, Filler *keypair.Full
 
+	// Reopener fully closes its XLM supply and XLM debt and opens both again in a later
+	// ledger, once in phase 1 and once under live ingestion.
+	Reopener *keypair.Full
+
 	BLNDTokenID, USDCTokenID, XLMTokenID string
 
 	CometFactoryID, CometID, OracleID, EmitterID string
@@ -148,11 +152,12 @@ func (s *SharedContainers) SetupBlendStack(ctx context.Context, t *testing.T, rp
 		Supplier:    keypair.MustRandom(),
 		Borrower:    keypair.MustRandom(),
 		Filler:      keypair.MustRandom(),
+		Reopener:    keypair.MustRandom(),
 		PoolName:    "TestPool",
 	}
 
-	s.CreateAndFundAccounts(ctx, t, []*keypair.Full{stack.Whale, stack.Supplier, stack.Borrower, stack.Filler})
-	log.Ctx(ctx).Info("✅ Funded Blend actor accounts (whale, supplier, borrower, filler)")
+	s.CreateAndFundAccounts(ctx, t, []*keypair.Full{stack.Whale, stack.Supplier, stack.Borrower, stack.Filler, stack.Reopener})
+	log.Ctx(ctx).Info("✅ Funded Blend actor accounts (whale, supplier, borrower, filler, reopener)")
 
 	// ---------------------------------------------------------------------------------------
 	// Assets: BLND (new classic asset), USDC (reused), XLM (reused).
@@ -171,7 +176,7 @@ func (s *SharedContainers) SetupBlendStack(ctx context.Context, t *testing.T, rp
 	stack.USDCTokenID = s.usdcContractAddress
 	stack.XLMTokenID = nativeAssetContractAddress(t)
 
-	// Trustlines + mints: whale gets 500,100 BLND + 12,501 USDC; supplier/borrower/filler get
+	// Trustlines + mints: whale gets 500,100 BLND + 12,501 USDC; supplier/borrower/filler/reopener get
 	// 5,000 USDC each plus an empty BLND trustline — BLND is a classic-asset SAC, so a G-account
 	// cannot receive claimed BLND emissions (pool.claim pays out via transfer_from) without a
 	// classic trustline. One batched transaction, mirroring createUSDCTrustlines.
@@ -182,14 +187,14 @@ func (s *SharedContainers) SetupBlendStack(ctx context.Context, t *testing.T, rp
 		&txnbuild.ChangeTrust{Line: txnbuild.ChangeTrustAssetWrapper{Asset: usdcAsset}, Limit: DefaultTrustlineLimit, SourceAccount: stack.Whale.Address()},
 		&txnbuild.Payment{Destination: stack.Whale.Address(), Amount: "12501", Asset: usdcAsset, SourceAccount: s.masterKeyPair.Address()},
 	}
-	for _, actor := range []*keypair.Full{stack.Supplier, stack.Borrower, stack.Filler} {
+	for _, actor := range []*keypair.Full{stack.Supplier, stack.Borrower, stack.Filler, stack.Reopener} {
 		fundOps = append(fundOps,
 			&txnbuild.ChangeTrust{Line: txnbuild.ChangeTrustAssetWrapper{Asset: blndAsset}, Limit: DefaultTrustlineLimit, SourceAccount: actor.Address()},
 			&txnbuild.ChangeTrust{Line: txnbuild.ChangeTrustAssetWrapper{Asset: usdcAsset}, Limit: DefaultTrustlineLimit, SourceAccount: actor.Address()},
 			&txnbuild.Payment{Destination: actor.Address(), Amount: "5000", Asset: usdcAsset, SourceAccount: s.masterKeyPair.Address()},
 		)
 	}
-	_, err = executeClassicOperation(ctx, t, s, fundOps, []*keypair.Full{s.masterKeyPair, stack.Whale, stack.Supplier, stack.Borrower, stack.Filler})
+	_, err = executeClassicOperation(ctx, t, s, fundOps, []*keypair.Full{s.masterKeyPair, stack.Whale, stack.Supplier, stack.Borrower, stack.Filler, stack.Reopener})
 	require.NoError(t, err, "funding Blend actors with BLND/USDC")
 	log.Ctx(ctx).Info("✅ Funded Blend actors with BLND/USDC trustlines and balances")
 

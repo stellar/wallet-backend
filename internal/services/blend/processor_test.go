@@ -317,7 +317,7 @@ func TestProcessLedger_SkipsUntrackedContracts(t *testing.T) {
 
 	assert.Empty(t, p.stagedStateChanges)
 	assert.Empty(t, p.stagedReserves)
-	assert.Empty(t, p.stagedNetDeltas)
+	assert.Empty(t, p.stagedBasisOps)
 	assert.Empty(t, p.stagedPositions)
 	assert.Empty(t, p.stagedPools)
 }
@@ -414,7 +414,7 @@ func TestProcessLedger_StagingModes(t *testing.T) {
 		require.NoError(t, p.ProcessLedger(ctx, buildInput(services.StagingModeHistory)))
 		assert.NotEmpty(t, p.stagedStateChanges)
 		assert.Empty(t, p.stagedReserves)
-		assert.Empty(t, p.stagedNetDeltas)
+		assert.Empty(t, p.stagedBasisOps)
 
 		// No current-state model call is expected; PersistCurrentState must be a
 		// silent no-op given nothing was staged for it.
@@ -426,7 +426,7 @@ func TestProcessLedger_StagingModes(t *testing.T) {
 		require.NoError(t, p.ProcessLedger(ctx, buildInput(services.StagingModeCurrentState)))
 		assert.Empty(t, p.stagedStateChanges)
 		assert.NotEmpty(t, p.stagedReserves)
-		assert.NotEmpty(t, p.stagedNetDeltas)
+		assert.NotEmpty(t, p.stagedBasisOps)
 
 		// BatchCopy must never be called: PersistHistory returns early on an
 		// empty staged slice.
@@ -436,7 +436,8 @@ func TestProcessLedger_StagingModes(t *testing.T) {
 		// staged ResConfig without ResData, so the reserve goes through the
 		// config-only partial update, not a full-row upsert.
 		m.reserves.On("BatchUpdateConfig", mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-		m.positions.On("BatchApplyNetDeltas", mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		m.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Once()
+		m.positions.On("BatchApplyCostBasis", mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 		require.NoError(t, p.PersistCurrentState(ctx, nil))
 	})
 }
@@ -653,8 +654,7 @@ func TestProcessLedger_BackstopClaimAutoRestake(t *testing.T) {
 	// Auto-restake deposits mint backstop shares (not a cost-basis position),
 	// and the claim folds only the per-backstop claimed-total accumulator —
 	// neither stages a net-delta or auction fold.
-	assert.Empty(t, p.stagedNetDeltas)
-	assert.Empty(t, p.stagedAuctionAdjs)
+	assert.Empty(t, p.stagedBasisOps)
 
 	require.Len(t, p.stagedBackstopClaims, 1)
 	assert.Empty(t, p.stagedPoolClaims, "an auto-restake deposit is not a pool-source claim")
@@ -903,7 +903,7 @@ func TestProcessLedger_StagesEntries(t *testing.T) {
 	require.Len(t, p.stagedBackstopPools, 1)
 	require.Len(t, p.stagedBackstopPositions, 1)
 	require.Len(t, p.stagedUserEmissions, 2) // pool UserEmis + backstop UEmisData
-	require.Len(t, p.stagedNetDeltas, 1)
+	require.Len(t, p.stagedBasisOps, 1)
 
 	var order []string
 	recordOrder := func(name string) func(mock.Arguments) {
@@ -921,15 +921,17 @@ func TestProcessLedger_StagesEntries(t *testing.T) {
 	m.reserves.On("BatchUpsert", mock.Anything, mock.Anything, mock.MatchedBy(func(rows []blenddata.Reserve) bool {
 		return len(rows) == 1 && rows[0].ReserveIndex == 0 && rows[0].BRate == "1050000000000"
 	})).Run(recordOrder("reserves.BatchUpsert")).Return(nil).Once()
+	m.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).
+		Run(recordOrder("reserves.GetAssetIndexes")).Return(nil, nil).Once()
 
 	m.positions.On("ZeroAbsentReserves", mock.Anything, mock.Anything, mock.Anything).
 		Run(recordOrder("positions.ZeroAbsentReserves")).Return(nil).Once()
 	m.positions.On("BatchUpsertSnapshots", mock.Anything, mock.Anything, mock.MatchedBy(func(rows []blenddata.PositionSnapshot) bool {
 		return len(rows) == 1 && rows[0].SupplyBTokens == "500"
 	})).Run(recordOrder("positions.BatchUpsertSnapshots")).Return(nil).Once()
-	m.positions.On("BatchApplyNetDeltas", mock.Anything, mock.Anything, mock.MatchedBy(func(rows []blenddata.PositionNetDelta) bool {
-		return len(rows) == 1 && rows[0].NetSuppliedDelta == "1000"
-	})).Run(recordOrder("positions.BatchApplyNetDeltas")).Return(nil).Once()
+	m.positions.On("BatchApplyCostBasis", mock.Anything, mock.Anything, mock.MatchedBy(func(rows []blenddata.PositionBasisUpdate) bool {
+		return len(rows) == 1 && applyBasisChange(t, big.NewInt(0), rows[0].Supplied).Cmp(big.NewInt(1000)) == 0
+	})).Run(recordOrder("positions.BatchApplyCostBasis")).Return(nil).Once()
 
 	m.backstopPositions.On("BatchUpsert", mock.Anything, mock.Anything, mock.MatchedBy(func(rows []blenddata.BackstopPosition) bool {
 		return len(rows) == 1 && rows[0].Shares == "300"
@@ -951,20 +953,24 @@ func TestProcessLedger_StagesEntries(t *testing.T) {
 
 	require.NoError(t, p.PersistCurrentState(ctx, nil))
 
-	// Persist order: reserves must land before positions.BatchApplyNetDeltas —
-	// the net-delta SQL resolves asset -> reserve_index via blend_reserves.
-	reserveIdx, netDeltaIdx := -1, -1
+	// Persist order: reserves must land before positions.BatchApplyCostBasis —
+	// the cost-basis SQL resolves asset -> reserve_index via blend_reserves.
+	reserveIdx, indexReadIdx, netDeltaIdx := -1, -1, -1
 	for i, name := range order {
 		switch name {
 		case "reserves.BatchUpsert":
 			reserveIdx = i
-		case "positions.BatchApplyNetDeltas":
+		case "reserves.GetAssetIndexes":
+			indexReadIdx = i
+		case "positions.BatchApplyCostBasis":
 			netDeltaIdx = i
 		}
 	}
 	require.NotEqual(t, -1, reserveIdx)
+	require.NotEqual(t, -1, indexReadIdx)
 	require.NotEqual(t, -1, netDeltaIdx)
-	assert.Less(t, reserveIdx, netDeltaIdx, "reserves must persist before positions net-deltas are applied")
+	assert.Less(t, reserveIdx, indexReadIdx, "reserves must persist before their indexes are read for the cost-basis fold")
+	assert.Less(t, indexReadIdx, netDeltaIdx, "the cost basis is folded before it is applied")
 }
 
 func TestProcessLedger_StagesHistory(t *testing.T) {
@@ -1088,8 +1094,7 @@ func TestProcessLedger_StagesHistory(t *testing.T) {
 	}
 
 	// History-only mode must never touch current-state maps.
-	assert.Empty(t, p.stagedNetDeltas)
-	assert.Empty(t, p.stagedAuctionAdjs)
+	assert.Empty(t, p.stagedBasisOps)
 
 	m.stateChanges.On("BatchCopy", mock.Anything, mock.Anything, mock.MatchedBy(func(scs []types.StateChange) bool {
 		return len(scs) == 7
@@ -1130,11 +1135,11 @@ type posOp struct {
 	snapshot blenddata.PositionSnapshot
 }
 
-// captured accumulates the position-model calls and net-delta rows a
+// captured accumulates the position-model calls and cost-basis updates a
 // processor run makes, in invocation order, for batch-equivalence comparison.
 type captured struct {
-	posLog       []posOp
-	netDeltaRows []blenddata.PositionNetDelta
+	posLog    []posOp
+	basisRows []blenddata.PositionBasisUpdate
 }
 
 // wireCaptures stubs m's methods to append into c instead of asserting call
@@ -1154,24 +1159,48 @@ func wireCaptures(m *blenddata.PositionModelMock, c *captured) {
 				c.posLog = append(c.posLog, posOp{snapshot: r})
 			}
 		}).Return(nil)
-	m.On("BatchApplyNetDeltas", mock.Anything, mock.Anything, mock.Anything).Maybe().
+	m.On("BatchApplyCostBasis", mock.Anything, mock.Anything, mock.Anything).Maybe().
 		Run(func(args mock.Arguments) {
-			c.netDeltaRows = append(c.netDeltaRows, args.Get(2).([]blenddata.PositionNetDelta)...)
+			c.basisRows = append(c.basisRows, args.Get(2).([]blenddata.PositionBasisUpdate)...)
 		}).Return(nil)
-	m.On("ApplyAuctionAdjustments", mock.Anything, mock.Anything, mock.Anything).Maybe().Return(nil)
 }
 
 // netState is the reduced (DB-visible) cost-basis state for one netKey after
-// sequentially applying a series of PositionNetDelta rows.
+// sequentially applying a series of PositionBasisUpdate rows.
 type netState struct {
 	supplied, borrowed *big.Int
 }
 
-// reduceNetDeltas simulates blend_positions.BatchApplyNetDeltas' SQL
-// (supplied sums; borrowed sums, or resets to the delta when ZeroBorrowed)
-// applied in rows' order, so both a one-window and a two-window run's
-// captured rows can be compared for the same DB-visible end state.
-func reduceNetDeltas(rows []blenddata.PositionNetDelta) map[netKey]*netState {
+// applyBasisChange simulates one column of blend_positions.BatchApplyCostBasis'
+// SQL with the reserve's rate at 1: round(stored × Factor + Add + AddTokens).
+func applyBasisChange(t *testing.T, stored *big.Int, c blenddata.BasisChange) *big.Int {
+	t.Helper()
+	parse := func(v string) *big.Rat {
+		r, ok := new(big.Rat).SetString(v)
+		require.True(t, ok, "unparseable decimal %q", v)
+		return r
+	}
+	v := new(big.Rat).Mul(new(big.Rat).SetInt(stored), parse(c.Factor))
+	v.Add(v, parse(c.Add))
+	v.Add(v, parse(c.AddTokens))
+	// round() on a numeric rounds half away from zero: add a half toward the
+	// value's sign, then truncate (Quo truncates toward zero).
+	half := big.NewRat(1, 2)
+	if v.Sign() < 0 {
+		half.Neg(half)
+	}
+	v.Add(v, half)
+	rounded := new(big.Int).Quo(v.Num(), v.Denom())
+	// Through its decimal form, so a zero result compares equal to big.NewInt(0).
+	out, _ := new(big.Int).SetString(rounded.String(), 10)
+	return out
+}
+
+// reduceBasisUpdates applies rows in order to cost bases that start at zero, so
+// both a one-window and a two-window run's captured rows can be compared for
+// the same DB-visible end state.
+func reduceBasisUpdates(t *testing.T, rows []blenddata.PositionBasisUpdate) map[netKey]*netState {
+	t.Helper()
 	state := map[netKey]*netState{}
 	for _, r := range rows {
 		key := netKey{Pool: r.Pool, User: r.User, Asset: r.Asset}
@@ -1180,18 +1209,8 @@ func reduceNetDeltas(rows []blenddata.PositionNetDelta) map[netKey]*netState {
 			s = &netState{supplied: big.NewInt(0), borrowed: big.NewInt(0)}
 			state[key] = s
 		}
-		if supDelta, parsed := new(big.Int).SetString(r.NetSuppliedDelta, 10); parsed {
-			s.supplied.Add(s.supplied, supDelta)
-		}
-		borDelta, parsed := new(big.Int).SetString(r.NetBorrowedDelta, 10)
-		if !parsed {
-			continue
-		}
-		if r.ZeroBorrowed {
-			s.borrowed.Set(borDelta)
-		} else {
-			s.borrowed.Add(s.borrowed, borDelta)
-		}
+		s.supplied = applyBasisChange(t, s.supplied, r.Supplied)
+		s.borrowed = applyBasisChange(t, s.borrowed, r.Borrowed)
 	}
 	return state
 }
@@ -1221,8 +1240,8 @@ func reducePositions(log []posOp) map[blenddata.PoolUserKey]map[int32]blenddata.
 // persisting each ledger individually. Three scenarios, folded across two
 // ledgers (L1, L2):
 //
-//	(a) user1 supplies 100 in L1 and withdraws 40 in L2 (net-supplied delta
-//	    sums to 60 either way) and is re-snapshotted in L2.
+//	(a) user1 supplies 100 in L1 and withdraws 38 of its 98 bTokens in L2,
+//	    leaving 60: 60/98 of the cost basis of 100 stays either way.
 //	(b) user2 borrows 500 in L1 and defaults (bad_debt) in L2 — the
 //	    zero-then-add fold must land on the same final (zero) borrowed value
 //	    whether folded together or applied via two separate persists.
@@ -1289,9 +1308,11 @@ func TestBatchEquivalence(t *testing.T) {
 	}
 
 	// One window: fold L1+L2, persist once.
+	reserveIndexes := []blenddata.ReserveAssetIndex{{Pool: poolAddr, Asset: asset1, ReserveIndex: 0}}
 	pOne, mOne := newFullTestProcessor(t)
 	var oneCap captured
 	wireCaptures(mOne.positions, &oneCap)
+	mOne.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).Return(reserveIndexes, nil)
 	require.NoError(t, pOne.ProcessLedger(ctx, l1))
 	require.NoError(t, pOne.ProcessLedger(ctx, l2))
 	require.NoError(t, pOne.PersistCurrentState(ctx, nil))
@@ -1300,6 +1321,7 @@ func TestBatchEquivalence(t *testing.T) {
 	pTwo, mTwo := newFullTestProcessor(t)
 	var twoCap captured
 	wireCaptures(mTwo.positions, &twoCap)
+	mTwo.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).Return(reserveIndexes, nil)
 	require.NoError(t, pTwo.ProcessLedger(ctx, l1))
 	require.NoError(t, pTwo.PersistCurrentState(ctx, nil))
 	pTwo.Reset()
@@ -1307,15 +1329,15 @@ func TestBatchEquivalence(t *testing.T) {
 	require.NoError(t, pTwo.PersistCurrentState(ctx, nil))
 
 	// (a) + (b): net-delta end state must match regardless of window split.
-	oneNet := reduceNetDeltas(oneCap.netDeltaRows)
-	twoNet := reduceNetDeltas(twoCap.netDeltaRows)
+	oneNet := reduceBasisUpdates(t, oneCap.basisRows)
+	twoNet := reduceBasisUpdates(t, twoCap.basisRows)
 
 	key1 := netKey{Pool: poolAddr, User: user1, Asset: asset1}
 	require.Contains(t, oneNet, key1)
 	require.Contains(t, twoNet, key1)
 	assert.Equal(t, 0, oneNet[key1].supplied.Cmp(twoNet[key1].supplied),
-		"(a) net-supplied (100-40=60) must match whether folded in one window or two")
-	assert.Equal(t, big.NewInt(60), oneNet[key1].supplied)
+		"(a) net-supplied (100 × 60/98 = 61) must match whether folded in one window or two")
+	assert.Equal(t, big.NewInt(61), oneNet[key1].supplied)
 
 	key2 := netKey{Pool: poolAddr, User: user2, Asset: asset1}
 	require.Contains(t, oneNet, key2)
@@ -1405,13 +1427,15 @@ func TestProcessLedger_FoldsEventGroupsInOpOrder(t *testing.T) {
 		p, m := newFullTestProcessor(t)
 		var cap captured
 		wireCaptures(m.positions, &cap)
+		m.reserves.On("GetAssetIndexes", mock.Anything, mock.Anything, mock.Anything).Return(nil, nil)
 		require.NoError(t, p.ProcessLedger(ctx, input))
 		require.NoError(t, p.PersistCurrentState(ctx, nil))
 
-		require.Len(t, cap.netDeltaRows, 1, "run %d: the staged fold pre-aggregates to one row per key", run)
-		row := cap.netDeltaRows[0]
-		assert.True(t, row.ZeroBorrowed, "run %d: a bad_debt occurred, so the row must reset before adding", run)
-		assert.Equal(t, "512", row.NetBorrowedDelta,
+		require.Len(t, cap.basisRows, 1, "run %d: the staged fold combines to one row per key", run)
+		// A stored basis of 1000 must be wiped by the bad_debts, leaving only
+		// what was borrowed after the last one.
+		got := applyBasisChange(t, big.NewInt(1000), cap.basisRows[0].Borrowed)
+		assert.Equal(t, big.NewInt(512), got,
 			"run %d: only the final borrow (tx 6, op 0) survives the last bad_debt (tx 5, op 2) in chain order", run)
 	}
 }
@@ -1819,8 +1843,7 @@ func TestNewProcessor(t *testing.T) {
 		// explicit Reset call first.
 		assert.NotNil(t, p.stagedPools)
 		assert.NotNil(t, p.stagedPositions)
-		assert.NotNil(t, p.stagedNetDeltas)
-		assert.NotNil(t, p.stagedAuctionAdjs)
+		assert.NotNil(t, p.stagedBasisOps)
 		assert.NotNil(t, p.stagedReserves)
 		assert.NotNil(t, p.stagedBackstopPositions)
 		assert.NotNil(t, p.stagedBackstopPools)
