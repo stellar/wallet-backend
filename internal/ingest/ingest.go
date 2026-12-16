@@ -324,7 +324,7 @@ func setupDeps(ctx context.Context, cfg Configs) (services.IngestService, func()
 	// flush instead of each taking the full amount.
 	backfillWorkers := backfillWorkerCount(cfg)
 	perWorkerCfg := cfg
-	perWorkerCfg.Datastore = cfg.Datastore.splitAcross(backfillWorkers)
+	perWorkerCfg.Datastore = cfg.Datastore.SplitAcross(backfillWorkers)
 	perWorkerCfg.BackfillDBInsertBatchSize = cfg.BackfillDBInsertBatchSize / backfillWorkers
 	if cfg.IngestionMode == services.IngestionModeBackfill {
 		if requested := services.BackfillWorkerCount(cfg.BackfillWorkers); backfillWorkers < requested {

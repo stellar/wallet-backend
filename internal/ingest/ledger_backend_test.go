@@ -117,7 +117,7 @@ func TestDatastoreConfig_dataStoreConfig(t *testing.T) {
 	})
 }
 
-func TestDatastoreConfig_splitAcross(t *testing.T) {
+func TestDatastoreConfig_SplitAcross(t *testing.T) {
 	testCases := []struct {
 		name           string
 		cfg            DatastoreConfig
@@ -133,7 +133,7 @@ func TestDatastoreConfig_splitAcross(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := tc.cfg.splitAcross(tc.n)
+			got := tc.cfg.SplitAcross(tc.n)
 			assert.Equal(t, tc.wantBufferSize, got.BufferSize)
 			assert.Equal(t, tc.wantNumWorkers, got.NumWorkers)
 			assert.LessOrEqual(t, got.NumWorkers, got.BufferSize, "newDatastoreBackend requires NumWorkers <= BufferSize")

@@ -16,6 +16,7 @@ For operators and developers who run `wallet-backend`. Lists every flag and envi
 - [migrate](#migrate)
 - [protocol-setup](#protocol-setup)
 - [protocol-migrate](#protocol-migrate)
+- [data-migrate](#data-migrate)
 - [version](#version)
 - [Validation rules](#validation-rules)
 - [Network presets](#network-presets)
@@ -95,7 +96,7 @@ Reads ledgers and writes transactions, operations, state changes, and balances t
 | `--datastore-bucket-path` | `DATASTORE_BUCKET_PATH` | (none) | when `datastore` | Bucket and path that hold the exported ledgers |
 | `--datastore-region` | `DATASTORE_REGION` | `us-east-2` | no | AWS region of the bucket. Empty uses the AWS default chain |
 | `--datastore-endpoint-url` | `DATASTORE_ENDPOINT_URL` | (none) | no | Custom S3 endpoint. Empty uses the AWS endpoint |
-| `--datastore-buffer-size` | `DATASTORE_BUFFER_SIZE` | `100` | no | Ledger files to prefetch. In backfill mode, the total shared across the backfill workers |
+| `--datastore-buffer-size` | `DATASTORE_BUFFER_SIZE` | `100` | no | Ledger files to prefetch. In backfill mode, the total shared across the backfill workers. In a `data-migrate run`, the total shared across its workers |
 | `--datastore-num-workers` | `DATASTORE_NUM_WORKERS` | `10` | no | Concurrent file download workers. In backfill mode, shared across the backfill workers, with at least 2 per worker |
 | `--datastore-retry-limit` | `DATASTORE_RETRY_LIMIT` | `3` | no | Retries for a failed file download |
 | `--datastore-retry-wait` | `DATASTORE_RETRY_WAIT` | `5s` | no | Wait between download retries, as a Go duration |
@@ -180,6 +181,22 @@ Builds protocol data from ledgers. `protocol-migrate history` fills protocol his
 | `--rebuild` | no env var | `false` | no | Delete the protocol's rows and rebuild them. Destructive: queries return partial data until the rebuild reaches the live tip |
 | `--start-ledger` | no env var | `0` | yes, `current-state` only | First ledger for `current-state`. `history` does not take it |
 
+## data-migrate
+
+Rewrites history rows ingested before a release changed them. See [data migrations](data-migrations.md).
+
+`data-migrate run <name> [<name>...]` takes `--database-url`, `--log-level`, and `--network-passphrase` from the shared options, and every `--datastore-*` option from [Ledger source](#ledger-source) with the same env vars and defaults. It takes one or more migration names.
+
+| Flag | Env var | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `--rpc-url` | `RPC_URL` | (none) | when `rpc` | Stellar RPC URL |
+| `--ledger-backend-type` | `LEDGER_BACKEND_TYPE` | `rpc` | no | `rpc` or `datastore`. Use `datastore` for history older than the RPC retention window |
+| `--get-ledgers-limit` | `GET_LEDGERS_LIMIT` | `10` | no | Ledgers per RPC request. Ignored for `datastore` |
+| `--metrics-port` | no env var | `0` | no | Port for Prometheus `/metrics`. `0` disables it |
+| `--data-migration-workers` | `DATA_MIGRATION_WORKERS` | `1` | no | Workers that rewrite history at the same time. Each worker adds one reader on the ledger source and one writer on the database. From 1 to 10: the run's database pool has 12 connections, one per worker plus two the run holds |
+
+`data-migrate status` takes only `--database-url`.
+
 ## version
 
 Prints the version, build commit, and Go version. Takes no options.
@@ -206,6 +223,9 @@ Each command checks these at startup and exits with the quoted error.
 - **Datastore without bucket in protocol-migrate.** `protocol-migrate` fails with `--datastore-bucket-path is required when --ledger-backend-type=datastore`.
 - **Unknown backend in protocol-migrate.** `protocol-migrate` fails with `invalid --ledger-backend-type "<value>", must be 'rpc' or 'datastore'`.
 - **Missing start ledger.** `protocol-migrate current-state` fails with `--start-ledger is required and must be > 0`.
+- **Backend checks in data-migrate.** `data-migrate run` fails with the same three backend errors as `protocol-migrate`: `--rpc-url is required when --ledger-backend-type=rpc`, `--datastore-bucket-path is required when --ledger-backend-type=datastore`, and `invalid --ledger-backend-type "<value>", must be 'rpc' or 'datastore'`.
+- **Workers out of range.** `data-migrate run` fails with `--data-migration-workers must be at least 1, got <value>` or `--data-migration-workers must be at most 10: the run's database pool has 12 connections, one per worker plus 2 the run holds, got <value>`.
+- **Unknown data migration.** `data-migrate run` fails with `unknown data migration "<name>", known: <names>`.
 - **Bad duration.** The `--db-max-conn-*` and `--datastore-retry-wait` options fail with `<name> cannot be empty` or `couldn't parse duration in <name>: <cause>`.
 - **Bad log level.** `--log-level` fails with `couldn't parse log level in log-level: <cause>`.
 - **Bad auth key.** `serve` rejects an invalid Stellar address in `--client-auth-public-keys` with `validating public key "<key>" in client-auth-public-keys: <cause>`.
@@ -231,6 +251,7 @@ Each command checks these at startup and exits with the quoted error.
 | `cmd/migrate.go` | `migrate up` and `migrate down` |
 | `cmd/protocol_setup.go` | `protocol-setup` options and the protocol ID check |
 | `cmd/protocol_migrate.go` | `protocol-migrate` options and backend checks |
+| `cmd/data_migrate.go` | `data-migrate` options and backend checks |
 | `cmd/version.go` | `version` output |
 | `cmd/utils/custom_set_value.go` | Parsing for log level, durations, and auth keys |
 | `internal/ingest/timescaledb.go` | How live ingest applies the TimescaleDB policy options |
