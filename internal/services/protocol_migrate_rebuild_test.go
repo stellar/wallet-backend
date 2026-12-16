@@ -53,7 +53,7 @@ func (p *testWipeFailingProcessor) WipeCurrentState(_ context.Context, _ pgx.Tx)
 	return fmt.Errorf("simulated wipe failure")
 }
 
-// TestCurrentStateRebuild pins the --rebuild path of the current-state engine:
+// TestCurrentStateRebuild pins the --redo path of the current-state engine:
 // which protocols validate re-admits, that the wipe runs before any folding,
 // and that the cursor reset and the row wipe share one transaction.
 func TestCurrentStateRebuild(t *testing.T) {

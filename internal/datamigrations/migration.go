@@ -10,7 +10,7 @@
 //
 // Each ledger must be rewritable on its own, from that ledger's data alone. State that
 // depends on earlier ledgers (running totals such as protocol balances) is rebuilt by
-// `protocol-migrate current-state --rebuild` instead.
+// `data-migrate run <protocol>-current-state --redo` instead.
 package datamigrations
 
 import (
@@ -78,12 +78,6 @@ func OnRequest() []Migration {
 // IsOnRequest reports whether the named migration is turned on by running it.
 func IsOnRequest(name string) bool {
 	return slices.ContainsFunc(onRequest, func(m Migration) bool { return m.Name() == name })
-}
-
-// Preparer is implemented by a migration that has a condition to check before a run
-// starts it.
-type Preparer interface {
-	Prepare(ctx context.Context, deps Deps) error
 }
 
 // Find returns the migration with the given name.

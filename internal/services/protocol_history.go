@@ -21,6 +21,12 @@ func ProtocolHistoryMigrationName(protocolID string) string {
 	return strings.ToLower(protocolID) + "-history"
 }
 
+// ProtocolCurrentStateMigrationName is the name `data-migrate run` builds a protocol's
+// current state under, for example sep41-current-state.
+func ProtocolCurrentStateMigrationName(protocolID string) string {
+	return strings.ToLower(protocolID) + "-current-state"
+}
+
 // protocolHistory is the data migration that writes one protocol's state_changes rows
 // for the ledgers below its boundary. Live ingestion writes them from the boundary on.
 //
@@ -86,22 +92,6 @@ func enabledProtocolHistories(ctx context.Context, models *data.Models, protocol
 func (m *protocolHistory) Name() string { return ProtocolHistoryMigrationName(m.protocolID) }
 
 func (m *protocolHistory) Tables() []string { return []string{"state_changes"} }
-
-// Prepare refuses to start before the protocol's contracts are classified: history
-// written against an incomplete membership has no rows for the missing contracts.
-func (m *protocolHistory) Prepare(ctx context.Context, deps datamigrations.Deps) error {
-	protocols, err := deps.Models.Protocols.GetByIDs(ctx, []string{m.protocolID})
-	if err != nil {
-		return fmt.Errorf("reading protocol %s: %w", m.protocolID, err)
-	}
-	if len(protocols) == 0 {
-		return fmt.Errorf("protocol %s is not registered: run the schema migrations first", m.protocolID)
-	}
-	if protocols[0].ClassificationStatus != data.StatusSuccess {
-		return fmt.Errorf("the contracts of protocol %s are not classified (status %s): run protocol-setup first", m.protocolID, protocols[0].ClassificationStatus)
-	}
-	return nil
-}
 
 func (m *protocolHistory) Extract(ctx context.Context, deps datamigrations.Deps, ledger xdr.LedgerCloseMeta) ([]any, error) {
 	seq := ledger.LedgerSequence()

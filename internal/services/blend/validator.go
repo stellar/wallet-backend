@@ -285,8 +285,8 @@ func matchBackstopSpec(contractSpec []xdr.ScSpecEntry) bool {
 // per-network singleton with no equivalent "config" getter, and its stateful
 // tables are populated by the ledger-driven processor instead.
 type Validator struct {
-	// metadata is nil when no RPC is configured (e.g. the datastore-backed
-	// protocol-migrate path). Pool enrichment then becomes a no-op — pool
+	// metadata is nil when no RPC is configured (e.g. a datastore-backed
+	// data-migrate run). Pool enrichment then becomes a no-op — pool
 	// signature matching is unaffected, and the processor backfills
 	// blend_pools from ledger events regardless.
 	metadata services.ContractMetadataService

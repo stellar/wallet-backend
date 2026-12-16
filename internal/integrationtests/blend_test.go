@@ -1,7 +1,7 @@
 package integrationtests
 
 // Blend v2 integration coverage: BlendMigrationTestSuite exercises the real
-// protocol-setup -> protocol-migrate (current-state + history) flow against a
+// `data-migrate run` (classification, current state, history) flow against a
 // deployed Blend v2 stack, mirroring DataMigrationTestSuite's real-binary
 // verification strategy (see data_migration_test.go's doc comment) but for a
 // protocol whose contracts are uploaded WHILE live ingestion is already
@@ -157,8 +157,8 @@ func latestBlendChangeTokens(ctx context.Context, t *testing.T, pool *pgxpool.Po
 // BlendMigrationTestSuite
 // ============================================================================
 
-// BlendMigrationTestSuite exercises the real protocol-setup -> protocol-migrate
-// (current-state + history) deployment flow for Blend v2, against a stack
+// BlendMigrationTestSuite exercises the real `data-migrate run` (classification,
+// current state, history) deployment flow for Blend v2, against a stack
 // deployed by SetupBlendStack and driven through phase-1 ops
 // (SubmitBlendPhase1Ops) by main_test.go before this suite runs.
 //
@@ -167,7 +167,7 @@ func latestBlendChangeTokens(ctx context.Context, t *testing.T, pool *pgxpool.Po
 // calls SetupBlendStack well after the ingest container starts), so live
 // ingestion's per-ledger classification (services.ingestService.
 // runClassification) and the Blend validator's blend_pools enrichment both
-// happen in real time — protocol-setup's classification pass and this suite's
+// happen in real time — data-migrate run's classification pass and this suite's
 // pre-checks should find that work already done.
 //
 // NOTE: like DataMigrationTestSuite, this suite deliberately has no teardown:
@@ -260,8 +260,8 @@ func (s *BlendMigrationTestSuite) assertAllBlendPoolIDs(ctx context.Context, poo
 }
 
 // TestProtocolSetupThenMigration mirrors DataMigrationTestSuite's real
-// deployment order: pre-check -> protocol-setup -> protocol-migrate
-// current-state -> protocol-migrate history -> assert.
+// deployment order: pre-check -> data-migrate run blend-current-state (which
+// classifies first) -> data-migrate run blend-history -> assert.
 func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	ctx := context.Background()
 	pool, cleanup := s.setupDB()
@@ -275,7 +275,7 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	// wasms and the Blend validator enriched blend_pools in real time
 	// (both contracts were uploaded after the ingest container started —
 	// see the suite doc comment), so this state already exists even
-	// though protocol-setup/protocol-migrate haven't run yet.
+	// though data-migrate run hasn't run yet.
 	// ------------------------------------------------------------------
 	classifiedContracts, err := models.ProtocolContracts.GetByProtocolID(ctx, pool, blendProtocolID)
 	s.Require().NoError(err)
@@ -299,19 +299,10 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	s.Assert().Nil(historyRow, "the history data migration should not be recorded before it runs")
 
 	// ------------------------------------------------------------------
-	// Phase 2: protocol-setup marks BLEND's classification status.
-	// ------------------------------------------------------------------
-	exitCode, logs, err := s.testEnv.Containers.RunWalletBackendCommand(ctx,
-		"wallet-backend-blend-protocol-setup", "protocol-setup --protocol-id "+blendProtocolID, nil)
-	s.Require().NoError(err)
-	s.Require().Zerof(exitCode, "protocol-setup should exit 0 (see `docker logs wallet-backend-blend-protocol-setup`); logs:\n%s", logs)
-
-	// ------------------------------------------------------------------
-	// Phase 3: protocol-migrate current-state (from the stack's start
-	// ledger) and protocol-migrate history (from oldest_ingest_ledger),
-	// both against the datastore backend fed by a host-side exporter —
-	// see data_migration_test.go's TestProtocolSetupThenCurrentStateMigration
-	// for the full rationale.
+	// Phase 2: data-migrate run blend-current-state (from the stack's start
+	// ledger) and data-migrate run blend-history (below the boundary ledger
+	// the live ingester sets), both against the datastore backend fed by a
+	// host-side exporter. See data_migration_test.go for the full rationale.
 	// ------------------------------------------------------------------
 	oldestLedger, err := models.IngestStore.Get(ctx, data.OldestLedgerCursorName)
 	s.Require().NoError(err)
@@ -322,16 +313,17 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	objectStoreEndpoint, err := s.testEnv.Containers.ObjectStoreContainer.GetConnectionString(ctx)
 	s.Require().NoError(err)
 	// The exporter must start at the oldest cursor (not stack.StartLedger):
-	// protocol-migrate history reads its own start from oldest_ingest_ledger.
+	// a protocol's history reads its own start from oldest_ingest_ledger.
 	stopExporter := infrastructure.StartLedgerExporter(s.T(), rpcURL, objectStoreEndpoint, oldestLedger)
 	defer stopExporter()
 
-	currentStateCmd := fmt.Sprintf("protocol-migrate current-state --protocol-id %s "+
-		"--ledger-backend-type datastore --start-ledger %d --window-size 10", blendProtocolID, stack.StartLedger)
-	exitCode, logs, err = s.testEnv.Containers.RunWalletBackendCommand(ctx,
-		"wallet-backend-blend-protocol-migrate-current-state", currentStateCmd, s.testEnv.Containers.DatastoreEnv())
+	// The first run for the protocol also sets BLEND's classification status.
+	currentStateCmd := fmt.Sprintf("data-migrate run blend-current-state "+
+		"--ledger-backend-type datastore --start-ledger %d --window-size 10", stack.StartLedger)
+	exitCode, logs, err := s.testEnv.Containers.RunWalletBackendCommand(ctx,
+		"wallet-backend-blend-data-migrate-current-state", currentStateCmd, s.testEnv.Containers.DatastoreEnv())
 	s.Require().NoError(err)
-	s.Require().Zerof(exitCode, "protocol-migrate current-state should exit 0 (see `docker logs wallet-backend-blend-protocol-migrate-current-state`); logs:\n%s", logs)
+	s.Require().Zerof(exitCode, "data-migrate run blend-current-state should exit 0 (see `docker logs wallet-backend-blend-data-migrate-current-state`); logs:\n%s", logs)
 
 	// The run asks for the history, waits for the live ingester to set the boundary
 	// ledger (it looks every 100 ledgers), then writes the ledgers below it.
@@ -467,9 +459,9 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	s.assertAllBlendPoolIDs(ctx, pool, stack.PoolID)
 
 	// ------------------------------------------------------------------
-	// Phase 5: protocol-migrate history --rebuild repairs both corruption
-	// shapes — a row with a wrong value and a missing row — over exactly
-	// the ledger range it is given.
+	// Phase 5: data-migrate run blend-history --redo repairs both corruption
+	// shapes — a row with a wrong value and a missing row — by rewriting
+	// every ledger ingested so far.
 	// ------------------------------------------------------------------
 	s.runHistoryRebuild(ctx, pool, models, stack)
 }

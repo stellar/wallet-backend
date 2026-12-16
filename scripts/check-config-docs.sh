@@ -23,8 +23,6 @@ commands=(
   "serve"
   "ingest"
   "migrate up"
-  "protocol-setup"
-  "protocol-migrate current-state"
   "data-migrate run"
   "data-migrate status"
 )

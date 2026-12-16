@@ -2,7 +2,6 @@ package datamigrations
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -20,14 +19,10 @@ const onRequestMigration = "test-on-request"
 
 // onRequestFake is a migration turned on by running it. It sets fee_charged to 200 on
 // every transaction of the ledgers it is given.
-type onRequestFake struct {
-	prepareErr error
-}
+type onRequestFake struct{}
 
 func (*onRequestFake) Name() string     { return onRequestMigration }
 func (*onRequestFake) Tables() []string { return []string{"transactions"} }
-
-func (m *onRequestFake) Prepare(context.Context, Deps) error { return m.prepareErr }
 
 func (*onRequestFake) Extract(_ context.Context, _ Deps, ledger xdr.LedgerCloseMeta) ([]any, error) {
 	return []any{int32(ledger.LedgerSequence())}, nil
@@ -148,21 +143,6 @@ func TestRunner_OnRequest_WaitsForTheBoundary(t *testing.T) {
 	assert.Equal(t, data.DataMigrationDone, row.Status)
 	assert.Equal(t, f.latest+1, row.BoundaryLedger)
 	assert.Equal(t, f.oldest, row.CursorLedger)
-}
-
-func TestRunner_OnRequest_PrepareErrorStopsTheRun(t *testing.T) {
-	ctx := context.Background()
-	withRunnerSizes(t, 4, 4)
-	f := newRunnerFixture(t, ctx)
-	withOnRequest(t, &onRequestFake{prepareErr: errors.New("not classified")})
-
-	err := f.runner.Run(ctx, onRequestMigration)
-	require.EqualError(t, err, onRequestMigration+": not classified")
-
-	row, err := f.models.DataMigrations.Get(ctx, onRequestMigration)
-	require.NoError(t, err)
-	assert.Nil(t, row, "nothing is requested")
-	assert.Zero(t, f.factoryCalls)
 }
 
 // A redo rewrites every ledger ingested so far: the ones below the boundary and the ones
