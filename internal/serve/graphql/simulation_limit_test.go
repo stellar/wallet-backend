@@ -2,6 +2,7 @@ package graphql
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/99designs/gqlgen/graphql"
@@ -66,6 +67,23 @@ func TestSimulationLimitMutateOperationContext(t *testing.T) {
 		}}
 		set := ast.SelectionSet{&ast.FragmentSpread{Name: "Loop"}}
 		assert.Nil(t, SimulationLimit{}.MutateOperationContext(context.Background(), newOpCtx(ast.Query, set, fragments)))
+	})
+
+	t.Run("a fragment spread many times is expanded once", func(t *testing.T) {
+		// Each fragment spreads the next one twice. Expanding every spread would
+		// take 2^40 steps; expanding each fragment once takes 40.
+		const depth = 40
+		fragments := make(ast.FragmentDefinitionList, 0, depth+1)
+		for i := 0; i < depth; i++ {
+			next := &ast.FragmentSpread{Name: fmt.Sprintf("F%d", i+1)}
+			fragments = append(fragments, &ast.FragmentDefinition{Name: fmt.Sprintf("F%d", i), SelectionSet: ast.SelectionSet{next, next}})
+		}
+		fragments = append(fragments, &ast.FragmentDefinition{Name: fmt.Sprintf("F%d", depth), SelectionSet: ast.SelectionSet{simulateField("a")}})
+		set := ast.SelectionSet{&ast.FragmentSpread{Name: "F0"}, simulateField("b")}
+
+		err := SimulationLimit{}.MutateOperationContext(context.Background(), newOpCtx(ast.Query, set, fragments))
+		require.NotNil(t, err)
+		assert.Contains(t, err.Message, "2 times")
 	})
 
 	t.Run("a simulation nested below the root is not counted", func(t *testing.T) {

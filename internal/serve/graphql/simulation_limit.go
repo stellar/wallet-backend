@@ -62,9 +62,9 @@ func (l SimulationLimit) MutateOperationContext(_ context.Context, opCtx *graphq
 // collectRootFieldKeys adds to keys the response key (alias, or the name when
 // there is none) of every field named name in a root selection set, looking
 // through inline fragments and fragment spreads. Fields that share a response
-// key are merged and run once, so they count once. visitedFragments guards
-// against a fragment that spreads itself.
-func collectRootFieldKeys(set ast.SelectionSet, name string, fragments ast.FragmentDefinitionList, visitedFragments map[string]bool, keys map[string]struct{}) {
+// key are merged and run once, so they count once. Each fragment is expanded
+// once per operation, which also stops a fragment that spreads itself.
+func collectRootFieldKeys(set ast.SelectionSet, name string, fragments ast.FragmentDefinitionList, expandedFragments map[string]bool, keys map[string]struct{}) {
 	for _, sel := range set {
 		switch sel := sel.(type) {
 		case *ast.Field:
@@ -77,18 +77,17 @@ func collectRootFieldKeys(set ast.SelectionSet, name string, fragments ast.Fragm
 			}
 			keys[key] = struct{}{}
 		case *ast.InlineFragment:
-			collectRootFieldKeys(sel.SelectionSet, name, fragments, visitedFragments, keys)
+			collectRootFieldKeys(sel.SelectionSet, name, fragments, expandedFragments, keys)
 		case *ast.FragmentSpread:
-			if visitedFragments[sel.Name] {
+			if expandedFragments[sel.Name] {
 				continue
 			}
 			def := fragments.ForName(sel.Name)
 			if def == nil {
 				continue
 			}
-			visitedFragments[sel.Name] = true
-			collectRootFieldKeys(def.SelectionSet, name, fragments, visitedFragments, keys)
-			delete(visitedFragments, sel.Name)
+			expandedFragments[sel.Name] = true
+			collectRootFieldKeys(def.SelectionSet, name, fragments, expandedFragments, keys)
 		}
 	}
 }
