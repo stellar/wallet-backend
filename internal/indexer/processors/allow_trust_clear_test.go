@@ -83,6 +83,10 @@ func TestAllowTrustLevelChangeRecordsClear(t *testing.T) {
 
 	otherAsset := xdr.MustNewCreditAsset("EUR", issuer.Address())
 	otherTrustor := xdr.MustAddress("GCQZP3IU7XU6EJ63JZXKCQOYT2RNXN3HB5CNHENNUEUHSMA4VUJJJSEN")
+	// noChanges must be non-nil: createTx shares someTx's meta between calls and
+	// only overwrites it when changes is non-nil, so nil would reuse the
+	// previous case's ledger changes.
+	noChanges := xdr.LedgerEntryChanges{}
 
 	testCases := []struct {
 		name      string
@@ -131,7 +135,7 @@ func TestAllowTrustLevelChangeRecordsClear(t *testing.T) {
 			// AllowTrust on the source account itself returns before loading it).
 			name:    "no trustline change records set only",
 			level:   auth,
-			changes: nil,
+			changes: noChanges,
 			wantSet: types.FlagBitAuthorized,
 		},
 		{
@@ -147,9 +151,34 @@ func TestAllowTrustLevelChangeRecordsClear(t *testing.T) {
 			wantSet: types.FlagBitAuthorizedToMaintainLiabilities,
 		},
 		{
-			name:      "deauthorize clears both flags",
+			name:      "deauthorize from authorized clears authorized",
 			level:     0,
 			changes:   trustlineChanges(asset, auth, 0),
+			wantClear: types.FlagBitAuthorized,
+		},
+		{
+			name:      "deauthorize from authorized to maintain liabilities clears it",
+			level:     0,
+			changes:   trustlineChanges(asset, maintain, 0),
+			wantClear: types.FlagBitAuthorizedToMaintainLiabilities,
+		},
+		{
+			name:      "deauthorize keeps clawback flag",
+			level:     0,
+			changes:   trustlineChanges(asset, auth|clawback, clawback),
+			wantClear: types.FlagBitAuthorized,
+		},
+		{
+			name:    "deauthorize when already unauthorized records nothing",
+			level:   0,
+			changes: trustlineChanges(asset, 0, 0),
+		},
+		{
+			// Fallback: without the trustline in the meta, the flags that were on
+			// are unknown, so both are shown as cleared.
+			name:      "deauthorize with no trustline change clears both",
+			level:     0,
+			changes:   noChanges,
 			wantClear: types.FlagBitAuthorized | types.FlagBitAuthorizedToMaintainLiabilities,
 		},
 	}
