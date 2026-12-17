@@ -308,6 +308,7 @@ func handler(deps handlerDeps) http.Handler {
 			})
 			srv.SetErrorPresenter(graphqlutils.CustomErrorPresenter)
 			srv.Use(graphqlutils.DepthLimit{MaxDepth: graphqlutils.MaxQueryDepth})
+			srv.Use(graphqlutils.SimulationLimit{Max: graphqlutils.MaxSimulationsPerOperation})
 			srv.Use(extension.FixedComplexityLimit(deps.GraphQLComplexityLimit))
 
 			// Add complexity logging - reports all queries with their complexity values
