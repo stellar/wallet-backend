@@ -2,26 +2,17 @@ package blend
 
 import (
 	"context"
-	"encoding/hex"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stellar/go-stellar-sdk/network"
-	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/xdr"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stellar/wallet-backend/internal/data"
-	blenddata "github.com/stellar/wallet-backend/internal/data/blend"
-	"github.com/stellar/wallet-backend/internal/db"
-	"github.com/stellar/wallet-backend/internal/db/dbtest"
 	indexerTypes "github.com/stellar/wallet-backend/internal/indexer/types"
-	"github.com/stellar/wallet-backend/internal/metrics"
 	"github.com/stellar/wallet-backend/internal/services"
 )
 
@@ -201,16 +192,6 @@ func removeFunction(spec []xdr.ScSpecEntry, name string) []xdr.ScSpecEntry {
 	return out
 }
 
-// contractIDFromAddr converts testPoolAddr to the hex HashBytea form
-// ContractCandidate.ContractID uses, mirroring how the framework decodes
-// contract IDs.
-func contractIDFromAddr(t *testing.T) indexerTypes.HashBytea {
-	t.Helper()
-	raw, err := strkey.Decode(strkey.VersionByteContract, testPoolAddr)
-	require.NoError(t, err)
-	return indexerTypes.HashBytea(hex.EncodeToString(raw))
-}
-
 // signature-matching tests ---------------------------------------------------
 
 func TestMatchPoolSpec(t *testing.T) {
@@ -370,15 +351,7 @@ func TestBackstopVersionOf(t *testing.T) {
 func TestNewValidator(t *testing.T) {
 	v := NewValidator()
 	require.NotNil(t, v)
-	assert.Nil(t, v.metadata)
 	assert.Equal(t, ProtocolID, v.ProtocolID())
-}
-
-func TestNewValidatorFromDeps(t *testing.T) {
-	metadata := services.NewContractMetadataServiceMock(t)
-	v := newValidator(services.ProtocolDeps{ContractMetadataService: metadata})
-	require.NotNil(t, v)
-	assert.Same(t, metadata, v.metadata)
 }
 
 // Match tests --------------------------------------------------------------------
@@ -405,213 +378,25 @@ func TestValidator_Match_NoMatch(t *testing.T) {
 	assert.Empty(t, matched)
 }
 
-// TestValidator_PrefetchApply_NilModelsSkipsEnrichment covers a matched pool
-// whose classification carries no enrichment: with no metadata service the plan
-// is empty, so Apply reaches no model and nil Models is harmless.
-func TestValidator_PrefetchApply_NilModelsSkipsEnrichment(t *testing.T) {
+// TestValidator_PrefetchApply_NoSideEffects pins that classifying Blend
+// contracts makes no RPC call and writes nothing: the RPC mock has no
+// expectations, Prefetch returns an empty plan, and Apply succeeds with a nil
+// transaction and nil models. blend_pools rows come from the processor only.
+func TestValidator_PrefetchApply_NoSideEffects(t *testing.T) {
 	ctx := context.Background()
 	v := NewValidator()
 	poolHash := indexerTypes.HashBytea("cc")
 	candidates := []services.WasmCandidate{{Hash: poolHash, SpecEntries: fullPoolSpec()}}
-	contracts := []services.ContractCandidate{{ContractID: indexerTypes.HashBytea("11"), WasmHash: poolHash}}
+	contracts := []services.ContractCandidate{
+		{ContractID: indexerTypes.HashBytea("11"), WasmHash: poolHash},
+		{ContractID: indexerTypes.HashBytea("22"), WasmHash: indexerTypes.HashBytea("dd"), KnownProtocolID: ProtocolID},
+	}
 
 	matched := v.Match(candidates)
 	require.Equal(t, map[indexerTypes.HashBytea]struct{}{poolHash: {}}, matched)
 
-	assert.NotPanics(t, func() {
-		plan, err := v.Prefetch(ctx, nil, candidates, matched, contracts)
-		require.NoError(t, err)
-		assert.Equal(t, blendPlan{}, plan)
-		require.NoError(t, v.Apply(ctx, nil, matched, contracts, plan, nil))
-	})
-}
-
-// collectPoolContracts tests ---------------------------------------------------
-
-func TestValidator_CollectPoolContracts(t *testing.T) {
-	v := NewValidator()
-	poolHash := indexerTypes.HashBytea("bb")
-	backstopHash := indexerTypes.HashBytea("aa")
-	unrelatedHash := indexerTypes.HashBytea("cc")
-
-	matched := map[indexerTypes.HashBytea]role{
-		poolHash:     rolePool,
-		backstopHash: roleBackstop,
-	}
-
-	contracts := []services.ContractCandidate{
-		{ContractID: indexerTypes.HashBytea("p1"), WasmHash: poolHash},
-		{ContractID: indexerTypes.HashBytea("b1"), WasmHash: backstopHash},
-		{ContractID: indexerTypes.HashBytea("p2-known"), WasmHash: indexerTypes.HashBytea("dd"), KnownProtocolID: ProtocolID},
-		{ContractID: indexerTypes.HashBytea("unrelated"), WasmHash: unrelatedHash, KnownProtocolID: "SEP41"},
-		{ContractID: indexerTypes.HashBytea("unclassified"), WasmHash: indexerTypes.HashBytea("ee")},
-	}
-
-	got := v.collectPoolContracts(contracts, matched)
-
-	gotIDs := make([]indexerTypes.HashBytea, 0, len(got))
-	for _, ct := range got {
-		gotIDs = append(gotIDs, ct.ContractID)
-	}
-	assert.ElementsMatch(t, []indexerTypes.HashBytea{"p1", "p2-known"}, gotIDs,
-		"a freshly-matched pool and a previously-classified Blend contract (role unknown) are both candidates; "+
-			"a freshly-matched backstop, an unrelated protocol, and an unclassified contract are excluded")
-}
-
-// Prefetch / fetchPoolConfig tests ------------------------------------------------
-
-const testPoolAddr = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
-
-// testPoolWasmHash is the wasm hash the pool contracts below are deployed from;
-// pairing it with a fullPoolSpec candidate is what makes Prefetch re-derive the
-// pool role and attempt enrichment (see collectPoolContracts).
-const testPoolWasmHash = indexerTypes.HashBytea("bb")
-
-// prefetchPools runs Prefetch over one freshly-matched pool wasm and the
-// contract instances deployed from it, returning the blend_pools rows the
-// resulting plan carries.
-func prefetchPools(t *testing.T, v *Validator, contractIDs ...indexerTypes.HashBytea) []blenddata.Pool {
-	t.Helper()
-	candidates := []services.WasmCandidate{{Hash: testPoolWasmHash, SpecEntries: fullPoolSpec()}}
-	contracts := make([]services.ContractCandidate, 0, len(contractIDs))
-	for _, id := range contractIDs {
-		contracts = append(contracts, services.ContractCandidate{ContractID: id, WasmHash: testPoolWasmHash})
-	}
-
-	plan, err := v.Prefetch(context.Background(), nil, candidates, v.Match(candidates), contracts)
+	plan, err := v.Prefetch(ctx, services.NewRPCServiceMock(t), candidates, matched, contracts)
 	require.NoError(t, err)
-	p, ok := plan.(blendPlan)
-	require.True(t, ok, "Prefetch must return a blendPlan")
-	return p.pools
-}
-
-func poolConfigScVal(t *testing.T, oracle string, bstopRate, status, maxPositions uint32, minCollateral int64) xdr.ScVal {
-	t.Helper()
-	m := mapScVal(
-		xdr.ScMapEntry{Key: symScVal("bstop_rate"), Val: u32ScVal(bstopRate)},
-		xdr.ScMapEntry{Key: symScVal("max_positions"), Val: u32ScVal(maxPositions)},
-		xdr.ScMapEntry{Key: symScVal("min_collateral"), Val: i128ScVal(minCollateral)},
-		xdr.ScMapEntry{Key: symScVal("oracle"), Val: contractAddrScVal(t, oracle)},
-		xdr.ScMapEntry{Key: symScVal("status"), Val: u32ScVal(status)},
-	)
-	return xdr.ScVal{Type: xdr.ScValTypeScvMap, Map: &m}
-}
-
-func TestValidator_Prefetch(t *testing.T) {
-	const oracleAddr = "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA"
-
-	t.Run("nil metadata service plans nothing", func(t *testing.T) {
-		assert.Empty(t, prefetchPools(t, NewValidator(), contractIDFromAddr(t)))
-	})
-
-	t.Run("decodes get_config into one planned row", func(t *testing.T) {
-		metadata := services.NewContractMetadataServiceMock(t)
-		metadata.On("FetchSingleField", mock.Anything, testPoolAddr, "get_config", mock.Anything).
-			Return(poolConfigScVal(t, oracleAddr, 2500, 1, 4, 1_000_000), nil).Once()
-
-		rows := prefetchPools(t, &Validator{metadata: metadata}, contractIDFromAddr(t))
-		require.Len(t, rows, 1)
-
-		row := rows[0]
-		assert.Equal(t, testPoolAddr, string(row.PoolContractID))
-		assert.Equal(t, oracleAddr, string(row.OracleContractID))
-		require.NotNil(t, row.BackstopRate)
-		assert.Equal(t, int32(2500), *row.BackstopRate)
-		require.NotNil(t, row.Status)
-		assert.Equal(t, int32(1), *row.Status)
-		require.NotNil(t, row.MaxPositions)
-		assert.Equal(t, int32(4), *row.MaxPositions)
-		require.NotNil(t, row.MinCollateral)
-		assert.Equal(t, "1000000", *row.MinCollateral)
-		assert.Nil(t, row.Name, "no name getter exists on the pool interface")
-	})
-
-	t.Run("skips a contract whose get_config call fails, without erroring", func(t *testing.T) {
-		metadata := services.NewContractMetadataServiceMock(t)
-		metadata.On("FetchSingleField", mock.Anything, testPoolAddr, "get_config", mock.Anything).
-			Return(xdr.ScVal{}, assert.AnError).Once()
-
-		assert.Empty(t, prefetchPools(t, &Validator{metadata: metadata}, contractIDFromAddr(t)),
-			"a contract that decoded nothing must not reach the plan")
-	})
-
-	t.Run("skips a contract whose get_config returns a non-map value (e.g. a backstop contract)", func(t *testing.T) {
-		metadata := services.NewContractMetadataServiceMock(t)
-		metadata.On("FetchSingleField", mock.Anything, testPoolAddr, "get_config", mock.Anything).
-			Return(u32ScVal(1), nil).Once()
-
-		assert.Empty(t, prefetchPools(t, &Validator{metadata: metadata}, contractIDFromAddr(t)))
-	})
-
-	t.Run("dedupes repeated contract IDs, fetching get_config only once", func(t *testing.T) {
-		metadata := services.NewContractMetadataServiceMock(t)
-		metadata.On("FetchSingleField", mock.Anything, testPoolAddr, "get_config", mock.Anything).
-			Return(poolConfigScVal(t, oracleAddr, 100, 0, 1, 1), nil).Once()
-
-		id := contractIDFromAddr(t)
-		assert.Len(t, prefetchPools(t, &Validator{metadata: metadata}, id, id), 1)
-	})
-}
-
-// TestValidator_Apply_EmptyPlanWritesNothing covers Apply's guard paths: an
-// empty plan, an absent pool model, and a plan belonging to another protocol's
-// validator all return without touching the (nil) transaction.
-func TestValidator_Apply_EmptyPlanWritesNothing(t *testing.T) {
-	ctx := context.Background()
-	v := NewValidator()
-
-	plan, err := v.Prefetch(ctx, nil, nil, nil, nil)
-	require.NoError(t, err)
-
-	require.NoError(t, v.Apply(ctx, nil, nil, nil, plan, &data.Models{}))
-	require.NoError(t, v.Apply(ctx, nil, nil, nil, plan, nil))
-	require.NoError(t, v.Apply(ctx, nil, nil, nil, "not a blend plan", &data.Models{}))
-}
-
-// TestValidator_Apply_UpsertsPlannedPools exercises the real upsert path:
-// a plan carrying one pool row lands in blend_pools inside the transaction.
-func TestValidator_Apply_UpsertsPlannedPools(t *testing.T) {
-	dbt := dbtest.Open(t)
-	defer dbt.Close()
-	pool, err := db.OpenDBConnectionPool(context.Background(), dbt.DSN)
-	require.NoError(t, err)
-	defer pool.Close()
-
-	ctx := context.Background()
-	m := metrics.NewMetrics(prometheus.NewRegistry())
-	models, err := data.NewModels(pool, m.DB)
-	require.NoError(t, err)
-
-	rate := int32(2500)
-	plan := blendPlan{pools: []blenddata.Pool{{
-		PoolContractID: indexerTypes.AddressBytea(testPoolAddr),
-		BackstopRate:   &rate,
-	}}}
-
-	v := NewValidator()
-	tx, err := pool.Begin(ctx)
-	require.NoError(t, err)
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	require.NoError(t, v.Apply(ctx, tx, nil, nil, plan, models))
-
-	var gotRate int32
-	require.NoError(t, tx.QueryRow(ctx,
-		`SELECT backstop_rate FROM blend_pools WHERE pool_contract_id = $1`,
-		indexerTypes.AddressBytea(testPoolAddr),
-	).Scan(&gotRate))
-	assert.Equal(t, rate, gotRate)
-}
-
-func TestDecodeContractAddr(t *testing.T) {
-	t.Run("round-trips a valid contract id", func(t *testing.T) {
-		addr, ok := decodeContractAddr(contractIDFromAddr(t))
-		require.True(t, ok)
-		assert.Equal(t, testPoolAddr, addr)
-	})
-
-	t.Run("returns false for invalid hex", func(t *testing.T) {
-		_, ok := decodeContractAddr(indexerTypes.HashBytea("not-hex"))
-		assert.False(t, ok)
-	})
+	assert.Nil(t, plan)
+	require.NoError(t, v.Apply(ctx, nil, matched, contracts, plan, nil))
 }

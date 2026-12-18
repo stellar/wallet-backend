@@ -5,8 +5,8 @@ package integrationtests
 // deployed Blend v2 stack, mirroring DataMigrationTestSuite's real-binary
 // verification strategy (see data_migration_test.go's doc comment) but for a
 // protocol whose contracts are uploaded WHILE live ingestion is already
-// running, so classification and blend_pools enrichment happen in real time
-// rather than requiring an explicit backfill. BlendLiveIngestionTestSuite then
+// running, so classification happens in real time rather than requiring an
+// explicit backfill. BlendLiveIngestionTestSuite then
 // drives phase-2 ops (withdrawals, backstop queue/dequeue, emissions,
 // liquidation) under live ingestion and asserts the result over GraphQL,
 // mirroring AccountBalancesAfterLiveIngestionTestSuite's API-surface
@@ -163,9 +163,10 @@ func latestBlendChangeTokens(ctx context.Context, t *testing.T, pool *pgxpool.Po
 // contracts are uploaded WHILE live ingestion is already running (main_test.go
 // calls SetupBlendStack well after the ingest container starts), so live
 // ingestion's per-ledger classification (services.ingestService.
-// runClassification) and the Blend validator's blend_pools enrichment both
-// happen in real time — protocol-setup's classification pass and this suite's
-// pre-checks should find that work already done.
+// runClassification) happens in real time — protocol-setup's classification
+// pass and this suite's pre-checks should find that work already done. The
+// Blend tables, blend_pools included, stay empty until protocol-migrate
+// current-state builds them from ledger entries and events.
 //
 // NOTE: like DataMigrationTestSuite, this suite deliberately has no teardown:
 // the migrated state it produces is asserted again (over GraphQL, post
@@ -269,21 +270,17 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 
 	// ------------------------------------------------------------------
 	// Phase 1: pre-checks. Live ingestion classified the pool/backstop
-	// wasms and the Blend validator enriched blend_pools in real time
-	// (both contracts were uploaded after the ingest container started —
-	// see the suite doc comment), so this state already exists even
-	// though protocol-setup/protocol-migrate haven't run yet.
+	// wasms in real time (both contracts were uploaded after the ingest
+	// container started — see the suite doc comment), so classification
+	// already exists even though protocol-setup/protocol-migrate haven't
+	// run yet. No Blend table has rows until the migration builds them.
 	// ------------------------------------------------------------------
 	classifiedContracts, err := models.ProtocolContracts.GetByProtocolID(ctx, pool, blendProtocolID)
 	s.Require().NoError(err)
 	s.Require().GreaterOrEqualf(len(classifiedContracts), 2,
 		"live ingestion should have already classified at least the Blend pool and backstop wasms")
 
-	poolsPre, err := models.Blend.Pools.GetByIDs(ctx, []string{stack.PoolID})
-	s.Require().NoError(err)
-	s.Require().Len(poolsPre, 1, "the Blend validator should have already enriched blend_pools for the pool")
-	s.Assert().Equal(stack.OracleID, string(poolsPre[0].OracleContractID))
-
+	s.Assert().Zero(s.countRows(ctx, pool, "blend_pools"), "blend_pools must be empty before migration runs")
 	s.Assert().Zero(s.countRows(ctx, pool, "blend_positions"), "blend_positions must be empty before migration runs")
 	s.Assert().Zero(s.countRows(ctx, pool, "blend_reserves"), "blend_reserves must be empty before migration runs")
 	s.Assert().Zero(s.countRows(ctx, pool, "blend_backstop_positions"), "blend_backstop_positions must be empty before migration runs")
@@ -358,10 +355,11 @@ func (s *BlendMigrationTestSuite) TestProtocolSetupThenMigration() {
 	s.Assert().Zero(s.countRows(ctx, pool, "blend_pool_claimed"))
 	s.Assert().Zero(s.countRows(ctx, pool, "blend_backstop_claimed"))
 
-	// blend_pools
+	// blend_pools: built by current-state migration from the pool's instance
+	// ledger entry.
 	pools, err := models.Blend.Pools.GetByIDs(ctx, []string{stack.PoolID})
 	s.Require().NoError(err)
-	s.Require().Len(pools, 1)
+	s.Require().Len(pools, 1, "protocol-migrate current-state should have built the pool's blend_pools row")
 	poolRow := pools[0]
 	s.Require().NotNil(poolRow.Status)
 	s.Assert().Equal(int32(0), *poolRow.Status)
