@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime/debug"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,11 +58,52 @@ type protocolHistorySink struct {
 	mu   *sync.Mutex
 }
 
-// persist runs one processor's PersistHistory on the sink under its mutex.
-func (h protocolHistorySink) persist(ctx context.Context, processor ProtocolProcessor) error {
+// persist runs one processor's PersistHistory on the sink under its mutex,
+// inside a savepoint: a failed write is rolled back to the savepoint, so the
+// state_changes transaction stays usable for the ledger's own rows and for the
+// other protocols. A savepoint that cannot be opened, released or rolled back
+// returns errProtocolStepFatal, because the transaction's state is unknown.
+func (h protocolHistorySink) persist(ctx context.Context, processor ProtocolProcessor) (err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return processor.PersistHistory(ctx, h.dbTx) //nolint:wrapcheck // the call site wraps with protocol and ledger context
+	sp, err := h.dbTx.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: opening history savepoint: %w", errProtocolStepFatal, err)
+	}
+	if err = persistHistoryRecovered(ctx, processor, sp); err != nil {
+		if rbErr := sp.Rollback(ctx); rbErr != nil {
+			return fmt.Errorf("%w: rolling back history savepoint: %w (after: %w)", errProtocolStepFatal, rbErr, err)
+		}
+		return err
+	}
+	if err = sp.Commit(ctx); err != nil {
+		return fmt.Errorf("%w: releasing history savepoint: %w", errProtocolStepFatal, err)
+	}
+	return nil
+}
+
+// persistHistoryRecovered calls PersistHistory and turns a panic into an
+// errProtocolStepPanic error, so the caller can roll its savepoint back before
+// the failure travels further.
+func persistHistoryRecovered(ctx context.Context, processor ProtocolProcessor, dbTx pgx.Tx) (err error) {
+	defer recoverProtocolStep(&err)
+	return processor.PersistHistory(ctx, dbTx) //nolint:wrapcheck // the call site wraps with protocol and ledger context
+}
+
+// errProtocolStepPanic marks a panic recovered from a protocol processor.
+var errProtocolStepPanic = errors.New("protocol step panicked")
+
+// errProtocolStepFatal marks a protocol step failure that must fail the whole
+// batch instead of freezing the protocol: a cursor compare-and-swap error or a
+// savepoint the transaction could not open, release or roll back.
+var errProtocolStepFatal = errors.New("protocol step cannot be isolated")
+
+// recoverProtocolStep converts a panic into an errProtocolStepPanic error that
+// carries the stack. Use it as: defer recoverProtocolStep(&err).
+func recoverProtocolStep(err *error) {
+	if r := recover(); r != nil {
+		*err = fmt.Errorf("%w: %v\n%s", errProtocolStepPanic, r, debug.Stack())
+	}
 }
 
 // persistSibling is one sibling transaction: the table family it owns and the
@@ -130,7 +174,11 @@ func batchLabel(items []processedLedger) string {
 // transactions open, so its pool reads see exactly the state the previous
 // batch committed. Its validator side writes are applied once, and every
 // ledger stamps its own wasm rows from the same match set.
-func (m *ingestService) persistLedgerData(ctx context.Context, items []processedLedger, plan *ClassificationPlan) error {
+//
+// lastAttempt tells the per-protocol step that no retry follows this call, so
+// a protocol that still fails is frozen rather than failing the batch (see
+// runProtocolStep).
+func (m *ingestService) persistLedgerData(ctx context.Context, items []processedLedger, plan *ClassificationPlan, lastAttempt bool) error {
 	label := batchLabel(items)
 
 	// The sibling transactions and the coordinating transaction are all opened
@@ -228,7 +276,7 @@ func (m *ingestService) persistLedgerData(ctx context.Context, items []processed
 		}
 		for j := range items {
 			it := &items[j]
-			if stageErr := m.stageCoordinatedWrites(gctx, coordTx, history, it.seq, it.closeTime, matches, it.buffer); stageErr != nil {
+			if stageErr := m.stageCoordinatedWrites(gctx, coordTx, history, it.seq, it.closeTime, matches, it.buffer, lastAttempt); stageErr != nil {
 				return fmt.Errorf("staging coordinated writes for ledger %d: %w", it.seq, stageErr)
 			}
 		}
@@ -305,6 +353,7 @@ func (m *ingestService) stageCoordinatedWrites(
 	ledgerCloseTime int64,
 	classification map[types.HashBytea]string,
 	buffer *indexer.IndexerBuffer,
+	lastAttempt bool,
 ) error {
 	// 1. Insert new SAC contract tokens (filter existing, insert)
 	contracts, txErr := m.prepareNewSACContracts(ctx, dbTx, buffer.GetSACContracts())
@@ -359,7 +408,7 @@ func (m *ingestService) stageCoordinatedWrites(
 	// protocol cursor is the authoritative gate — exactly one of live ingestion or
 	// protocol-migrate wins a given ledger. Staging (ProcessLedger) and persistence
 	// run only for cursors that win the swap, so a protocol still backfilling (its
-	// cursor behind tip) costs a single CAS and a continue.
+	// cursor behind tip) costs its savepoint, a single CAS and nothing else.
 	if len(m.protocolProcessors) > 0 {
 		contractEvents := buffer.GetContractEvents()
 		expected := strconv.FormatUint(uint64(ledgerSeq-1), 10)
@@ -385,94 +434,100 @@ func (m *ingestService) stageCoordinatedWrites(
 		var contractDataChanges map[string][]ingest.Change
 
 		for protocolID, processor := range m.protocolProcessors {
-			// Only attempt the CAS for a cursor m.protocolCursors believes exists (see
-			// snapshotProtocolCursors/reprobeProtocolCursors): a cursor known not yet
-			// initialized is skipped entirely — no DB round trip, no metric — since
-			// there is nothing to CAS against. This also means casProtocolCursor only
-			// ever sees ErrCASCursorMissing for a cursor that existed as of the last
-			// snapshot/re-probe, i.e. a genuine incident, not the operationally normal
-			// not-yet-initialized case.
-			var historySwapped, currentStateSwapped bool
-			if m.protocolCursors.historyExists[protocolID] {
-				var casErr error
-				historyCursor := utils.ProtocolHistoryCursorName(protocolID)
-				historySwapped, casErr = m.casProtocolCursor(ctx, dbTx, historyCursor, expected, next)
-				if casErr != nil {
-					return casErr
+			// step is one protocol's whole write for this ledger, run on the
+			// savepoint runProtocolStep opens: the cursor compare-and-swaps,
+			// staging, current state, and history last. History goes to the
+			// state_changes transaction inside its own savepoint, which is
+			// released only once the write succeeded; running it last means a
+			// released history savepoint never has to be undone.
+			step := func(sp pgx.Tx, won *protocolCursorsWon) (err error) {
+				// Only attempt the CAS for a cursor m.protocolCursors believes exists (see
+				// snapshotProtocolCursors/reprobeProtocolCursors): a cursor known not yet
+				// initialized is skipped entirely — no DB round trip, no metric — since
+				// there is nothing to CAS against. This also means casProtocolCursor only
+				// ever sees ErrCASCursorMissing for a cursor that existed as of the last
+				// snapshot/re-probe, i.e. a genuine incident, not the operationally normal
+				// not-yet-initialized case. A CAS error is never isolated: it fails the batch.
+				if m.protocolCursors.historyExists[protocolID] {
+					historyCursor := utils.ProtocolHistoryCursorName(protocolID)
+					if won.history, err = m.casProtocolCursor(ctx, sp, historyCursor, expected, next); err != nil {
+						return fmt.Errorf("%w: %w", errProtocolStepFatal, err)
+					}
 				}
-			}
-			if m.protocolCursors.currentStateExists[protocolID] {
-				var casErr error
-				currentStateCursor := utils.ProtocolCurrentStateCursorName(protocolID)
-				currentStateSwapped, casErr = m.casProtocolCursor(ctx, dbTx, currentStateCursor, expected, next)
-				if casErr != nil {
-					return casErr
+				if m.protocolCursors.currentStateExists[protocolID] {
+					currentStateCursor := utils.ProtocolCurrentStateCursorName(protocolID)
+					if won.currentState, err = m.casProtocolCursor(ctx, sp, currentStateCursor, expected, next); err != nil {
+						return fmt.Errorf("%w: %w", errProtocolStepFatal, err)
+					}
 				}
-			}
-			if !historySwapped && !currentStateSwapped {
-				// Behind tip (value mismatch), not yet set up (both cursors known
-				// missing), or the value mismatch a live CAS returns when another
-				// process already owns this ledger: nothing to stage. Skipping is
-				// lossless: the migrate engine folds a ledger only after this
-				// cursor's transaction commits (its frontier gate), so a ledger
-				// lost here is folded later by a winner that sees every
-				// classification this transaction commits — including contracts
-				// classified this very ledger.
-				continue
-			}
+				if !won.history && !won.currentState {
+					// Behind tip (value mismatch), not yet set up (both cursors known
+					// missing), or the value mismatch a live CAS returns when another
+					// process already owns this ledger: nothing to stage. Skipping is
+					// lossless: the migrate engine folds a ledger only after this
+					// cursor's transaction commits (its frontier gate), so a ledger
+					// lost here is folded later by a winner that sees every
+					// classification this transaction commits — including contracts
+					// classified this very ledger.
+					return nil
+				}
 
-			committed := committedByProtocol[protocolID]
-			if processor.RequiresContractData() {
-				contractDataChanges = buffer.GetContractDataChanges()
+				committed := committedByProtocol[protocolID]
+				if processor.RequiresContractData() {
+					contractDataChanges = buffer.GetContractDataChanges()
 
-				// ContractData-driven processors need the protocol's FULL committed
-				// membership, not just this ledger's event emitters: entries can
-				// change on a contract that emitted no event this ledger, and event
-				// decoding may disambiguate against tracked contracts that appear
-				// only in another contract's topics. Protocols requiring contract
-				// data have bounded membership, so the per-ledger query stays cheap.
-				var fullErr error
-				committed, fullErr = m.models.ProtocolContracts.GetByProtocolID(ctx, dbTx, protocolID)
-				if fullErr != nil {
-					return fmt.Errorf("resolving full protocol contracts for ledger %d protocol %s: %w", ledgerSeq, protocolID, fullErr)
+					// ContractData-driven processors need the protocol's FULL committed
+					// membership, not just this ledger's event emitters: entries can
+					// change on a contract that emitted no event this ledger, and event
+					// decoding may disambiguate against tracked contracts that appear
+					// only in another contract's topics. Protocols requiring contract
+					// data have bounded membership, so the per-ledger query stays cheap.
+					committed, err = m.models.ProtocolContracts.GetByProtocolID(ctx, sp, protocolID)
+					if err != nil {
+						return fmt.Errorf("resolving full protocol contracts for ledger %d protocol %s: %w", ledgerSeq, protocolID, err)
+					}
 				}
-			}
 
-			contracts := getEffectiveProtocolContracts(protocolID, committed, bufferedContracts, classification)
-			input := ProtocolProcessorInput{
-				LedgerSequence:      ledgerSeq,
-				LedgerCloseTime:     ledgerCloseTime,
-				ContractEvents:      contractEvents,
-				ProtocolContracts:   contracts,
-				StagingMode:         StagingModeBoth,
-				ContractDataChanges: contractDataChanges,
-			}
-			// Reset before staging so a retried transaction (persistLedgerDataWithRetry)
-			// re-stages cleanly; the processor is long-lived and accumulates across
-			// ProcessLedger calls.
-			processor.Reset()
-			start := time.Now()
-			processErr := processor.ProcessLedger(ctx, input)
-			m.appMetrics.Ingestion.ProtocolStateProcessingDuration.WithLabelValues(protocolID, "process_ledger").Observe(time.Since(start).Seconds())
-			if processErr != nil {
-				return fmt.Errorf("processing ledger %d for protocol %s: %w", ledgerSeq, protocolID, processErr)
-			}
+				contracts := getEffectiveProtocolContracts(protocolID, committed, bufferedContracts, classification)
+				input := ProtocolProcessorInput{
+					LedgerSequence:      ledgerSeq,
+					LedgerCloseTime:     ledgerCloseTime,
+					ContractEvents:      contractEvents,
+					ProtocolContracts:   contracts,
+					StagingMode:         StagingModeBoth,
+					ContractDataChanges: contractDataChanges,
+				}
+				// Reset before staging so a retried transaction (persistLedgerDataWithRetry)
+				// re-stages cleanly; the processor is long-lived and accumulates across
+				// ProcessLedger calls.
+				processor.Reset()
+				start := time.Now()
+				err = processor.ProcessLedger(ctx, input)
+				m.appMetrics.Ingestion.ProtocolStateProcessingDuration.WithLabelValues(protocolID, "process_ledger").Observe(time.Since(start).Seconds())
+				if err != nil {
+					return fmt.Errorf("processing ledger %d for protocol %s: %w", ledgerSeq, protocolID, err)
+				}
 
-			if historySwapped {
-				persistStart := time.Now()
-				persistErr := history.persist(ctx, processor)
-				m.appMetrics.Ingestion.ProtocolStateProcessingDuration.WithLabelValues(protocolID, "persist_history").Observe(time.Since(persistStart).Seconds())
-				if persistErr != nil {
-					return fmt.Errorf("persisting history for %s at ledger %d: %w", protocolID, ledgerSeq, persistErr)
+				if won.currentState {
+					persistStart := time.Now()
+					err = processor.PersistCurrentState(ctx, sp)
+					m.appMetrics.Ingestion.ProtocolStateProcessingDuration.WithLabelValues(protocolID, "persist_current_state").Observe(time.Since(persistStart).Seconds())
+					if err != nil {
+						return fmt.Errorf("persisting current state for %s at ledger %d: %w", protocolID, ledgerSeq, err)
+					}
 				}
+				if won.history {
+					persistStart := time.Now()
+					err = history.persist(ctx, processor)
+					m.appMetrics.Ingestion.ProtocolStateProcessingDuration.WithLabelValues(protocolID, "persist_history").Observe(time.Since(persistStart).Seconds())
+					if err != nil {
+						return fmt.Errorf("persisting history for %s at ledger %d: %w", protocolID, ledgerSeq, err)
+					}
+				}
+				return nil
 			}
-			if currentStateSwapped {
-				persistStart := time.Now()
-				persistErr := processor.PersistCurrentState(ctx, dbTx)
-				m.appMetrics.Ingestion.ProtocolStateProcessingDuration.WithLabelValues(protocolID, "persist_current_state").Observe(time.Since(persistStart).Seconds())
-				if persistErr != nil {
-					return fmt.Errorf("persisting current state for %s at ledger %d: %w", protocolID, ledgerSeq, persistErr)
-				}
+			if stepErr := m.runProtocolStep(ctx, dbTx, protocolID, ledgerSeq, lastAttempt, step); stepErr != nil {
+				return stepErr
 			}
 		}
 	}
@@ -517,6 +572,91 @@ func (m *ingestService) stageCoordinatedWrites(
 		return fmt.Errorf("updating cursor for ledger %d: %w", ledgerSeq, txErr)
 	}
 
+	return nil
+}
+
+// protocolCursorsWon records which of a protocol's cursors live ingestion
+// advanced for a ledger. The step fills it in as it goes, so the values
+// survive a panic later in the step.
+type protocolCursorsWon struct {
+	history      bool
+	currentState bool
+}
+
+// runProtocolStep runs one protocol's per-ledger step under a savepoint on the
+// coordinating transaction, so a protocol that cannot process a ledger does
+// not stop the ledger's other writes.
+//
+// When the step fails with a panic or a permanent data error (SQLSTATE class
+// 22 or 23, or a row that cannot be encoded) — or with any error on the
+// batch's last attempt — the savepoint is rolled back, which undoes the
+// protocol's rows and its cursor compare-and-swaps, and the protocol is
+// frozen: the migration status of each cursor live ingestion owned for this
+// ledger is set to failed. The ledger then commits without that protocol. Its
+// cursor now trails the ledger, so every later ledger's compare-and-swap
+// misses and skips the protocol. A plain protocol-migrate run resumes it from
+// the stored cursor and hands back to live ingestion once it catches up.
+//
+// Every other failure is returned to the caller and fails the batch as a
+// whole: a cancelled context, errProtocolStepFatal, a schema error (SQLSTATE
+// class 42), a savepoint on this transaction that cannot be opened, released
+// or rolled back, a failed status update, and — before the last attempt — a
+// non-permanent error, which the batch retry may clear.
+func (m *ingestService) runProtocolStep(
+	ctx context.Context,
+	dbTx pgx.Tx,
+	protocolID string,
+	ledgerSeq uint32,
+	lastAttempt bool,
+	step func(sp pgx.Tx, won *protocolCursorsWon) error,
+) error {
+	sp, err := dbTx.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("opening savepoint for protocol %s at ledger %d: %w", protocolID, ledgerSeq, err)
+	}
+	var won protocolCursorsWon
+	var stepErr error
+	func() {
+		defer recoverProtocolStep(&stepErr)
+		stepErr = step(sp, &won)
+	}()
+	if stepErr == nil {
+		if err = sp.Commit(ctx); err != nil {
+			return fmt.Errorf("releasing savepoint for protocol %s at ledger %d: %w", protocolID, ledgerSeq, err)
+		}
+		return nil
+	}
+	if ctx.Err() != nil || errors.Is(stepErr, errProtocolStepFatal) {
+		return stepErr
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(stepErr, &pgErr) && strings.HasPrefix(pgErr.Code, "42") {
+		// A missing table or column means the schema and the binary disagree,
+		// which applying the schema migrations fixes. Failing the batch lets
+		// ingestion resume by itself once they are applied.
+		return stepErr
+	}
+	if !lastAttempt && !errors.Is(stepErr, errProtocolStepPanic) && !isPermanentPersistError(stepErr) {
+		return stepErr
+	}
+
+	if err = sp.Rollback(ctx); err != nil {
+		return fmt.Errorf("rolling back protocol %s at ledger %d: %w (after: %w)", protocolID, ledgerSeq, err, stepErr)
+	}
+	ids := []string{protocolID}
+	if won.history {
+		if err = m.models.Protocols.UpdateHistoryMigrationStatus(ctx, dbTx, ids, data.StatusFailed); err != nil {
+			return fmt.Errorf("marking protocol %s history failed at ledger %d: %w", protocolID, ledgerSeq, err)
+		}
+	}
+	if won.currentState {
+		if err = m.models.Protocols.UpdateCurrentStateMigrationStatus(ctx, dbTx, ids, data.StatusFailed); err != nil {
+			return fmt.Errorf("marking protocol %s current state failed at ledger %d: %w", protocolID, ledgerSeq, err)
+		}
+	}
+	m.appMetrics.Ingestion.ProtocolStepFailuresTotal.WithLabelValues(protocolID).Inc()
+	log.Ctx(ctx).Errorf("protocol %s failed at ledger %d and is frozen at ledger %d; ingestion continues without it until protocol-migrate resumes it: %v",
+		protocolID, ledgerSeq, ledgerSeq-1, stepErr)
 	return nil
 }
 
@@ -1056,6 +1196,7 @@ func (m *ingestService) recordBatchPersisted(ctx context.Context, batch []proces
 				m.appMetrics.Ingestion.OldestLedger.Set(float64(oldest))
 			}
 			m.reprobeProtocolCursors(ctx)
+			m.observeProtocolCursorLag(ctx, pl.seq)
 		}
 
 		log.Ctx(ctx).Infof("Ingested ledger %d in %.4fs", pl.seq, ledgerDuration.Seconds())
@@ -1158,6 +1299,35 @@ func (m *ingestService) reprobeProtocolCursors(ctx context.Context) {
 	}
 }
 
+// observeProtocolCursorLag sets, for every protocol cursor that exists, how many
+// ledgers it trails the ledger just ingested. Zero is the steady state; a
+// value that keeps growing means the protocol is frozen (see runProtocolStep)
+// or still migrating. Runs on the oldestLedgerSyncInterval cadence, outside
+// any transaction; a DB error is logged and skipped, like the re-probe above.
+func (m *ingestService) observeProtocolCursorLag(ctx context.Context, latest uint32) {
+	cursors := make(map[string][2]string, len(m.protocolProcessors)*2)
+	for protocolID := range m.protocolProcessors {
+		if m.protocolCursors.historyExists[protocolID] {
+			cursors[utils.ProtocolHistoryCursorName(protocolID)] = [2]string{protocolID, "history"}
+		}
+		if m.protocolCursors.currentStateExists[protocolID] {
+			cursors[utils.ProtocolCurrentStateCursorName(protocolID)] = [2]string{protocolID, "current_state"}
+		}
+	}
+	if len(cursors) == 0 {
+		return
+	}
+	values, err := m.models.IngestStore.GetMany(ctx, slices.Collect(maps.Keys(cursors)))
+	if err != nil {
+		log.Ctx(ctx).Warnf("reading protocol cursors for the lag metric: %v", err)
+		return
+	}
+	for key, value := range values {
+		labels := cursors[key]
+		m.appMetrics.Ingestion.ProtocolCursorLag.WithLabelValues(labels[0], labels[1]).Set(max(0, float64(latest)-float64(value)))
+	}
+}
+
 // casProtocolCursor performs the authoritative compare-and-swap on a protocol cursor.
 // Callers only invoke this for a cursor m.protocolCursors marks as existing (see the gating in
 // persistLedgerData) — a cursor known not yet initialized skips this call entirely, so
@@ -1245,9 +1415,11 @@ func getEffectiveProtocolContracts(
 // everything back, so the retry replays the whole batch.
 func (m *ingestService) persistLedgerDataWithRetry(ctx context.Context, items []processedLedger, plan *ClassificationPlan) error {
 	label := batchLabel(items)
+	attempts := 0
 	_, err := utils.RetryWithBackoff(ctx, maxIngestProcessedDataRetries, maxIngestProcessedDataRetryBackoff,
 		func(ctx context.Context) (struct{}, error) {
-			return struct{}{}, m.persistLedgerData(ctx, items, plan)
+			attempts++
+			return struct{}{}, m.persistLedgerData(ctx, items, plan, attempts == maxIngestProcessedDataRetries)
 		},
 		func(attempt int, err error, backoff time.Duration) {
 			m.appMetrics.Ingestion.RetriesTotal.WithLabelValues("db_persist").Inc()

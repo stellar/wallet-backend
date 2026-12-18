@@ -240,6 +240,8 @@ func TestIngestionMetrics_Lint(t *testing.T) {
 		m.WasmClassificationFailuresTotal,
 		m.ExternalRefContractsTotal,
 		m.ProtocolDecodeFailuresTotal,
+		m.ProtocolStepFailuresTotal,
+		m.ProtocolCursorLag,
 	} {
 		problems, err := testutil.CollectAndLint(c)
 		require.NoError(t, err)

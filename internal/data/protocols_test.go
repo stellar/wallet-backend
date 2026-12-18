@@ -30,6 +30,47 @@ func TestProtocolsModel(t *testing.T) {
 
 	dbMetrics := metrics.NewMetrics(prometheus.NewRegistry()).DB
 
+	t.Run("migration status becomes success only from in_progress", func(t *testing.T) {
+		cleanUpDB()
+
+		model := &ProtocolsModel{DB: dbConnectionPool, Metrics: dbMetrics}
+		set := func(status string) {
+			t.Helper()
+			require.NoError(t, db.RunInTransaction(ctx, dbConnectionPool, func(dbTx pgx.Tx) error {
+				if updErr := model.UpdateHistoryMigrationStatus(ctx, dbTx, []string{"SEP41"}, status); updErr != nil {
+					return updErr
+				}
+				return model.UpdateCurrentStateMigrationStatus(ctx, dbTx, []string{"SEP41"}, status)
+			}))
+		}
+		statuses := func() [2]string {
+			t.Helper()
+			rows, getErr := model.GetByIDs(ctx, []string{"SEP41"})
+			require.NoError(t, getErr)
+			require.Len(t, rows, 1)
+			return [2]string{rows[0].HistoryMigrationStatus, rows[0].CurrentStateMigrationStatus}
+		}
+		require.NoError(t, db.RunInTransaction(ctx, dbConnectionPool, func(dbTx pgx.Tx) error {
+			return model.InsertIfNotExists(ctx, dbTx, "SEP41")
+		}))
+
+		// A run that is in progress completes normally.
+		set(StatusInProgress)
+		set(StatusSuccess)
+		assert.Equal(t, [2]string{StatusSuccess, StatusSuccess}, statuses())
+
+		// A protocol marked failed while a run was finishing stays failed.
+		set(StatusInProgress)
+		set(StatusFailed)
+		set(StatusSuccess)
+		assert.Equal(t, [2]string{StatusFailed, StatusFailed}, statuses())
+
+		// The next run resumes it and completes.
+		set(StatusInProgress)
+		set(StatusSuccess)
+		assert.Equal(t, [2]string{StatusSuccess, StatusSuccess}, statuses())
+	})
+
 	t.Run("InsertIfNotExists inserts new protocol", func(t *testing.T) {
 		cleanUpDB()
 

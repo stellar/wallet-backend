@@ -73,6 +73,9 @@ func (m *ProtocolsModel) UpdateClassificationStatus(ctx context.Context, dbTx pg
 }
 
 // UpdateHistoryMigrationStatus updates history_migration_status and updated_at for the given protocol IDs.
+// A protocol becomes success only from in_progress: if live ingestion marked it failed while a
+// migration run was finishing, the run's closing success write leaves failed in place, so the next
+// run resumes the protocol instead of skipping it as completed.
 func (m *ProtocolsModel) UpdateHistoryMigrationStatus(ctx context.Context, dbTx pgx.Tx, protocolIDs []string, status string) error {
 	if len(protocolIDs) == 0 {
 		return nil
@@ -82,6 +85,7 @@ func (m *ProtocolsModel) UpdateHistoryMigrationStatus(ctx context.Context, dbTx 
 		UPDATE protocols
 		SET history_migration_status = $1, updated_at = NOW()
 		WHERE id = ANY($2)
+		  AND ($1 <> 'success' OR history_migration_status = 'in_progress')
 	`
 
 	start := time.Now()
@@ -97,6 +101,7 @@ func (m *ProtocolsModel) UpdateHistoryMigrationStatus(ctx context.Context, dbTx 
 }
 
 // UpdateCurrentStateMigrationStatus updates current_state_migration_status and updated_at for the given protocol IDs.
+// The success-only-from-in_progress rule of UpdateHistoryMigrationStatus applies here too.
 func (m *ProtocolsModel) UpdateCurrentStateMigrationStatus(ctx context.Context, dbTx pgx.Tx, protocolIDs []string, status string) error {
 	if len(protocolIDs) == 0 {
 		return nil
@@ -106,6 +111,7 @@ func (m *ProtocolsModel) UpdateCurrentStateMigrationStatus(ctx context.Context, 
 		UPDATE protocols
 		SET current_state_migration_status = $1, updated_at = NOW()
 		WHERE id = ANY($2)
+		  AND ($1 <> 'success' OR current_state_migration_status = 'in_progress')
 	`
 
 	start := time.Now()

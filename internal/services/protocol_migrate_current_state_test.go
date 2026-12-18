@@ -157,6 +157,63 @@ func TestCurrentStateStrategySpecifics(t *testing.T) {
 	protocolsModel.AssertExpectations(t)
 }
 
+// TestCurrentStateMigrationResumesFailedProtocol verifies that a protocol
+// whose status is failed and whose cursor trails live ingestion — the state
+// live ingestion leaves when it stops a protocol — resumes from that cursor,
+// not from the configured start ledger.
+func TestCurrentStateMigrationResumesFailedProtocol(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dbPool, ingestStore := setupTestDB(t)
+
+	setIngestStoreValue(t, ctx, dbPool, "latest_ingest_ledger", 101)
+	setIngestStoreValue(t, ctx, dbPool, utils.ProtocolCurrentStateCursorName("testproto"), 99)
+	_, err := dbPool.Exec(ctx, `INSERT INTO protocols (id, classification_status) VALUES ('testproto', 'success') ON CONFLICT (id) DO UPDATE SET classification_status = 'success'`)
+	require.NoError(t, err)
+
+	protocolsModel := data.NewProtocolsModelMock(t)
+	protocolContractsModel := data.NewProtocolContractsModelMock(t)
+	processor := &testRecordingProcessor{id: "testproto", ingestStore: ingestStore}
+
+	protocolsModel.On("GetByIDs", ctx, []string{"testproto"}).Return([]data.Protocols{
+		{ID: "testproto", ClassificationStatus: data.StatusSuccess, CurrentStateMigrationStatus: data.StatusFailed},
+	}, nil)
+	protocolsModel.On("UpdateCurrentStateMigrationStatus", mock.Anything, mock.Anything, []string{"testproto"}, data.StatusInProgress).Return(nil)
+	// The backend has no ledger past 101, so the run ends on the context timeout.
+	protocolsModel.On("UpdateCurrentStateMigrationStatus", mock.Anything, mock.Anything, []string{"testproto"}, data.StatusFailed).Return(nil)
+	protocolContractsModel.On("GetByProtocolID", mock.Anything, mock.Anything, "testproto").Return([]data.ProtocolContracts{}, nil)
+
+	backend := &multiLedgerBackend{
+		ledgers: map[uint32]xdr.LedgerCloseMeta{
+			100: dummyLedgerMeta(100),
+			101: dummyLedgerMeta(101),
+		},
+	}
+
+	svc, err := NewProtocolMigrateCurrentStateService(ProtocolMigrateCurrentStateConfig{
+		DB: dbPool, LedgerBackend: backend,
+		ProtocolsModel: protocolsModel, ProtocolContractsModel: protocolContractsModel,
+		IngestStore: ingestStore, NetworkPassphrase: "Test SDF Network ; September 2015",
+		Processors:  []ProtocolProcessor{processor},
+		StartLedger: 50,
+	})
+	require.NoError(t, err)
+
+	err = svc.Run(ctx, []string{"testproto"})
+	require.Error(t, err)
+	require.ErrorIs(t, context.DeadlineExceeded, ctx.Err())
+
+	verifyCtx := context.Background()
+	assert.Equal(t, uint32(101), getIngestStoreValue(t, verifyCtx, dbPool, utils.ProtocolCurrentStateCursorName("testproto")))
+	seqs := make([]uint32, 0, len(processor.processedInputs))
+	for _, in := range processor.processedInputs {
+		seqs = append(seqs, in.LedgerSequence)
+	}
+	assert.Equal(t, []uint32{100, 101}, seqs, "the run starts at the ledger after the stored cursor")
+
+	protocolsModel.AssertExpectations(t)
+}
+
 func TestEngineMetricsAndTipProviderWiring(t *testing.T) {
 	proc := &ProtocolProcessorMock{}
 	proc.On("ProtocolID").Return("SEP41")

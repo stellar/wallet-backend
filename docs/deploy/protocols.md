@@ -144,6 +144,7 @@ Near the tip the run waits for live ingestion and logs `migration gated on live 
 | --- | --- |
 | The run exits with an error or is killed | Fix the cause and run the same command again. It resumes from its cursor, which advances one window at a time |
 | Status is `failed` | Rerun. A failed run resumes the same way |
+| Live ingestion logs `protocol <ID> failed at ledger <N> and is frozen at ledger <N-1>` | Live ingestion could not process that ledger for the protocol. It keeps ingesting everything else, sets the protocol's status to `failed`, and writes no more rows for it. `wallet_ingestion_protocol_cursor_lag_ledgers` grows for that protocol. Fix the cause from the logged error, deploy the fix, then run `protocol-migrate history` and `protocol-migrate current-state` for the protocol without `--rebuild`. Each resumes from its cursor and hands back to live ingestion at the tip |
 | The run sits at `migration gated on live ingestion's classification frontier` | Start or fix live ingestion. The migration cannot finish without it |
 | The run says `migration already completed, skipping` | The status is `success`. Use `--rebuild` to redo it |
 | `protocol "<ID>" classification not complete` | Run `protocol-setup` first |

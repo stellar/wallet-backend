@@ -99,6 +99,12 @@ type IngestionMetrics struct {
 	// "BLEND"); kind is "event" or "entry".
 	// PromQL: rate(wallet_ingestion_protocol_decode_failures_total[5m]) > 0
 	ProtocolDecodeFailuresTotal *prometheus.CounterVec
+	// ProtocolStepFailuresTotal counts the times live ingestion froze a
+	// protocol because its per-ledger step failed.
+	ProtocolStepFailuresTotal *prometheus.CounterVec
+	// ProtocolCursorLag is how many ledgers a protocol cursor trails the
+	// latest ingested ledger, sampled periodically by live ingestion.
+	ProtocolCursorLag *prometheus.GaugeVec
 }
 
 func newIngestionMetrics(reg prometheus.Registerer) *IngestionMetrics {
@@ -195,6 +201,14 @@ func newIngestionMetrics(reg prometheus.Registerer) *IngestionMetrics {
 			Name: "wallet_ingestion_protocol_decode_failures_total",
 			Help: "Contract events and ledger entries with a recognized key/topic symbol that failed to decode, by protocol_id and kind (\"event\" or \"entry\"). A recognized symbol with an unexpected payload signals probable contract drift; the affected event or entry is dropped.",
 		}, []string{"protocol_id", "kind"}),
+		ProtocolStepFailuresTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "wallet_ingestion_protocol_step_failures_total",
+			Help: "Times live ingestion froze a protocol because its per-ledger step failed, counted per attempt. The ledger's other data is still ingested; the protocol stays at its last good ledger until protocol-migrate resumes it.",
+		}, []string{"protocol_id"}),
+		ProtocolCursorLag: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "wallet_ingestion_protocol_cursor_lag_ledgers",
+			Help: "Ledgers a protocol cursor (history or current_state) trails the latest ingested ledger, sampled periodically by live ingestion. Zero in the steady state; a growing value means the protocol is frozen or still migrating.",
+		}, []string{"protocol_id", "cursor"}),
 	}
 	reg.MustRegister(
 		m.LatestLedger,
@@ -217,6 +231,8 @@ func newIngestionMetrics(reg prometheus.Registerer) *IngestionMetrics {
 		m.WasmClassificationFailuresTotal,
 		m.ExternalRefContractsTotal,
 		m.ProtocolDecodeFailuresTotal,
+		m.ProtocolStepFailuresTotal,
+		m.ProtocolCursorLag,
 	)
 	return m
 }
