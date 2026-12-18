@@ -392,6 +392,55 @@ func TestSnapshotOnce_StalePriceSkipped(t *testing.T) {
 		"the gauge must include skipped-as-stale prices — that's the dead-oracle signal")
 }
 
+// TestSnapshotOnce_FuturePriceSkipped covers the future-timestamp guard: a
+// price dated more than MaxPriceFutureSkew ahead of the service's clock is not
+// persisted and is counted as an "invalid" fetch outcome, while a price within
+// the skew allowance is persisted. A future timestamp never drives the
+// oldest-price-age gauge below zero.
+func TestSnapshotOnce_FuturePriceSkipped(t *testing.T) {
+	ctx, pool, oraclePrices, cleanup := newPriceSnapshotFixture(t)
+	defer cleanup()
+
+	oracle := randomContractAddr(t)
+	poolA := randomContractAddr(t)
+	assetNearFuture := randomContractAddr(t)
+	assetFarFuture := randomContractAddr(t)
+	insertBlendPool(t, ctx, pool, poolA, oracle)
+	insertBlendReserve(t, ctx, pool, poolA, assetNearFuture, 0)
+	insertBlendReserve(t, ctx, pool, poolA, assetFarFuture, 1)
+
+	assetNearFutureArg, err := buildSep40StellarAsset(assetNearFuture)
+	require.NoError(t, err)
+	assetFarFutureArg, err := buildSep40StellarAsset(assetFarFuture)
+	require.NoError(t, err)
+
+	now := time.Now().Unix()
+	meta := services.NewContractMetadataServiceMock(t)
+	meta.On("FetchSingleField", mock.Anything, oracle, "decimals", []xdr.ScVal(nil)).
+		Return(u32ScVal(7), nil).Once()
+	meta.On("FetchSingleField", mock.Anything, oracle, "lastprice", []xdr.ScVal{assetNearFutureArg}).
+		Return(priceDataScVal(100_000_000, uint64(now+60)), nil).Once()
+	meta.On("FetchSingleField", mock.Anything, oracle, "lastprice", []xdr.ScVal{assetFarFutureArg}).
+		Return(priceDataScVal(200_000_000, uint64(now+60*60)), nil).Once()
+
+	bpm := metrics.NewMetrics(prometheus.NewRegistry()).BlendPrices
+	svc := newTestSnapshotService(t, oraclePrices, meta, "", nil, bpm)
+
+	require.NoError(t, svc.SnapshotOnce(ctx))
+
+	_, ok := getOraclePriceRow(t, ctx, pool, oracle, assetNearFuture)
+	assert.True(t, ok, "a price 1 minute ahead is within the skew allowance and must persist")
+	_, ok = getOraclePriceRow(t, ctx, pool, oracle, assetFarFuture)
+	assert.False(t, ok, "a price 1 hour ahead must not persist")
+	assert.Equal(t, 1, countOraclePriceRows(t, ctx, pool))
+
+	assert.Equal(t, 1.0, testutil.ToFloat64(bpm.FetchesTotal.WithLabelValues("success")))
+	assert.Equal(t, 1.0, testutil.ToFloat64(bpm.FetchesTotal.WithLabelValues("invalid")))
+	assert.Equal(t, 0.0, testutil.ToFloat64(bpm.FetchesTotal.WithLabelValues("stale")))
+	assert.Equal(t, 0.0, testutil.ToFloat64(bpm.OldestPriceAge),
+		"future timestamps give negative ages, which never lower the gauge below zero")
+}
+
 // TestSnapshotOnce_NoDecodedPriceKeepsOldestAgeGauge covers the oldest-price-
 // age gauge's write guard: a pass that decodes no oracle price at all — every
 // fetch failed, or there was nothing to fetch — publishes no value, so the

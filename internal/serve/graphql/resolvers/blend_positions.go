@@ -147,9 +147,12 @@ func claimableStream(userEmission blenddata.Emission, hasUser bool, emisIndex *b
 // blendrates.MaxPriceAge (pool.rs::load_price), so a staler row cannot
 // honestly value anything — treating it as missing makes every USD/APY
 // field go null exactly like a never-priced asset, instead of quietly
-// pricing off a dead oracle's last snapshot forever.
+// pricing off a dead oracle's last snapshot forever. A row timestamped more
+// than blendrates.MaxPriceFutureSkew after now is treated the same way, so a
+// future-dated price cannot stay fresh indefinitely.
 func isFreshPrice(op blenddata.OraclePrice, now int64) bool {
-	return op.PriceTimestamp >= now-int64(blendrates.MaxPriceAge/time.Second)
+	return op.PriceTimestamp >= now-int64(blendrates.MaxPriceAge/time.Second) &&
+		op.PriceTimestamp <= now+int64(blendrates.MaxPriceFutureSkew/time.Second)
 }
 
 // isUsablePrice reports whether a stored price is fresh and has decimals in
