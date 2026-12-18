@@ -5,7 +5,6 @@ package blend
 
 import (
 	"context"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
@@ -152,6 +151,7 @@ func pinnedBackstopSet(networkPassphrase string) map[string]struct{} {
 // pool from this WASM, on every network, so a contract whose spec matches
 // poolRequiredFunctions is classified as a pool only when its hash is listed
 // here. A Blend pool release with a new WASM needs its hash added here.
+// Keys are lowercase hex, the form every WasmCandidate.Hash carries.
 var poolWasmHashes = map[string]string{
 	"a41fc53d6753b6c04eb15b021c55052366a4c8e0e21bc72700f461264ec1350e": "Blend v2 / v2.1 pool",
 }
@@ -342,7 +342,7 @@ func (v *Validator) matchCandidates(candidates []services.WasmCandidate) map[typ
 		}
 		switch {
 		case matchPoolSpec(cand.SpecEntries):
-			if _, listed := poolWasmHashes[strings.ToLower(cand.Hash.String())]; !listed {
+			if _, listed := poolWasmHashes[cand.Hash.String()]; !listed {
 				log.Warnf("blend: wasm %s matches the Blend pool interface but is not a listed Blend pool WASM; not classified as Blend", cand.Hash)
 				if v.classificationFailures != nil {
 					v.classificationFailures.WithLabelValues(ProtocolID, "unlisted_pool_hash").Inc()

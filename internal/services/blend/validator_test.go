@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -433,14 +432,6 @@ func TestValidator_Match_PoolWasmHashes(t *testing.T) {
 		})
 		assert.Equal(t, map[indexerTypes.HashBytea]struct{}{listedPoolHash: {}}, matched)
 		assert.Zero(t, testutil.CollectAndCount(failures))
-	})
-
-	t.Run("listed hash in upper case is claimed", func(t *testing.T) {
-		upper := indexerTypes.HashBytea(strings.ToUpper(string(listedPoolHash)))
-		matched := NewValidator(nil).Match([]services.WasmCandidate{
-			{Hash: upper, SpecEntries: fullPoolSpec()},
-		})
-		assert.Equal(t, map[indexerTypes.HashBytea]struct{}{upper: {}}, matched)
 	})
 
 	t.Run("backstop spec is claimed whatever its hash", func(t *testing.T) {

@@ -75,9 +75,11 @@ type IngestionMetrics struct {
 	// unlisted_pool_hash (a WASM with the Blend pool functions whose hash is not
 	// a listed Blend pool WASM). Independently of this metric, the
 	// protocol_wasms row for the affected WASM is left with its protocol_id
-	// column NULL; for spec_extraction_error and validate_error, recover by
-	// re-running the protocol-setup CLI.
-	// PromQL: rate(wallet_ingestion_wasm_classification_failures_total[5m]) > 0
+	// column NULL unless a later validator claims the WASM; for
+	// spec_extraction_error and validate_error, recover by re-running the
+	// protocol-setup CLI. unlisted_pool_hash is a rejected match, not an
+	// error, so the alert excludes it.
+	// PromQL: rate(wallet_ingestion_wasm_classification_failures_total{reason!="unlisted_pool_hash"}[5m]) > 0
 	WasmClassificationFailuresTotal *prometheus.CounterVec
 	// ExternalRefContractsTotal counts contract instances whose executable is a
 	// CAP-0085 external reference: an (owner, tag) pair naming an entry in
