@@ -13,8 +13,8 @@ import (
 // init) and then call services.BuildValidators / services.BuildProcessors
 // with a single shared ProtocolDeps.
 func init() {
-	services.RegisterValidator(ProtocolID, func(deps services.ProtocolDeps) services.ProtocolValidator {
-		return newValidator(deps)
+	services.RegisterValidator(ProtocolID, func(services.ProtocolDeps) services.ProtocolValidator {
+		return NewValidator()
 	})
 	services.RegisterProcessor(ProtocolID, func(deps services.ProtocolDeps) services.ProtocolProcessor {
 		return newProcessor(deps)

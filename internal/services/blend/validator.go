@@ -1,22 +1,16 @@
 // Package blend implements the BLEND v2 lending protocol's on-chain
 // interface classification: matching candidate WASM signatures against the
-// Blend Pool and Backstop contract interfaces and, for pools, seeding
-// blend_pools with PoolConfig fetched via RPC at classification time.
+// Blend Pool and Backstop contract interfaces.
 package blend
 
 import (
 	"context"
-	"encoding/hex"
-	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/stellar/go-stellar-sdk/network"
-	"github.com/stellar/go-stellar-sdk/strkey"
-	"github.com/stellar/go-stellar-sdk/support/log"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/wallet-backend/internal/data"
-	blenddata "github.com/stellar/wallet-backend/internal/data/blend"
 	"github.com/stellar/wallet-backend/internal/indexer/types"
 	"github.com/stellar/wallet-backend/internal/services"
 	"github.com/stellar/wallet-backend/internal/services/wasmspec"
@@ -278,41 +272,25 @@ func matchBackstopSpec(contractSpec []xdr.ScSpecEntry) bool {
 }
 
 // Validator is Blend's implementation of services.ProtocolValidator. It
-// signature-checks candidate WASMs against both the Pool and Backstop
-// interfaces and, for any contract now (or already) classified as a Blend
-// pool, fetches PoolConfig via RPC and seeds blend_pools inside the supplied
-// dbTx. Backstop contracts get no such enrichment here — the backstop is a
-// per-network singleton with no equivalent "config" getter, and its stateful
-// tables are populated by the ledger-driven processor instead.
-type Validator struct {
-	// metadata is nil when no RPC is configured (e.g. the datastore-backed
-	// protocol-migrate path). Pool enrichment then becomes a no-op — pool
-	// signature matching is unaffected, and the processor backfills
-	// blend_pools from ledger events regardless.
-	metadata services.ContractMetadataService
-}
+// signature-checks candidate WASMs against the Pool and Backstop interfaces.
+// Classification makes no RPC call and writes no Blend rows: blend_pools and
+// the other Blend tables are written by the processor from ledger entries and
+// contract events.
+type Validator struct{}
 
 var _ services.ProtocolValidator = (*Validator)(nil)
 
-// NewValidator constructs a Blend validator with no metadata service
-// configured. Suitable for tests that exercise only the signature-check path
-// or that want to wire a custom metadata service in later.
+// NewValidator constructs a Blend validator.
 func NewValidator() *Validator {
 	return &Validator{}
-}
-
-// newValidator constructs a Blend validator from generic ProtocolDeps.
-func newValidator(deps services.ProtocolDeps) *Validator {
-	return &Validator{metadata: deps.ContractMetadataService}
 }
 
 // ProtocolID returns the identifier this validator classifies contracts as.
 func (v *Validator) ProtocolID() string { return ProtocolID }
 
 // Match runs the Blend Pool and Backstop signature checks over each
-// candidate WASM. Pool-vs-backstop roles are re-derived from candidates in
-// Prefetch (the framework's uniform return type can't carry them). See the
-// services.ProtocolValidator godoc for the framework-level contract.
+// candidate WASM. See the services.ProtocolValidator godoc for the
+// framework-level contract.
 func (v *Validator) Match(candidates []services.WasmCandidate) map[types.HashBytea]struct{} {
 	roles := v.matchCandidates(candidates)
 	out := make(map[types.HashBytea]struct{}, len(roles))
@@ -322,68 +300,15 @@ func (v *Validator) Match(candidates []services.WasmCandidate) map[types.HashByt
 	return out
 }
 
-// blendPlan is Prefetch's opaque payload to Apply: blend_pools rows seeded
-// from each candidate pool contract's get_config, fetched via RPC before any
-// database transaction opens.
-type blendPlan struct {
-	pools []blenddata.Pool
+// Prefetch returns an empty plan: Blend classification resolves nothing via
+// RPC.
+func (v *Validator) Prefetch(context.Context, services.RPCService, []services.WasmCandidate, map[types.HashBytea]struct{}, []services.ContractCandidate) (any, error) {
+	return nil, nil
 }
 
-// Prefetch fetches PoolConfig via RPC for every contract whose wasm is newly
-// matched as a Blend pool (roles re-derived from candidates) or already
-// classified as Blend by a prior run. Best-effort: per-contract fetch/decode
-// failures are logged and skipped, never propagated — a backstop contract
-// routed here (see collectPoolContracts) simply fails get_config and is
-// excluded. With no metadata service configured the plan is empty:
-// blend_pools stays unenriched at classification time and the ledger-driven
-// processor fills PoolConfig fields from subsequent events.
-func (v *Validator) Prefetch(ctx context.Context, _ services.RPCService, candidates []services.WasmCandidate, _ map[types.HashBytea]struct{}, contracts []services.ContractCandidate) (any, error) {
-	if v.metadata == nil {
-		return blendPlan{}, nil
-	}
-
-	poolContracts := v.collectPoolContracts(contracts, v.matchCandidates(candidates))
-	if len(poolContracts) == 0 {
-		return blendPlan{}, nil
-	}
-
-	seen := make(map[string]struct{}, len(poolContracts))
-	rows := make([]blenddata.Pool, 0, len(poolContracts))
-	for _, ct := range poolContracts {
-		addr, ok := decodeContractAddr(ct.ContractID)
-		if !ok {
-			log.Ctx(ctx).Debugf("blend: skipping pool contract with undecodable id %q", ct.ContractID)
-			continue
-		}
-		if _, dup := seen[addr]; dup {
-			continue
-		}
-		seen[addr] = struct{}{}
-
-		row, err := v.fetchPoolConfig(ctx, addr)
-		if err != nil {
-			log.Ctx(ctx).Debugf("blend: get_config unavailable for %s, skipping pool enrichment: %v", addr, err)
-			continue
-		}
-		rows = append(rows, row)
-	}
-	return blendPlan{pools: rows}, nil
-}
-
-// Apply upserts the blend_pools rows Prefetch already resolved. No RPC
-// happens here — see the services.ProtocolValidator contract.
-func (v *Validator) Apply(ctx context.Context, dbTx pgx.Tx, _ map[types.HashBytea]struct{}, _ []services.ContractCandidate, plan any, models *data.Models) error {
-	p, ok := plan.(blendPlan)
-	if !ok || len(p.pools) == 0 {
-		return nil
-	}
-	if models == nil || models.Blend.Pools == nil {
-		return nil
-	}
-	if err := models.Blend.Pools.BatchUpsert(ctx, dbTx, p.pools); err != nil {
-		return fmt.Errorf("upserting blend pools: %w", err)
-	}
-	log.Ctx(ctx).Debugf("blend validator: enriched %d blend_pools rows", len(p.pools))
+// Apply writes nothing. The processor creates each blend_pools row from the
+// pool's instance ledger entry.
+func (v *Validator) Apply(context.Context, pgx.Tx, map[types.HashBytea]struct{}, []services.ContractCandidate, any, *data.Models) error {
 	return nil
 }
 
@@ -404,101 +329,4 @@ func (v *Validator) matchCandidates(candidates []services.WasmCandidate) map[typ
 		}
 	}
 	return matched
-}
-
-// collectPoolContracts returns the contracts that should be attempted for
-// pool enrichment: those whose wasm was matched as a pool in this batch, plus
-// those whose wasm was already classified as Blend by a prior run.
-//
-// The prior-run case exists because Blend pools are deployed via a factory
-// that reuses one canonical pool wasm across every pool instance — a new
-// pool's wasm hash is typically already classified by the time its contract
-// instance shows up here, so it never appears in this batch's Candidates.
-// The framework's classification table only records protocol_id ("BLEND"),
-// not pool-vs-backstop, so a prior-run contract's role can't be recovered
-// here; it is included optimistically and left to enrichPools/fetchPoolConfig
-// to discover that a backstop contract has no get_config and skip it.
-func (v *Validator) collectPoolContracts(contracts []services.ContractCandidate, matched map[types.HashBytea]role) []services.ContractCandidate {
-	out := make([]services.ContractCandidate, 0, len(contracts))
-	for _, ct := range contracts {
-		if r, ok := matched[ct.WasmHash]; ok {
-			if r == rolePool {
-				out = append(out, ct)
-			}
-			continue
-		}
-		if ct.KnownProtocolID == ProtocolID {
-			out = append(out, ct)
-		}
-	}
-	return out
-}
-
-// fetchPoolConfig calls get_config on the pool at poolAddr via RPC simulation
-// and decodes the returned PoolConfig map into a blend_pools row. Name is
-// left nil — there is no name()/get_name() getter on the pool interface; the
-// processor fills it in from instance storage. Individual fields that fail
-// to decode (unexpected shape, missing key) are left nil rather than failing
-// the whole row, consistent with BatchUpsert's COALESCE semantics.
-func (v *Validator) fetchPoolConfig(ctx context.Context, poolAddr string) (blenddata.Pool, error) {
-	val, err := v.metadata.FetchSingleField(ctx, poolAddr, "get_config")
-	if err != nil {
-		return blenddata.Pool{}, fmt.Errorf("fetching get_config: %w", err)
-	}
-	m, ok := val.GetMap()
-	if !ok || m == nil {
-		return blenddata.Pool{}, fmt.Errorf("get_config: expected map, got %v", val.Type)
-	}
-
-	// LastModifiedLedger is deliberately left at its zero value: this runs in
-	// the Prefetch path, which has no ledger sequence to attribute the config
-	// to. blend_pools upserts the column as GREATEST(existing, incoming), so a
-	// 0 from enrichment never regresses a real ledger number the ledger-driven
-	// processor wrote. The true value arrives with the processor's first
-	// ledger-driven update; this call is a best-effort initial seed only.
-	row := blenddata.Pool{PoolContractID: types.AddressBytea(poolAddr)}
-
-	if fv, ok := mapGet(m, "oracle"); ok {
-		if addr, ok := addrString(fv); ok {
-			row.OracleContractID = types.AddressBytea(addr)
-		}
-	}
-	if fv, ok := mapGet(m, "bstop_rate"); ok {
-		if u, ok := u32Val(fv); ok {
-			rate := int32(u)
-			row.BackstopRate = &rate
-		}
-	}
-	if fv, ok := mapGet(m, "status"); ok {
-		if u, ok := u32Val(fv); ok {
-			status := int32(u)
-			row.Status = &status
-		}
-	}
-	if fv, ok := mapGet(m, "max_positions"); ok {
-		if u, ok := u32Val(fv); ok {
-			maxPositions := int32(u)
-			row.MaxPositions = &maxPositions
-		}
-	}
-	if fv, ok := mapGet(m, "min_collateral"); ok {
-		if s, ok := i128String(fv); ok {
-			row.MinCollateral = &s
-		}
-	}
-	return row, nil
-}
-
-// decodeContractAddr converts a hex-encoded HashBytea (32 bytes) into the
-// strkey C-address representation. Returns false on any decode error.
-func decodeContractAddr(hash types.HashBytea) (string, bool) {
-	raw, err := hex.DecodeString(string(hash))
-	if err != nil {
-		return "", false
-	}
-	addr, err := strkey.Encode(strkey.VersionByteContract, raw)
-	if err != nil {
-		return "", false
-	}
-	return addr, true
 }

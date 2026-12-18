@@ -154,7 +154,6 @@ func TestPoolModel_BatchUpsert(t *testing.T) {
 
 	t.Run("re-upsert with a lower ledger never regresses last_modified_ledger", func(t *testing.T) {
 		runInTx(t, ctx, pool, func(tx pgx.Tx) {
-			// Validator enrichment carries no ledger context and writes 0.
 			require.NoError(t, m.BatchUpsert(ctx, tx, []blend.Pool{{
 				PoolContractID:     types.AddressBytea(poolAddr),
 				Status:             i32Ptr(4),

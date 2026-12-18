@@ -50,8 +50,8 @@ type PoolModelInterface interface {
 	// column uses COALESCE(EXCLUDED.col, blend_pools.col) so a nil field (not
 	// known/changed by the event that produced this row) never clobbers a
 	// previously known value. last_modified_ledger only moves forward
-	// (GREATEST), so validator enrichment writing ledger 0 never regresses a
-	// ledger recorded by the processor.
+	// (GREATEST), so a row carrying a lower ledger never regresses the stored
+	// one.
 	BatchUpsert(ctx context.Context, dbTx pgx.Tx, rows []Pool) error
 	// SetRewardZone makes poolIDs the exact reward-zone membership set of
 	// backstopID's pools: listed pools become members, its other pools
