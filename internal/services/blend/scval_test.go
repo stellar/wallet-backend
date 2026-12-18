@@ -212,6 +212,44 @@ func TestU32Val(t *testing.T) {
 	})
 }
 
+func TestInt32U32Val(t *testing.T) {
+	t.Run("accepts math.MaxInt32", func(t *testing.T) {
+		u, ok := int32U32Val(u32ScVal(math.MaxInt32))
+		require.True(t, ok)
+		assert.Equal(t, uint32(math.MaxInt32), u)
+	})
+
+	for name, in := range map[string]xdr.ScVal{
+		"a value above math.MaxInt32": u32ScVal(math.MaxInt32 + 1),
+		"math.MaxUint32":              u32ScVal(math.MaxUint32),
+		"a non-u32 value":             u64ScVal(1),
+	} {
+		t.Run("returns false for "+name, func(t *testing.T) {
+			_, ok := int32U32Val(in)
+			assert.False(t, ok)
+		})
+	}
+}
+
+func TestInt64U64Val(t *testing.T) {
+	t.Run("accepts math.MaxInt64", func(t *testing.T) {
+		u, ok := int64U64Val(u64ScVal(math.MaxInt64))
+		require.True(t, ok)
+		assert.Equal(t, uint64(math.MaxInt64), u)
+	})
+
+	for name, in := range map[string]xdr.ScVal{
+		"a value above math.MaxInt64": u64ScVal(math.MaxInt64 + 1),
+		"math.MaxUint64":              u64ScVal(math.MaxUint64),
+		"a non-u64 value":             u32ScVal(1),
+	} {
+		t.Run("returns false for "+name, func(t *testing.T) {
+			_, ok := int64U64Val(in)
+			assert.False(t, ok)
+		})
+	}
+}
+
 func TestStringVal(t *testing.T) {
 	t.Run("decodes a string value", func(t *testing.T) {
 		s, ok := stringVal(stringScVal("Fixed Pool v2"))

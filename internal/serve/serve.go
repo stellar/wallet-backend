@@ -423,7 +423,9 @@ func addComplexityCalculation(config *generated.Config) {
 	// ≤ 30ish entries) and documented assumptions where it doesn't
 	// (pools/backstop-deposits/open-auctions per ACCOUNT have no on-chain cap →
 	// priced at 10, a deliberate pricing assumption, not a runtime truncation — the
-	// resolver always returns every row).
+	// resolver always returns every row). The reserves bound is enforced at
+	// ingest: a reserve or position entry with a reserve index of 30 or above is
+	// rejected when it is decoded (blend.MaxReserves).
 	blendReservesBound := func(childComplexity int) int { return childComplexity * 30 }
 	config.Complexity.BlendPool.Reserves = blendReservesBound
 	config.Complexity.BlendPoolPosition.Reserves = blendReservesBound

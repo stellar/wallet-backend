@@ -421,7 +421,9 @@ func (d *blendAssembly) computeReserveRates(poolAddr string, reserve blenddata.R
 	}
 	irMod := new(big.Rat).SetFrac(irModRaw, big.NewInt(scalar7))
 
-	curve := blendrates.Curve{Util: reserve.Util, RBase: reserve.RBase, ROne: reserve.ROne, RTwo: reserve.RTwo, RThree: reserve.RThree}
+	// The slope columns are INTEGER holding the contract's u32 bit pattern
+	// (the contract does not bound them), so they are read back as unsigned.
+	curve := blendrates.Curve{Util: reserve.Util, RBase: reserve.RBase, ROne: uint32(reserve.ROne), RTwo: uint32(reserve.RTwo), RThree: uint32(reserve.RThree)}
 	currentUtil := blendrates.Utilization(bSupply, bRate, dSupply, dRate)
 	borrowAPR := blendrates.BorrowAPR(currentUtil, curve, irMod)
 

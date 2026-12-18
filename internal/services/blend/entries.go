@@ -13,6 +13,11 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
+// MaxReserves mirrors the Blend v2 pool contract's MAX_RESERVES: a pool holds
+// at most 30 reserves, so reserve indexes run 0..29 and reserve emission token
+// IDs (index*2 for debt, index*2+1 for supply) run 0..59.
+const MaxReserves = 30
+
 // EntryKind identifies which Blend storage entry a DecodedEntry represents.
 // KindIgnored is the zero value so an unrecognized or unmodeled key never
 // aliases a real kind.
@@ -235,8 +240,10 @@ type DecodedEntry struct {
 // change. It never panics: an unrecognized key shape (a key symbol this
 // package doesn't track, an unexpected ScVal type for the LedgerKey) decodes
 // to KindIgnored with a nil error. Only a recognized key whose value fails
-// to match its expected shape (missing field, wrong ScVal type) is reported
-// as an error — the processor is expected to log and skip those.
+// to match its expected shape (missing field, wrong ScVal type, a value too
+// large for its stored column, a reserve index or reserve token ID beyond
+// MaxReserves) is reported as an error — the processor is expected to log and
+// skip those.
 func DecodeEntry(change ingest.Change) (DecodedEntry, error) {
 	entry := change.Post
 	removed := false
@@ -346,9 +353,9 @@ func decodePoolInstanceData(storage *xdr.ScMap) (*PoolInstanceData, error) {
 	cfgR := &mapReader{m: cfgMap, kind: "PoolInstance.Config"}
 	payload := &PoolInstanceData{
 		Oracle:        readField(cfgR, "oracle", addrString),
-		BstopRate:     readField(cfgR, "bstop_rate", u32Val),
-		Status:        readField(cfgR, "status", u32Val),
-		MaxPositions:  readField(cfgR, "max_positions", u32Val),
+		BstopRate:     readField(cfgR, "bstop_rate", int32U32Val),
+		Status:        readField(cfgR, "status", int32U32Val),
+		MaxPositions:  readField(cfgR, "max_positions", int32U32Val),
 		MinCollateral: readField(cfgR, "min_collateral", i128String),
 	}
 	if cfgR.err != nil {
@@ -475,7 +482,8 @@ func decodePoolUserKey(elems []xdr.ScVal, kind string) (pool, user string, err e
 }
 
 // decodeUserReserveKey decodes a UserReserveKey argument {reserve_id u32,
-// user Address} out of a 2-elem key vec.
+// user Address} out of a 2-elem key vec. reserve_id is a reserve emission
+// token ID, so a value at or above 2*MaxReserves is rejected.
 func decodeUserReserveKey(elems []xdr.ScVal, kind string) (reserveID uint32, user string, err error) {
 	m, err := decodeMapArg(elems, kind)
 	if err != nil {
@@ -486,6 +494,9 @@ func decodeUserReserveKey(elems []xdr.ScVal, kind string) (reserveID uint32, use
 	user = readField(r, "user", addrString)
 	if r.err != nil {
 		return 0, "", r.err
+	}
+	if reserveID >= 2*MaxReserves {
+		return 0, "", fmt.Errorf("blend: %s: reserve_id %d is not below %d", kind, reserveID, 2*MaxReserves)
 	}
 	return reserveID, user, nil
 }
@@ -526,10 +537,10 @@ func decodeEmissionData(v xdr.ScVal, kind string) (*EmissionData, error) {
 	}
 	r := &mapReader{m: m, kind: kind}
 	data := &EmissionData{
-		Eps:        readField(r, "eps", u64Val),
-		Expiration: readField(r, "expiration", u64Val),
+		Eps:        readField(r, "eps", int64U64Val),
+		Expiration: readField(r, "expiration", int64U64Val),
 		Index:      readField(r, "index", i128String),
-		LastTime:   readField(r, "last_time", u64Val),
+		LastTime:   readField(r, "last_time", int64U64Val),
 	}
 	if r.err != nil {
 		return nil, r.err
@@ -574,25 +585,28 @@ func decodeResConfig(cd xdr.ContractDataEntry, elems []xdr.ScVal, removed bool) 
 
 	r := &mapReader{m: m, kind: kind}
 	cfg := &ReserveConfigData{
-		CFactor:    readField(r, "c_factor", u32Val),
+		CFactor:    readField(r, "c_factor", int32U32Val),
 		Decimals:   readField(r, "decimals", u32Val),
 		Enabled:    readField(r, "enabled", boolVal),
 		Index:      readField(r, "index", u32Val),
-		LFactor:    readField(r, "l_factor", u32Val),
-		MaxUtil:    readField(r, "max_util", u32Val),
-		RBase:      readField(r, "r_base", u32Val),
+		LFactor:    readField(r, "l_factor", int32U32Val),
+		MaxUtil:    readField(r, "max_util", int32U32Val),
+		RBase:      readField(r, "r_base", int32U32Val),
 		ROne:       readField(r, "r_one", u32Val),
 		RThree:     readField(r, "r_three", u32Val),
 		RTwo:       readField(r, "r_two", u32Val),
-		Reactivity: readField(r, "reactivity", u32Val),
+		Reactivity: readField(r, "reactivity", int32U32Val),
 		SupplyCap:  readField(r, "supply_cap", i128String),
-		Util:       readField(r, "util", u32Val),
+		Util:       readField(r, "util", int32U32Val),
 	}
 	if r.err != nil {
 		return DecodedEntry{}, r.err
 	}
 	if cfg.Decimals > MaxDecimals {
 		return DecodedEntry{}, fmt.Errorf("blend: %s(%s): decimals %d exceeds cap of %d", kind, asset, cfg.Decimals, MaxDecimals)
+	}
+	if cfg.Index >= MaxReserves {
+		return DecodedEntry{}, fmt.Errorf("blend: %s(%s): reserve index %d is not below %d", kind, asset, cfg.Index, MaxReserves)
 	}
 
 	out.ResConfig = cfg
@@ -624,7 +638,7 @@ func decodeResData(cd xdr.ContractDataEntry, elems []xdr.ScVal, removed bool) (D
 		DRate:          readField(r, "d_rate", nonNegativeI128String),
 		DSupply:        readField(r, "d_supply", nonNegativeI128String),
 		IRMod:          readField(r, "ir_mod", nonNegativeI128String),
-		LastTime:       readField(r, "last_time", u64Val),
+		LastTime:       readField(r, "last_time", int64U64Val),
 	}
 	if r.err != nil {
 		return DecodedEntry{}, r.err
@@ -639,6 +653,9 @@ func decodeEmisData(cd xdr.ContractDataEntry, elems []xdr.ScVal, removed bool) (
 	tokenID, err := decodeU32Arg(elems, kind)
 	if err != nil {
 		return DecodedEntry{}, err
+	}
+	if tokenID >= 2*MaxReserves {
+		return DecodedEntry{}, fmt.Errorf("blend: %s: reserve token ID %d is not below %d", kind, tokenID, 2*MaxReserves)
 	}
 
 	out := DecodedEntry{Kind: KindEmisData, Removed: removed, TokenID: tokenID}
@@ -674,7 +691,7 @@ func decodeAuction(cd xdr.ContractDataEntry, elems []xdr.ScVal, removed bool) (D
 	r := &mapReader{m: m, kind: kind}
 	data := &AuctionData{
 		Bid:   readField(r, "bid", mapAddrI128),
-		Block: readField(r, "block", u32Val),
+		Block: readField(r, "block", int32U32Val),
 		Lot:   readField(r, "lot", mapAddrI128),
 	}
 	if r.err != nil {
@@ -710,6 +727,13 @@ func decodePositions(cd xdr.ContractDataEntry, elems []xdr.ScVal, removed bool) 
 	}
 	if r.err != nil {
 		return DecodedEntry{}, r.err
+	}
+	for _, byIndex := range []map[uint32]string{positions.Collateral, positions.Liabilities, positions.Supply} {
+		for idx := range byIndex {
+			if idx >= MaxReserves {
+				return DecodedEntry{}, fmt.Errorf("blend: %s(%s): reserve index %d is not below %d", kind, user, idx, MaxReserves)
+			}
+		}
 	}
 
 	out.Positions = positions
@@ -768,7 +792,7 @@ func decodeBackstopUserBalance(cd xdr.ContractDataEntry, elems []xdr.ScVal, remo
 		}
 		qr := &mapReader{m: q4wMap, kind: "Q4W"}
 		amount := readField(qr, "amount", i128String)
-		exp := readField(qr, "exp", u64Val)
+		exp := readField(qr, "exp", int64U64Val)
 		if qr.err != nil {
 			return DecodedEntry{}, qr.err
 		}
@@ -882,7 +906,7 @@ func readField[T any](r *mapReader, field string, decode func(xdr.ScVal) (T, boo
 	}
 	out, ok := decode(v)
 	if !ok {
-		r.err = fmt.Errorf("blend: %s: field %q has an unexpected %v value", r.kind, field, v.Type)
+		r.err = fmt.Errorf("blend: %s: field %q has unexpected type %v or a value out of range", r.kind, field, v.Type)
 		return zero
 	}
 	return out
