@@ -199,7 +199,7 @@ Recorded on `ingest`. The lag gauge updates once per second in live mode only.
 | `wallet_ingestion_state_change_processing_duration_seconds` | histogram | `processor` | Time per state-change processor, for example `EffectsProcessor` or `TokenTransferProcessor` |
 | `wallet_ingestion_state_changes_total` | counter | `type`, `category` | State changes written. `type` holds the state-change reason |
 | `wallet_ingestion_protocol_state_processing_duration_seconds` | histogram | `protocol_id`, `phase` | Protocol state time per phase: `process_ledger`, `persist_history`, `persist_current_state` |
-| `wallet_ingestion_wasm_classification_failures_total` | counter | `protocol_id`, `reason` | WASM classification errors. `protocol_id` is the validator tried, or `unknown`. `reason` is `spec_extraction_error` or `validate_error`. Re-run `protocol-setup` to recover |
+| `wallet_ingestion_wasm_classification_failures_total` | counter | `protocol_id`, `reason` | WASM classification errors. `protocol_id` is the validator tried, or `unknown`. `reason` is `spec_extraction_error` or `validate_error` (re-run `protocol-setup` to recover), or `unlisted_pool_hash`: a WASM matches the Blend pool functions but is not a listed Blend pool WASM, so Blend does not classify it. The ingest log names the hash |
 | `wallet_ingestion_external_ref_contracts_total` | counter | none | Contract instances whose executable is a CAP-0085 external reference with no WASM hash. These stay unclassified |
 
 ### Protocol migration

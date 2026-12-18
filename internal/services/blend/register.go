@@ -1,6 +1,8 @@
 package blend
 
 import (
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/stellar/wallet-backend/internal/services"
 )
 
@@ -13,8 +15,12 @@ import (
 // init) and then call services.BuildValidators / services.BuildProcessors
 // with a single shared ProtocolDeps.
 func init() {
-	services.RegisterValidator(ProtocolID, func(services.ProtocolDeps) services.ProtocolValidator {
-		return NewValidator()
+	services.RegisterValidator(ProtocolID, func(deps services.ProtocolDeps) services.ProtocolValidator {
+		var classificationFailures *prometheus.CounterVec
+		if deps.MetricsService != nil {
+			classificationFailures = deps.MetricsService.Ingestion.WasmClassificationFailuresTotal
+		}
+		return NewValidator(classificationFailures)
 	})
 	services.RegisterProcessor(ProtocolID, func(deps services.ProtocolDeps) services.ProtocolProcessor {
 		return newProcessor(deps)
