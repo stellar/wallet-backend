@@ -295,6 +295,63 @@ func TestDecodeEntry_ResData(t *testing.T) {
 	}, got.ResData)
 }
 
+func TestDecodeEntry_ResData_AmountSign(t *testing.T) {
+	resDataVal := func(override string, v xdr.ScVal) xdr.ScVal {
+		fields := map[string]xdr.ScVal{
+			"b_rate":          i128ScVal(1_050_000_000_000),
+			"b_supply":        i128ScVal(100_000_000_000),
+			"backstop_credit": i128ScVal(500),
+			"d_rate":          i128ScVal(1_020_000_000_000),
+			"d_supply":        i128ScVal(40_000_000_000),
+			"ir_mod":          i128ScVal(1_000_000_000_000),
+		}
+		if override != "" {
+			fields[override] = v
+		}
+		return mapValScVal(mapScVal(
+			symEntry("b_rate", fields["b_rate"]),
+			symEntry("b_supply", fields["b_supply"]),
+			symEntry("backstop_credit", fields["backstop_credit"]),
+			symEntry("d_rate", fields["d_rate"]),
+			symEntry("d_supply", fields["d_supply"]),
+			symEntry("ir_mod", fields["ir_mod"]),
+			symEntry("last_time", u64ScVal(1_700_000_000)),
+		))
+	}
+
+	for _, field := range []string{"b_rate", "b_supply", "backstop_credit", "d_rate", "d_supply", "ir_mod"} {
+		t.Run("rejects negative "+field, func(t *testing.T) {
+			key := vecScVal(symScVal("ResData"), contractAddrScVal(t, randomContractAddr(t)))
+			_, err := DecodeEntry(createdChange(key, resDataVal(field, i128ScVal(-1))))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), field)
+		})
+	}
+
+	t.Run("accepts zero amounts", func(t *testing.T) {
+		key := vecScVal(symScVal("ResData"), contractAddrScVal(t, randomContractAddr(t)))
+		val := mapValScVal(mapScVal(
+			symEntry("b_rate", i128ScVal(0)),
+			symEntry("b_supply", i128ScVal(0)),
+			symEntry("backstop_credit", i128ScVal(0)),
+			symEntry("d_rate", i128ScVal(0)),
+			symEntry("d_supply", i128ScVal(0)),
+			symEntry("ir_mod", i128ScVal(0)),
+			symEntry("last_time", u64ScVal(0)),
+		))
+		got, err := DecodeEntry(createdChange(key, val))
+		require.NoError(t, err)
+		assert.Equal(t, &ReserveDataData{
+			BRate:          "0",
+			BSupply:        "0",
+			BackstopCredit: "0",
+			DRate:          "0",
+			DSupply:        "0",
+			IRMod:          "0",
+		}, got.ResData)
+	})
+}
+
 func TestDecodeEntry_EmisData(t *testing.T) {
 	key := vecScVal(symScVal("EmisData"), u32ScVal(5))
 	val := mapValScVal(mapScVal(

@@ -127,6 +127,33 @@ func TestUtilization(t *testing.T) {
 		got := Utilization(big.NewInt(100), mustBigInt("1000000000000"), big.NewInt(0), big.NewInt(999))
 		assertRatEqual(t, big.NewRat(0, 1), got)
 	})
+
+	// Utilization stays in [0,1] and never divides by zero for any sign of
+	// its inputs.
+	t.Run("zero when dSupply is negative and supply is zero", func(t *testing.T) {
+		got := Utilization(big.NewInt(0), big.NewInt(0), big.NewInt(-100), mustBigInt("1000000000000"))
+		assertRatEqual(t, big.NewRat(0, 1), got)
+	})
+
+	t.Run("zero when dSupply is negative and supply is positive", func(t *testing.T) {
+		got := Utilization(big.NewInt(100), mustBigInt("1000000000000"), big.NewInt(-50), mustBigInt("1000000000000"))
+		assertRatEqual(t, big.NewRat(0, 1), got)
+	})
+
+	t.Run("zero when dRate is negative", func(t *testing.T) {
+		got := Utilization(big.NewInt(100), mustBigInt("1000000000000"), big.NewInt(50), mustBigInt("-1000000000000"))
+		assertRatEqual(t, big.NewRat(0, 1), got)
+	})
+
+	t.Run("clamped to 1 when bSupply is negative but debt is outstanding", func(t *testing.T) {
+		got := Utilization(big.NewInt(-100), mustBigInt("1000000000000"), big.NewInt(50), mustBigInt("1000000000000"))
+		assertRatEqual(t, big.NewRat(1, 1), got)
+	})
+
+	t.Run("zero when bRate is zero and liabilities are negative", func(t *testing.T) {
+		got := Utilization(big.NewInt(100), big.NewInt(0), big.NewInt(-50), mustBigInt("1000000000000"))
+		assertRatEqual(t, big.NewRat(0, 1), got)
+	})
 }
 
 func TestBorrowAPR(t *testing.T) {
