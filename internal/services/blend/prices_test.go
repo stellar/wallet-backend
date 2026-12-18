@@ -7,6 +7,7 @@ package blend
 import (
 	"context"
 	"errors"
+	"math"
 	"math/big"
 	"testing"
 	"time"
@@ -408,10 +409,14 @@ func TestSnapshotOnce_FuturePriceSkipped(t *testing.T) {
 	insertBlendPool(t, ctx, pool, poolA, oracle)
 	insertBlendReserve(t, ctx, pool, poolA, assetNearFuture, 0)
 	insertBlendReserve(t, ctx, pool, poolA, assetFarFuture, 1)
+	assetMaxTimestamp := randomContractAddr(t)
+	insertBlendReserve(t, ctx, pool, poolA, assetMaxTimestamp, 2)
 
 	assetNearFutureArg, err := buildSep40StellarAsset(assetNearFuture)
 	require.NoError(t, err)
 	assetFarFutureArg, err := buildSep40StellarAsset(assetFarFuture)
+	require.NoError(t, err)
+	assetMaxTimestampArg, err := buildSep40StellarAsset(assetMaxTimestamp)
 	require.NoError(t, err)
 
 	now := time.Now().Unix()
@@ -422,6 +427,10 @@ func TestSnapshotOnce_FuturePriceSkipped(t *testing.T) {
 		Return(priceDataScVal(100_000_000, uint64(now+60)), nil).Once()
 	meta.On("FetchSingleField", mock.Anything, oracle, "lastprice", []xdr.ScVal{assetFarFutureArg}).
 		Return(priceDataScVal(200_000_000, uint64(now+60*60)), nil).Once()
+	// The largest u64 turns negative as an int64; it must count as a future
+	// timestamp, not as an old one.
+	meta.On("FetchSingleField", mock.Anything, oracle, "lastprice", []xdr.ScVal{assetMaxTimestampArg}).
+		Return(priceDataScVal(300_000_000, math.MaxUint64), nil).Once()
 
 	bpm := metrics.NewMetrics(prometheus.NewRegistry()).BlendPrices
 	svc := newTestSnapshotService(t, oraclePrices, meta, "", nil, bpm)
@@ -435,10 +444,10 @@ func TestSnapshotOnce_FuturePriceSkipped(t *testing.T) {
 	assert.Equal(t, 1, countOraclePriceRows(t, ctx, pool))
 
 	assert.Equal(t, 1.0, testutil.ToFloat64(bpm.FetchesTotal.WithLabelValues("success")))
-	assert.Equal(t, 1.0, testutil.ToFloat64(bpm.FetchesTotal.WithLabelValues("invalid")))
+	assert.Equal(t, 2.0, testutil.ToFloat64(bpm.FetchesTotal.WithLabelValues("invalid")))
 	assert.Equal(t, 0.0, testutil.ToFloat64(bpm.FetchesTotal.WithLabelValues("stale")))
 	assert.Equal(t, 0.0, testutil.ToFloat64(bpm.OldestPriceAge),
-		"future timestamps give negative ages, which never lower the gauge below zero")
+		"future timestamps do not move the oldest-price-age gauge")
 }
 
 // TestSnapshotOnce_NoDecodedPriceKeepsOldestAgeGauge covers the oldest-price-

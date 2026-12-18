@@ -226,14 +226,14 @@ func (s *PriceSnapshotService) SnapshotOnce(ctx context.Context) error {
 // response, a price the pool contract would reject as stale (older than
 // MaxPriceAge against now) or invalid (≤ 0), and a price timestamped more
 // than MaxPriceFutureSkew after now (also counted invalid). A decimals()
-// failure aborts this oracle's whole batch — every target's price is meaningless without
-// it — but is isolated to this oracle by the caller. A single target's
+// failure aborts this oracle's whole batch — every target's price is
+// meaningless without it — but is isolated to this oracle by the caller. A single target's
 // lastprice failure is isolated to that target: the rest of this oracle's
 // targets are still attempted. The second return value is the age in
 // seconds of the oldest positive price decoded (including skipped-as-stale
 // ones — that growth is the dead-oracle signal the gauge exists for;
-// invalid ≤ 0 prices are excluded, their timestamps mean nothing, and a
-// future timestamp yields a negative age that never exceeds the zero start).
+// invalid ≤ 0 prices and prices dated beyond the future allowance are
+// excluded, their timestamps mean nothing).
 func (s *PriceSnapshotService) snapshotOracle(ctx context.Context, oracle string, targets []blenddata.PriceTarget, now int64) ([]blenddata.OraclePrice, int64, error) {
 	decimalsVal, err := s.metadata.FetchSingleField(ctx, oracle, "decimals")
 	if err != nil {
@@ -282,17 +282,18 @@ func (s *PriceSnapshotService) snapshotOracle(ctx context.Context, oracle string
 			s.metrics.FetchesTotal.WithLabelValues("invalid").Inc()
 			continue
 		}
+		// Checked first and as uint64, so no u64 timestamp can wrap: now is a
+		// positive unix time, so the bound cannot overflow, and every timestamp
+		// that passes fits the int64 arithmetic below.
+		if priceData.Timestamp > uint64(now)+uint64(MaxPriceFutureSkew/time.Second) {
+			s.metrics.FetchesTotal.WithLabelValues("invalid").Inc()
+			continue
+		}
 		if age := now - int64(priceData.Timestamp); age > oldestAge {
 			oldestAge = age
 		}
 		if int64(priceData.Timestamp) < now-int64(MaxPriceAge/time.Second) {
 			s.metrics.FetchesTotal.WithLabelValues("stale").Inc()
-			continue
-		}
-		// Compared as uint64 so no u64 timestamp can wrap; now is a positive
-		// unix time, so the bound itself cannot overflow.
-		if priceData.Timestamp > uint64(now)+uint64(MaxPriceFutureSkew/time.Second) {
-			s.metrics.FetchesTotal.WithLabelValues("invalid").Inc()
 			continue
 		}
 
