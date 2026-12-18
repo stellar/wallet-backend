@@ -8,6 +8,8 @@ import (
 	set "github.com/deckarep/golang-set/v2"
 	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/xdr"
+
+	"github.com/stellar/wallet-backend/internal/indexer/types"
 )
 
 var (
@@ -89,9 +91,12 @@ func participantsForSorobanOp(op *TransactionOperationWrapper, participants set.
 		if contractData.Key.Type != xdr.ScValTypeScvLedgerKeyNonce {
 			continue
 		}
-		authorizer, err := contractData.Contract.String()
+		authorizer, storable, err := types.StorableAddressString(contractData.Contract)
 		if err != nil {
 			return fmt.Errorf("converting nonce entry address to string: %w", err)
+		}
+		if !storable {
+			continue
 		}
 		participants.Add(authorizer)
 	}

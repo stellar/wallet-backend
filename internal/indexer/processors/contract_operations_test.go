@@ -654,6 +654,43 @@ func Test_participantsForSorobanOp_authorizersFromNonceEntries(t *testing.T) {
 	assert.Equal(t, set.NewThreadUnsafeSet(txSourceAccount, accountID1, contractID1), participants)
 }
 
+// Test_participantsForSorobanOp_nonceEntryAddressKinds: a muxed nonce owner is recorded as
+// its base address, and an owner kind no row can store is skipped.
+func Test_participantsForSorobanOp_nonceEntryAddressKinds(t *testing.T) {
+	muxedAccount := xdr.ScAddress{
+		Type:         xdr.ScAddressTypeScAddressTypeMuxedAccount,
+		MuxedAccount: &xdr.MuxedEd25519Account{Id: 7, Ed25519: *makeScAddress(accountID1).AccountId.Ed25519},
+	}
+	muxedContract := xdr.ScAddress{
+		Type:          xdr.ScAddressTypeScAddressTypeMuxedContract,
+		MuxedContract: &xdr.MuxedContract{Id: 7, ContractId: *makeScContract(contractID1).ContractId},
+	}
+	claimableBalance := xdr.ScAddress{
+		Type: xdr.ScAddressTypeScAddressTypeClaimableBalance,
+		ClaimableBalanceId: &xdr.ClaimableBalanceId{
+			Type: xdr.ClaimableBalanceIdTypeClaimableBalanceIdTypeV0,
+			V0:   &xdr.Hash{1, 2, 3},
+		},
+	}
+	liquidityPool := xdr.ScAddress{
+		Type:            xdr.ScAddressTypeScAddressTypeLiquidityPool,
+		LiquidityPoolId: &xdr.PoolId{4, 5, 6},
+	}
+
+	op := makeInvokeContractOp()
+	setOperationMeta(op, xdr.LedgerEntryChanges{
+		nonceEntryCreated(muxedAccount, 1),
+		nonceEntryCreated(muxedContract, 2),
+		nonceEntryCreated(claimableBalance, 3),
+		nonceEntryCreated(liquidityPool, 4),
+	}, nil)
+
+	participants := set.NewThreadUnsafeSet[string]()
+	err := participantsForSorobanOp(op, participants)
+	require.NoError(t, err)
+	assert.Equal(t, set.NewThreadUnsafeSet(txSourceAccount, accountID1, contractID1), participants)
+}
+
 // Test_participantsForSorobanOp_ignoresEventEmitters: a contract that emitted an event did
 // not authorise the operation, so it is not a participant.
 func Test_participantsForSorobanOp_ignoresEventEmitters(t *testing.T) {

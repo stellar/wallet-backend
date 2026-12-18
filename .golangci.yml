@@ -23,8 +23,16 @@ linters:
     - unconvert
     - unparam
     - exhaustive
+    - forbidigo
 
   settings:
+    forbidigo:
+      forbid:
+        - pattern: ^xdr\.ScAddress\.String$
+          pkg: ^github\.com/stellar/go-stellar-sdk/xdr$
+          msg: use types.StorableAddressString, which reduces muxed addresses to their base and rejects kinds no row can store
+      analyze-types: true
+
     staticcheck:
       checks:
         - all
@@ -50,6 +58,15 @@ linters:
       - path: (_test\.go|dbtest\.go)$
         linters: [errcheck]
         text: '\.Close()|\.Rollback()'
+
+      # the ScAddress string rule applies to non-test code under internal/,
+      # except the helper it points to
+      - path: _test\.go
+        linters: [forbidigo]
+      - path-except: ^internal/
+        linters: [forbidigo]
+      - path: ^internal/indexer/types/types\.go$
+        linters: [forbidigo]
 
       # Exclude some `staticcheck` messages.
       - linters: [staticcheck]
