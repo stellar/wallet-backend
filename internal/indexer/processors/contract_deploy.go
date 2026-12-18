@@ -187,9 +187,13 @@ func createdContractInstances(op *TransactionOperationWrapper) (map[string]struc
 		if contractData.Key.Type != xdr.ScValTypeScvLedgerKeyContractInstance {
 			continue
 		}
-		contractID, err := contractData.Contract.String()
+		// The key takes the plain C form calculateContractID returns, so lookups match.
+		contractID, storable, err := types.StorableAddressString(contractData.Contract)
 		if err != nil {
 			return nil, fmt.Errorf("converting contract address to string: %w", err)
+		}
+		if !storable {
+			continue
 		}
 		created[contractID] = struct{}{}
 	}

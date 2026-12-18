@@ -1302,6 +1302,68 @@ func TestCheckpointService_ExtractHolderAddress(t *testing.T) {
 	}
 }
 
+// TestCheckpointService_ProcessContractBalanceChange_HolderAddressKinds proves a muxed
+// holder reduces to its base address and a holder kind no row can store is skipped.
+func TestCheckpointService_ProcessContractBalanceChange_HolderAddressKinds(t *testing.T) {
+	service := &checkpointService{}
+
+	const holderAccount = "GAFOZZL77R57WMGES6BO6WJDEIFJ6662GMCVEX6ZESULRX3FRBGSSV5N"
+	holderHash := [32]byte{8, 8, 8}
+	holderContract := strkey.MustEncode(strkey.VersionByteContract, holderHash[:])
+	tokenHash := [32]byte{9, 9, 9}
+	cbHash := xdr.Hash{1, 2, 3}
+	poolID := xdr.PoolId{4, 5, 6}
+
+	tests := []struct {
+		name     string
+		holder   xdr.ScAddress
+		want     string
+		wantSkip bool
+	}{
+		{
+			name: "muxed_account_reduces_to_base",
+			holder: xdr.ScAddress{
+				Type:         xdr.ScAddressTypeScAddressTypeMuxedAccount,
+				MuxedAccount: &xdr.MuxedEd25519Account{Id: 7, Ed25519: *ptrToAccountID(holderAccount).Ed25519},
+			},
+			want: holderAccount,
+		},
+		{
+			name: "muxed_contract_reduces_to_base",
+			holder: xdr.ScAddress{
+				Type:          xdr.ScAddressTypeScAddressTypeMuxedContract,
+				MuxedContract: &xdr.MuxedContract{Id: 7, ContractId: xdr.ContractId(holderHash)},
+			},
+			want: holderContract,
+		},
+		{
+			name: "claimable_balance_skipped",
+			holder: xdr.ScAddress{
+				Type: xdr.ScAddressTypeScAddressTypeClaimableBalance,
+				ClaimableBalanceId: &xdr.ClaimableBalanceId{
+					Type: xdr.ClaimableBalanceIdTypeClaimableBalanceIdTypeV0,
+					V0:   &cbHash,
+				},
+			},
+			wantSkip: true,
+		},
+		{
+			name:     "liquidity_pool_skipped",
+			holder:   xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeLiquidityPool, LiquidityPoolId: &poolID},
+			wantSkip: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := makeSACBalanceChangeForHolder(tokenHash, tt.holder).Post.Data.MustContractData()
+			got, skip := service.processContractBalanceChange(entry)
+			assert.Equal(t, tt.wantSkip, skip)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 // processContractInstanceChange reads Val as a contract instance, but the
 // caller constrains only Key.Type. Key.Type and Val.Type are independent XDR
 // unions, so a mismatched Val must skip rather than panic the ingest

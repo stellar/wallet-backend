@@ -802,7 +802,9 @@ func (s *checkpointService) storeTokensInDB(
 	return nil
 }
 
-// extractHolderAddress extracts the account address from a contract balance entry key.
+// extractHolderAddress extracts the account address from a contract balance entry key. A
+// muxed address reduces to its base; an address kind no row can store is an error, which
+// processContractBalanceChange treats as a skip.
 func (s *checkpointService) extractHolderAddress(key xdr.ScVal) (string, error) {
 	keyVecPtr, ok := key.GetVec()
 	if !ok || keyVecPtr == nil {
@@ -824,9 +826,12 @@ func (s *checkpointService) extractHolderAddress(key xdr.ScVal) (string, error) 
 		return "", fmt.Errorf("second element is not a valid address")
 	}
 
-	holderAddress, err := scAddress.String()
+	holderAddress, storable, err := types.StorableAddressString(scAddress)
 	if err != nil {
 		return "", fmt.Errorf("converting address to string: %w", err)
+	}
+	if !storable {
+		return "", fmt.Errorf("address type %s cannot be stored", scAddress.Type)
 	}
 
 	return holderAddress, nil

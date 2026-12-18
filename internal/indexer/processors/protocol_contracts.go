@@ -120,7 +120,7 @@ func DescribeExternalRef(executable xdr.ContractExecutable) string {
 	if ref == nil {
 		return "external ref missing"
 	}
-	owner, err := ref.ExecutableOwner.String()
+	owner, err := ref.ExecutableOwner.String() //nolint:forbidigo // log text only; the raw strkey shows the exact owner
 	if err != nil {
 		owner = fmt.Sprintf("unencodable owner of type %s", ref.ExecutableOwner.Type)
 	}
