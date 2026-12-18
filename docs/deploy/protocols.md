@@ -109,7 +109,7 @@ Settings are the same as `protocol-migrate history`, plus:
 | --- | --- | --- |
 | `--start-ledger` | none | Required, above 0. Used only when the cursor does not exist yet, and by `--rebuild` |
 
-Current-state values are running totals. Pick a start ledger at or before the first ledger in which any of the protocol's contracts changed state. A later start gives wrong totals. The ledger source must serve that ledger, which usually means `LEDGER_BACKEND_TYPE=datastore`.
+Current-state values are running totals. Pick a start ledger at or before the first ledger in which any of the protocol's contracts changed state. A later start gives wrong totals. For Blend, that is the ledger of the earliest pool or backstop deployment: a pool's row in `blend_pools` is built from its instance entry, so a pool deployed before the start ledger has no row until that entry changes again. The ledger source must serve that ledger, which usually means `LEDGER_BACKEND_TYPE=datastore`.
 
 `--rebuild` runs one transaction that truncates the current-state tables (`TRUNCATE sep41_balances, sep41_allowances` for SEP-41), resets the cursor to `--start-ledger - 1`, and sets the status to `not_started`. `contract_tokens` is kept. Live ingestion stalls for every protocol while that transaction holds the cursor row, so the transaction gives up after waiting 5 seconds for a table lock. Rerun it if that happens. The API returns empty or partial balances for the protocol until the rebuild reaches live ingestion.
 
