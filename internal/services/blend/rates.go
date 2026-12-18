@@ -267,7 +267,7 @@ func ProjectRates(bRate, dRate, bSupply, dSupply *big.Int, borrowAPR *big.Rat, b
 	deltaT := now - lastTime
 	liabilities := new(big.Int).Mul(dSupply, dRate)
 	supply := new(big.Int).Mul(bSupply, bRate)
-	if deltaT <= 0 || bSupply.Sign() == 0 || liabilities.Sign() == 0 || supply.Sign() == 0 {
+	if deltaT <= 0 || liabilities.Sign() <= 0 || supply.Sign() <= 0 {
 		return new(big.Int).Set(bRate), new(big.Int).Set(dRate)
 	}
 
