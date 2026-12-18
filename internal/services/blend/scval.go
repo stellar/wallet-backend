@@ -13,6 +13,7 @@ package blend
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 	"unicode/utf8"
@@ -107,6 +108,26 @@ func u64Val(v xdr.ScVal) (uint64, bool) {
 		return 0, false
 	}
 	return uint64(u), true
+}
+
+// int32U32Val decodes an ScVal holding a u32 that is stored as an int32. A
+// value above math.MaxInt32 reports ok=false, as it would wrap negative.
+func int32U32Val(v xdr.ScVal) (uint32, bool) {
+	u, ok := u32Val(v)
+	if !ok || u > math.MaxInt32 {
+		return 0, false
+	}
+	return u, true
+}
+
+// int64U64Val decodes an ScVal holding a u64 that is stored as an int64. A
+// value above math.MaxInt64 reports ok=false, as it would wrap negative.
+func int64U64Val(v xdr.ScVal) (uint64, bool) {
+	u, ok := u64Val(v)
+	if !ok || u > math.MaxInt64 {
+		return 0, false
+	}
+	return u, true
 }
 
 // boolVal decodes an ScVal holding a bool.

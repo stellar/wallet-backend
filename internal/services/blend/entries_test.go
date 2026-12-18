@@ -592,6 +592,162 @@ func TestDecodeEntry_Auction(t *testing.T) {
 	})
 }
 
+// Values that do not fit their signed column, and reserve indexes or reserve
+// token IDs beyond MaxReserves, are rejected at decode like any other
+// malformed entry; the largest value that fits is kept.
+func TestDecodeEntry_RangeChecks(t *testing.T) {
+	user := randomAccountAddr(t)
+
+	poolInstance := func(bstopRate uint32) ingest.Change {
+		storage := mapScVal(symEntry("Config", mapValScVal(mapScVal(
+			symEntry("oracle", contractAddrScVal(t, randomContractAddr(t))),
+			symEntry("bstop_rate", u32ScVal(bstopRate)),
+			symEntry("status", u32ScVal(0)),
+			symEntry("max_positions", u32ScVal(4)),
+			symEntry("min_collateral", i128ScVal(1)),
+		))))
+		return createdChange(instanceKeyScVal(), instanceValScVal(storage))
+	}
+	resConfig := func(index, cFactor uint32) ingest.Change {
+		key := vecScVal(symScVal("ResConfig"), contractAddrScVal(t, randomContractAddr(t)))
+		val := mapValScVal(mapScVal(
+			symEntry("c_factor", u32ScVal(cFactor)),
+			symEntry("decimals", u32ScVal(7)),
+			symEntry("enabled", boolScVal(false)),
+			symEntry("index", u32ScVal(index)),
+			symEntry("l_factor", u32ScVal(9500)),
+			symEntry("max_util", u32ScVal(9500)),
+			symEntry("r_base", u32ScVal(100)),
+			symEntry("r_one", u32ScVal(200)),
+			symEntry("r_three", u32ScVal(400)),
+			symEntry("r_two", u32ScVal(300)),
+			symEntry("reactivity", u32ScVal(1000)),
+			symEntry("supply_cap", i128ScVal(0)),
+			symEntry("util", u32ScVal(8000)),
+		))
+		return createdChange(key, val)
+	}
+	resData := func(lastTime uint64) ingest.Change {
+		key := vecScVal(symScVal("ResData"), contractAddrScVal(t, randomContractAddr(t)))
+		val := mapValScVal(mapScVal(
+			symEntry("b_rate", i128ScVal(1)),
+			symEntry("b_supply", i128ScVal(1)),
+			symEntry("backstop_credit", i128ScVal(0)),
+			symEntry("d_rate", i128ScVal(1)),
+			symEntry("d_supply", i128ScVal(0)),
+			symEntry("ir_mod", i128ScVal(1)),
+			symEntry("last_time", u64ScVal(lastTime)),
+		))
+		return createdChange(key, val)
+	}
+	positions := func(field string, index uint32) ingest.Change {
+		maps := map[string]xdr.ScVal{
+			"collateral":  mapValScVal(mapScVal()),
+			"liabilities": mapValScVal(mapScVal()),
+			"supply":      mapValScVal(mapScVal()),
+		}
+		maps[field] = mapValScVal(mapScVal(u32Entry(index, i128ScVal(1))))
+		key := vecScVal(symScVal("Positions"), accountAddrScVal(t, user))
+		val := mapValScVal(mapScVal(
+			symEntry("collateral", maps["collateral"]),
+			symEntry("liabilities", maps["liabilities"]),
+			symEntry("supply", maps["supply"]),
+		))
+		return createdChange(key, val)
+	}
+	emissionVal := func(eps uint64) xdr.ScVal {
+		return mapValScVal(mapScVal(
+			symEntry("eps", u64ScVal(eps)),
+			symEntry("expiration", u64ScVal(1)),
+			symEntry("index", i128ScVal(0)),
+			symEntry("last_time", u64ScVal(1)),
+		))
+	}
+	emisData := func(tokenID uint32, eps uint64) ingest.Change {
+		return createdChange(vecScVal(symScVal("EmisData"), u32ScVal(tokenID)), emissionVal(eps))
+	}
+	backstopEmisData := func(eps uint64) ingest.Change {
+		return createdChange(vecScVal(symScVal("BEmisData"), contractAddrScVal(t, randomContractAddr(t))), emissionVal(eps))
+	}
+	userEmis := func(reserveID uint32) ingest.Change {
+		key := vecScVal(symScVal("UserEmis"), mapValScVal(mapScVal(
+			symEntry("reserve_id", u32ScVal(reserveID)),
+			symEntry("user", accountAddrScVal(t, user)),
+		)))
+		val := mapValScVal(mapScVal(symEntry("accrued", i128ScVal(0)), symEntry("index", i128ScVal(0))))
+		return createdChange(key, val)
+	}
+	userBalance := func(exp uint64) ingest.Change {
+		key := vecScVal(symScVal("UserBalance"), mapValScVal(mapScVal(
+			symEntry("pool", contractAddrScVal(t, randomContractAddr(t))),
+			symEntry("user", accountAddrScVal(t, user)),
+		)))
+		val := mapValScVal(mapScVal(
+			symEntry("q4w", vecScVal(mapValScVal(mapScVal(symEntry("amount", i128ScVal(1)), symEntry("exp", u64ScVal(exp)))))),
+			symEntry("shares", i128ScVal(1)),
+		))
+		return createdChange(key, val)
+	}
+	auction := func(block uint32) ingest.Change {
+		key := vecScVal(symScVal("Auction"), mapValScVal(mapScVal(
+			symEntry("auct_type", u32ScVal(0)),
+			symEntry("user", accountAddrScVal(t, user)),
+		)))
+		val := mapValScVal(mapScVal(
+			symEntry("bid", mapValScVal(mapScVal())),
+			symEntry("block", u32ScVal(block)),
+			symEntry("lot", mapValScVal(mapScVal())),
+		))
+		return createdChange(key, val)
+	}
+
+	testCases := []struct {
+		name    string
+		change  ingest.Change
+		wantErr bool
+	}{
+		{name: "ResConfig index 29 is kept", change: resConfig(MaxReserves-1, 9000)},
+		{name: "ResConfig index 30 is rejected", change: resConfig(MaxReserves, 9000), wantErr: true},
+		{name: "ResConfig c_factor at math.MaxInt32 is kept", change: resConfig(0, math.MaxInt32)},
+		{name: "ResConfig c_factor above math.MaxInt32 is rejected", change: resConfig(0, math.MaxInt32+1), wantErr: true},
+		{name: "Positions collateral index 29 is kept", change: positions("collateral", MaxReserves-1)},
+		{name: "Positions collateral index 30 is rejected", change: positions("collateral", MaxReserves), wantErr: true},
+		{name: "Positions liabilities index 29 is kept", change: positions("liabilities", MaxReserves-1)},
+		{name: "Positions liabilities index 30 is rejected", change: positions("liabilities", MaxReserves), wantErr: true},
+		{name: "Positions supply index 29 is kept", change: positions("supply", MaxReserves-1)},
+		{name: "Positions supply index 30 is rejected", change: positions("supply", MaxReserves), wantErr: true},
+		{name: "EmisData token ID 59 is kept", change: emisData(2*MaxReserves-1, 1)},
+		{name: "EmisData token ID 60 is rejected", change: emisData(2*MaxReserves, 1), wantErr: true},
+		{name: "EmisData eps at math.MaxInt64 is kept", change: emisData(0, math.MaxInt64)},
+		{name: "EmisData eps above math.MaxInt64 is rejected", change: emisData(0, math.MaxInt64+1), wantErr: true},
+		{name: "BEmisData eps at math.MaxInt64 is kept", change: backstopEmisData(math.MaxInt64)},
+		{name: "BEmisData eps above math.MaxInt64 is rejected", change: backstopEmisData(math.MaxInt64 + 1), wantErr: true},
+		{name: "UserEmis reserve_id 59 is kept", change: userEmis(2*MaxReserves - 1)},
+		{name: "UserEmis reserve_id 60 is rejected", change: userEmis(2 * MaxReserves), wantErr: true},
+		{name: "UserEmis reserve_id 0xFFFFFFFF is rejected", change: userEmis(math.MaxUint32), wantErr: true},
+		{name: "PoolInstance bstop_rate at math.MaxInt32 is kept", change: poolInstance(math.MaxInt32)},
+		{name: "PoolInstance bstop_rate above math.MaxInt32 is rejected", change: poolInstance(math.MaxInt32 + 1), wantErr: true},
+		{name: "ResData last_time at math.MaxInt64 is kept", change: resData(math.MaxInt64)},
+		{name: "ResData last_time above math.MaxInt64 is rejected", change: resData(math.MaxInt64 + 1), wantErr: true},
+		{name: "UserBalance q4w exp at math.MaxInt64 is kept", change: userBalance(math.MaxInt64)},
+		{name: "UserBalance q4w exp above math.MaxInt64 is rejected", change: userBalance(math.MaxInt64 + 1), wantErr: true},
+		{name: "Auction block at math.MaxInt32 is kept", change: auction(math.MaxInt32)},
+		{name: "Auction block above math.MaxInt32 is rejected", change: auction(math.MaxInt32 + 1), wantErr: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := DecodeEntry(tc.change)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.NotEqual(t, KindIgnored, got.Kind)
+		})
+	}
+}
+
 func TestDecodeEntry_RewardZone(t *testing.T) {
 	poolA := randomContractAddr(t)
 	poolB := randomContractAddr(t)
