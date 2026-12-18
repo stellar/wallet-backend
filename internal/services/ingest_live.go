@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -407,7 +408,7 @@ func (m *ingestService) stageCoordinatedWrites(
 	// protocol cursor is the authoritative gate — exactly one of live ingestion or
 	// protocol-migrate wins a given ledger. Staging (ProcessLedger) and persistence
 	// run only for cursors that win the swap, so a protocol still backfilling (its
-	// cursor behind tip) costs a single CAS and a continue.
+	// cursor behind tip) costs its savepoint, a single CAS and nothing else.
 	if len(m.protocolProcessors) > 0 {
 		contractEvents := buffer.GetContractEvents()
 		expected := strconv.FormatUint(uint64(ledgerSeq-1), 10)
@@ -586,8 +587,9 @@ type protocolCursorsWon struct {
 // coordinating transaction, so a protocol that cannot process a ledger does
 // not stop the ledger's other writes.
 //
-// When the step fails with a panic or a permanent error — or with any error
-// on the batch's last attempt — the savepoint is rolled back, which undoes the
+// When the step fails with a panic or a permanent data error (SQLSTATE class
+// 22 or 23, or a row that cannot be encoded) — or with any error on the
+// batch's last attempt — the savepoint is rolled back, which undoes the
 // protocol's rows and its cursor compare-and-swaps, and the protocol is
 // frozen: the migration status of each cursor live ingestion owned for this
 // ledger is set to failed. The ledger then commits without that protocol. Its
@@ -595,8 +597,10 @@ type protocolCursorsWon struct {
 // misses and skips the protocol. A plain protocol-migrate run resumes it from
 // the stored cursor and hands back to live ingestion once it catches up.
 //
-// Three failures are returned to the caller and fail the batch as a whole: a
-// cancelled context, errProtocolStepFatal, and — before the last attempt — a
+// Every other failure is returned to the caller and fails the batch as a
+// whole: a cancelled context, errProtocolStepFatal, a schema error (SQLSTATE
+// class 42), a savepoint on this transaction that cannot be opened, released
+// or rolled back, a failed status update, and — before the last attempt — a
 // non-permanent error, which the batch retry may clear.
 func (m *ingestService) runProtocolStep(
 	ctx context.Context,
@@ -623,6 +627,13 @@ func (m *ingestService) runProtocolStep(
 		return nil
 	}
 	if ctx.Err() != nil || errors.Is(stepErr, errProtocolStepFatal) {
+		return stepErr
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(stepErr, &pgErr) && strings.HasPrefix(pgErr.Code, "42") {
+		// A missing table or column means the schema and the binary disagree,
+		// which applying the schema migrations fixes. Failing the batch lets
+		// ingestion resume by itself once they are applied.
 		return stepErr
 	}
 	if !lastAttempt && !errors.Is(stepErr, errProtocolStepPanic) && !isPermanentPersistError(stepErr) {

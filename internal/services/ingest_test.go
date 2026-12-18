@@ -2399,6 +2399,10 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 		{name: "permanent database error in PersistHistory", failIn: "history", fail: divideByZero, wantFrozen: true},
 		{name: "panic in ProcessLedger", failIn: "process", fail: func(context.Context, pgx.Tx) error { panic("boom") }, wantFrozen: true},
 		{name: "panic in PersistHistory", failIn: "history", fail: func(context.Context, pgx.Tx) error { panic("boom") }, wantFrozen: true},
+		{name: "schema error fails the batch", failIn: "current_state", lastAttempt: true, fail: func(ctx context.Context, dbTx pgx.Tx) error {
+			_, err := dbTx.Exec(ctx, "SELECT 1 FROM no_such_table") // SQLSTATE 42P01
+			return err
+		}},
 		{name: "other error before the last attempt fails the batch", failIn: "process", fail: func(context.Context, pgx.Tx) error { return errors.New("transient") }},
 		{name: "other error on the last attempt", failIn: "process", fail: func(context.Context, pgx.Tx) error { return errors.New("transient") }, lastAttempt: true, wantFrozen: true},
 	}
@@ -2477,6 +2481,44 @@ func Test_persistLedgerData_ProtocolCASGating(t *testing.T) {
 			assert.Equal(t, 0.0, testutil.ToFloat64(lag.WithLabelValues("otherproto", "current_state")))
 		})
 	}
+
+	t.Run("H: a protocol that fails mid-batch keeps the ledgers before the failure", func(t *testing.T) {
+		processor := &testProtocolProcessor{id: "testproto", failIn: "current_state"}
+		processor.fail = func(ctx context.Context, dbTx pgx.Tx) error {
+			if processor.processedLedger != 101 {
+				return nil
+			}
+			_, err := dbTx.Exec(ctx, "SELECT 1/0")
+			return err
+		}
+		ctx, svc, models, pool := setupTest(t, []ProtocolProcessor{processor})
+		processor.ingestStore = models.IngestStore
+		setupDBCursors(t, ctx, pool, 99, 99)
+		setupProtocolCursors(t, ctx, pool, 99, 99)
+		_, err := pool.Exec(ctx, `INSERT INTO protocols (id) VALUES ('testproto')`)
+		require.NoError(t, err)
+		require.NoError(t, svc.snapshotProtocolCursors(ctx))
+
+		batch := []processedLedger{
+			oneLedger(100, indexer.NewIndexerBuffer())[0],
+			oneLedger(101, indexer.NewIndexerBuffer())[0],
+			oneLedger(102, indexer.NewIndexerBuffer())[0],
+		}
+		require.NoError(t, svc.persistLedgerData(ctx, batch, nil, false))
+
+		get := func(key string) uint32 {
+			t.Helper()
+			v, getErr := models.IngestStore.Get(ctx, key)
+			require.NoError(t, getErr)
+			return v
+		}
+		assert.Equal(t, uint32(102), get(data.LatestLedgerCursorName))
+		assert.Equal(t, uint32(100), get("protocol_testproto_history_cursor"))
+		assert.Equal(t, uint32(100), get("protocol_testproto_current_state_cursor"))
+		assert.Equal(t, uint32(100), get("test_testproto_history_written"))
+		assert.Equal(t, uint32(100), get("test_testproto_current_state_written"))
+		assert.Equal(t, 2, processor.processLedgerCalls, "ledger 102 skips the frozen protocol")
+	})
 
 	t.Run("F: PersistCurrentState failure rolls back the cursor and a retry succeeds", func(t *testing.T) {
 		processor := &testProtocolProcessor{id: "testproto", failPersistCurrentStateAt: 101}

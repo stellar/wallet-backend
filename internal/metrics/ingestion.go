@@ -99,7 +99,7 @@ type IngestionMetrics struct {
 	// "BLEND"); kind is "event" or "entry".
 	// PromQL: rate(wallet_ingestion_protocol_decode_failures_total[5m]) > 0
 	ProtocolDecodeFailuresTotal *prometheus.CounterVec
-	// ProtocolStepFailuresTotal counts ledgers at which live ingestion froze a
+	// ProtocolStepFailuresTotal counts the times live ingestion froze a
 	// protocol because its per-ledger step failed.
 	ProtocolStepFailuresTotal *prometheus.CounterVec
 	// ProtocolCursorLag is how many ledgers a protocol cursor trails the
@@ -203,7 +203,7 @@ func newIngestionMetrics(reg prometheus.Registerer) *IngestionMetrics {
 		}, []string{"protocol_id", "kind"}),
 		ProtocolStepFailuresTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "wallet_ingestion_protocol_step_failures_total",
-			Help: "Ledgers at which live ingestion froze a protocol because its per-ledger step failed. The ledger's other data is still ingested; the protocol stays at its last good ledger until protocol-migrate resumes it.",
+			Help: "Times live ingestion froze a protocol because its per-ledger step failed, counted per attempt. The ledger's other data is still ingested; the protocol stays at its last good ledger until protocol-migrate resumes it.",
 		}, []string{"protocol_id"}),
 		ProtocolCursorLag: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "wallet_ingestion_protocol_cursor_lag_ledgers",
