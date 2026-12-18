@@ -156,6 +156,15 @@ func TestUtilization(t *testing.T) {
 	})
 }
 
+// The slopes are unsigned: a value above math.MaxInt32, which the pool
+// contract allows, is a large positive rate, not a negative one.
+func TestBorrowAPR_SlopesAboveMaxInt32(t *testing.T) {
+	c := Curve{Util: 8_000_000, RBase: 1_000_000, ROne: 3_000_000_000, RTwo: 3_000_000_000, RThree: 3_000_000_000}
+	// util == target, irMod 1: r_base + r_one = 0.1 + 300.
+	got := BorrowAPR(big.NewRat(8, 10), c, big.NewRat(1, 1))
+	assert.Zero(t, got.Cmp(big.NewRat(3001, 10)), "got %s", got)
+}
+
 func TestBorrowAPR(t *testing.T) {
 	// Synthetic curve: target=0.8, rBase=0.1, rOne=0.2, rTwo=0.3, rThree=0.4.
 	// Expected values computed independently via Python fractions (see

@@ -608,6 +608,25 @@ func TestDecodeEntry_RangeChecks(t *testing.T) {
 		))))
 		return createdChange(instanceKeyScVal(), instanceValScVal(storage))
 	}
+	resConfigSlopes := func(slope uint32) ingest.Change {
+		key := vecScVal(symScVal("ResConfig"), contractAddrScVal(t, randomContractAddr(t)))
+		val := mapValScVal(mapScVal(
+			symEntry("c_factor", u32ScVal(9000)),
+			symEntry("decimals", u32ScVal(7)),
+			symEntry("enabled", boolScVal(false)),
+			symEntry("index", u32ScVal(0)),
+			symEntry("l_factor", u32ScVal(9500)),
+			symEntry("max_util", u32ScVal(9500)),
+			symEntry("r_base", u32ScVal(100)),
+			symEntry("r_one", u32ScVal(slope)),
+			symEntry("r_three", u32ScVal(slope)),
+			symEntry("r_two", u32ScVal(slope)),
+			symEntry("reactivity", u32ScVal(1000)),
+			symEntry("supply_cap", i128ScVal(0)),
+			symEntry("util", u32ScVal(8000)),
+		))
+		return createdChange(key, val)
+	}
 	resConfig := func(index, cFactor uint32) ingest.Change {
 		key := vecScVal(symScVal("ResConfig"), contractAddrScVal(t, randomContractAddr(t)))
 		val := mapValScVal(mapScVal(
@@ -710,6 +729,8 @@ func TestDecodeEntry_RangeChecks(t *testing.T) {
 		{name: "ResConfig index 30 is rejected", change: resConfig(MaxReserves, 9000), wantErr: true},
 		{name: "ResConfig c_factor at math.MaxInt32 is kept", change: resConfig(0, math.MaxInt32)},
 		{name: "ResConfig c_factor above math.MaxInt32 is rejected", change: resConfig(0, math.MaxInt32+1), wantErr: true},
+		{name: "ResConfig slopes keep the full u32 range, which the pool contract allows", change: resConfigSlopes(math.MaxUint32)},
+		{name: "EmisData token ID 0xFFFFFFFF is rejected", change: emisData(math.MaxUint32, 1), wantErr: true},
 		{name: "Positions collateral index 29 is kept", change: positions("collateral", MaxReserves-1)},
 		{name: "Positions collateral index 30 is rejected", change: positions("collateral", MaxReserves), wantErr: true},
 		{name: "Positions liabilities index 29 is kept", change: positions("liabilities", MaxReserves-1)},

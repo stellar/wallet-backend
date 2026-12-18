@@ -95,8 +95,11 @@ const emissionsEpsScalar = 100_000_000_000_000
 // Curve is a reserve's three-slope reactive interest-rate curve
 // (ReserveConfig's util/r_base/r_one/r_two/r_three fields), each a
 // 7-decimal ("SCALAR_7") fixed-point integer exactly as stored on-chain.
+// The pool contract bounds util and r_base below 1e7 but puts no upper bound
+// on the three slopes, so they keep the full u32 range.
 type Curve struct {
-	Util, RBase, ROne, RTwo, RThree int32
+	Util, RBase        int32
+	ROne, RTwo, RThree uint32
 }
 
 // ratFromFixed7 converts a 7-decimal ("SCALAR_7") fixed-point on-chain
@@ -150,9 +153,9 @@ func Utilization(bSupply, bRate, dSupply, dRate *big.Int) *big.Rat {
 func BorrowAPR(util *big.Rat, c Curve, irMod *big.Rat) *big.Rat {
 	target := ratFromFixed7(c.Util)
 	rBase := ratFromFixed7(c.RBase)
-	rOne := ratFromFixed7(c.ROne)
-	rTwo := ratFromFixed7(c.RTwo)
-	rThree := ratFromFixed7(c.RThree)
+	rOne := big.NewRat(int64(c.ROne), scalar7Int)
+	rTwo := big.NewRat(int64(c.RTwo), scalar7Int)
+	rThree := big.NewRat(int64(c.RThree), scalar7Int)
 	ninetyFive := big.NewRat(95, 100)
 
 	switch {
