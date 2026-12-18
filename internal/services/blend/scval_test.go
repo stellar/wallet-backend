@@ -138,6 +138,30 @@ func TestI128String(t *testing.T) {
 	})
 }
 
+func TestNonNegativeI128String(t *testing.T) {
+	t.Run("decodes a positive value", func(t *testing.T) {
+		s, ok := nonNegativeI128String(i128ScVal(1_000_000))
+		require.True(t, ok)
+		assert.Equal(t, "1000000", s)
+	})
+
+	t.Run("decodes zero", func(t *testing.T) {
+		s, ok := nonNegativeI128String(i128ScVal(0))
+		require.True(t, ok)
+		assert.Equal(t, "0", s)
+	})
+
+	t.Run("returns false for a negative value", func(t *testing.T) {
+		_, ok := nonNegativeI128String(i128ScVal(-1))
+		assert.False(t, ok)
+	})
+
+	t.Run("returns false for a non-i128 value", func(t *testing.T) {
+		_, ok := nonNegativeI128String(u32ScVal(1))
+		assert.False(t, ok)
+	})
+}
+
 func TestAddrString(t *testing.T) {
 	const (
 		contractAddr = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"

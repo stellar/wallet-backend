@@ -117,15 +117,16 @@ func ratFromFixed7(v int32) *big.Rat {
 // Go's result is therefore always <= the contract's, by less than 1e-7 for
 // any funded reserve.
 //
-// Branch order mirrors reserve.rs's utilization exactly: zero liabilities
-// is 0, and liabilities >= supply clamps to exactly 1 ("This is capped at
-// 100% to ensure interest calculations are fair") — a reachable bad-debt
-// state; unclamped, it would push BorrowAPR's >95% slope past its [0,1]
-// domain and display an unbounded rate. The clamp also covers zero supply
-// with outstanding debt, so there is no divide-by-zero path.
+// Branch order mirrors reserve.rs's utilization: liabilities <= 0 is 0,
+// and liabilities >= supply clamps to exactly 1 ("This is capped at 100% to
+// ensure interest calculations are fair") — a reachable bad-debt state;
+// unclamped, it would push BorrowAPR's >95% slope past its [0,1] domain and
+// display an unbounded rate. With liabilities positive, the clamp also
+// covers supply <= 0, so the division only runs on a positive denominator
+// and the result is always in [0,1], whatever the sign of the inputs.
 func Utilization(bSupply, bRate, dSupply, dRate *big.Int) *big.Rat {
 	liabilities := new(big.Int).Mul(dSupply, dRate)
-	if liabilities.Sign() == 0 {
+	if liabilities.Sign() <= 0 {
 		return new(big.Rat)
 	}
 	supply := new(big.Int).Mul(bSupply, bRate)
@@ -266,7 +267,7 @@ func ProjectRates(bRate, dRate, bSupply, dSupply *big.Int, borrowAPR *big.Rat, b
 	deltaT := now - lastTime
 	liabilities := new(big.Int).Mul(dSupply, dRate)
 	supply := new(big.Int).Mul(bSupply, bRate)
-	if deltaT <= 0 || bSupply.Sign() == 0 || liabilities.Sign() == 0 || supply.Sign() == 0 {
+	if deltaT <= 0 || liabilities.Sign() <= 0 || supply.Sign() <= 0 {
 		return new(big.Int).Set(bRate), new(big.Int).Set(dRate)
 	}
 

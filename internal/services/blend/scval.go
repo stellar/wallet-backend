@@ -51,6 +51,17 @@ func i128String(v xdr.ScVal) (string, bool) {
 	return i128ToBigInt(parts).String(), true
 }
 
+// nonNegativeI128String is i128String for amounts that are never negative
+// on chain: it reports ok=false for a negative i128, so readField rejects the
+// entry the same way it rejects a field of the wrong type.
+func nonNegativeI128String(v xdr.ScVal) (string, bool) {
+	parts, ok := v.GetI128()
+	if !ok || parts.Hi < 0 {
+		return "", false
+	}
+	return i128ToBigInt(parts).String(), true
+}
+
 // i128ToBigInt converts an XDR Int128Parts — Hi the signed high 64 bits, Lo
 // the unsigned low 64 bits — into the equivalent signed big.Int:
 // value = Hi*2^64 + Lo. Unlike i128String, this returns the big.Int itself

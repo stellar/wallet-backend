@@ -618,12 +618,12 @@ func decodeResData(cd xdr.ContractDataEntry, elems []xdr.ScVal, removed bool) (D
 
 	r := &mapReader{m: m, kind: kind}
 	data := &ReserveDataData{
-		BRate:          readField(r, "b_rate", i128String),
-		BSupply:        readField(r, "b_supply", i128String),
-		BackstopCredit: readField(r, "backstop_credit", i128String),
-		DRate:          readField(r, "d_rate", i128String),
-		DSupply:        readField(r, "d_supply", i128String),
-		IRMod:          readField(r, "ir_mod", i128String),
+		BRate:          readField(r, "b_rate", nonNegativeI128String),
+		BSupply:        readField(r, "b_supply", nonNegativeI128String),
+		BackstopCredit: readField(r, "backstop_credit", nonNegativeI128String),
+		DRate:          readField(r, "d_rate", nonNegativeI128String),
+		DSupply:        readField(r, "d_supply", nonNegativeI128String),
+		IRMod:          readField(r, "ir_mod", nonNegativeI128String),
 		LastTime:       readField(r, "last_time", u64Val),
 	}
 	if r.err != nil {
@@ -882,7 +882,7 @@ func readField[T any](r *mapReader, field string, decode func(xdr.ScVal) (T, boo
 	}
 	out, ok := decode(v)
 	if !ok {
-		r.err = fmt.Errorf("blend: %s: field %q has unexpected type %v", r.kind, field, v.Type)
+		r.err = fmt.Errorf("blend: %s: field %q has an unexpected %v value", r.kind, field, v.Type)
 		return zero
 	}
 	return out
