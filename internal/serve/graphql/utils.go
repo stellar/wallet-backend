@@ -39,6 +39,7 @@ var clientSafeErrorCodes = map[string]bool{
 	"INVALID_TRANSACTION_XDR":   true, // simulateStateChanges: the transaction envelope failed to decode
 	"UNSUPPORTED_TRANSACTION":   true, // simulateStateChanges: the transaction/operation type is not simulatable
 	"SIMULATION_FAILED":         true, // simulateStateChanges: the simulation ran and the network would reject the transaction
+	"TOO_MANY_SIMULATIONS":      true, // the operation selects simulateStateChanges more than once
 }
 
 // CustomErrorPresenter provides more detailed error messages for GraphQL validation errors, and
