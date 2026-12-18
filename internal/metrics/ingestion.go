@@ -68,13 +68,15 @@ type IngestionMetrics struct {
 	// Protocol state production metrics
 	ProtocolStateProcessingDuration *prometheus.HistogramVec
 	// WasmClassificationFailuresTotal counts WASM classification failures —
-	// genuine internal errors, not legitimate non-matches. The protocol_id
-	// label is the validator that was attempted (e.g. "sep41"), or "unknown"
-	// when spec extraction failed before any validator ran; it is never NULL.
-	// The reason label distinguishes spec_extraction_error from
-	// validate_error. Independently of this metric, the protocol_wasms row
-	// for the affected WASM is left with its protocol_id column NULL; recover
-	// by re-running the protocol-setup CLI.
+	// internal errors and rejected matches, not ordinary non-matches. The
+	// protocol_id label is the validator that was attempted (e.g. "sep41"), or
+	// "unknown" when spec extraction failed before any validator ran; it is
+	// never NULL. The reason label is spec_extraction_error, validate_error, or
+	// unlisted_pool_hash (a WASM with the Blend pool functions whose hash is not
+	// a listed Blend pool WASM). Independently of this metric, the
+	// protocol_wasms row for the affected WASM is left with its protocol_id
+	// column NULL; for spec_extraction_error and validate_error, recover by
+	// re-running the protocol-setup CLI.
 	// PromQL: rate(wallet_ingestion_wasm_classification_failures_total[5m]) > 0
 	WasmClassificationFailuresTotal *prometheus.CounterVec
 	// ExternalRefContractsTotal counts contract instances whose executable is a
@@ -181,7 +183,7 @@ func newIngestionMetrics(reg prometheus.Registerer) *IngestionMetrics {
 		}, []string{"protocol_id", "phase"}),
 		WasmClassificationFailuresTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "wallet_ingestion_wasm_classification_failures_total",
-			Help: "WASM classification failures by attempted validator (protocol_id label; \"unknown\" if spec extraction failed) and reason. The corresponding protocol_wasms.protocol_id column is left NULL; recover via the protocol-setup CLI.",
+			Help: "WASM classification failures by attempted validator (protocol_id label; \"unknown\" if spec extraction failed) and reason (spec_extraction_error, validate_error, unlisted_pool_hash). The corresponding protocol_wasms.protocol_id column is left NULL unless a later validator claims the WASM; recover spec_extraction_error and validate_error via the protocol-setup CLI.",
 		}, []string{"protocol_id", "reason"}),
 		ExternalRefContractsTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "wallet_ingestion_external_ref_contracts_total",

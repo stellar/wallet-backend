@@ -5,9 +5,12 @@ package blend
 
 import (
 	"context"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stellar/go-stellar-sdk/network"
+	"github.com/stellar/go-stellar-sdk/support/log"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/wallet-backend/internal/data"
@@ -144,6 +147,15 @@ func pinnedBackstopSet(networkPassphrase string) map[string]struct{} {
 	return out
 }
 
+// poolWasmHashes are the executable WASM hashes accepted as Blend pools,
+// mapped to a human-readable version. The Blend pool factories deploy every
+// pool from this WASM, on every network, so a contract whose spec matches
+// poolRequiredFunctions is classified as a pool only when its hash is listed
+// here. A Blend pool release with a new WASM needs its hash added here.
+var poolWasmHashes = map[string]string{
+	"a41fc53d6753b6c04eb15b021c55052366a4c8e0e21bc72700f461264ec1350e": "Blend v2 / v2.1 pool",
+}
+
 // poolRequiredFunctions defines the Blend v2 Pool contract's required
 // functions. A contract must implement all of these with the exact
 // signatures specified to be classified as a Blend pool.
@@ -276,13 +288,18 @@ func matchBackstopSpec(contractSpec []xdr.ScSpecEntry) bool {
 // Classification makes no RPC call and writes no Blend rows: blend_pools and
 // the other Blend tables are written by the processor from ledger entries and
 // contract events.
-type Validator struct{}
+type Validator struct {
+	// classificationFailures counts pool-spec matches whose hash is not in
+	// poolWasmHashes. Nil disables the count.
+	classificationFailures *prometheus.CounterVec
+}
 
 var _ services.ProtocolValidator = (*Validator)(nil)
 
-// NewValidator constructs a Blend validator.
-func NewValidator() *Validator {
-	return &Validator{}
+// NewValidator constructs a Blend validator. classificationFailures is the
+// wallet_ingestion_wasm_classification_failures_total counter; it may be nil.
+func NewValidator(classificationFailures *prometheus.CounterVec) *Validator {
+	return &Validator{classificationFailures: classificationFailures}
 }
 
 // ProtocolID returns the identifier this validator classifies contracts as.
@@ -314,7 +331,9 @@ func (v *Validator) Apply(context.Context, pgx.Tx, map[types.HashBytea]struct{},
 
 // matchCandidates runs the Blend Pool and Backstop signature checks against
 // each candidate's pre-extracted spec entries, recording which interface (if
-// any) it matched.
+// any) it matched. A pool-spec match counts only when the hash is in
+// poolWasmHashes; otherwise the candidate is logged, counted, and left
+// unclassified by Blend (it is not tried against the backstop interface).
 func (v *Validator) matchCandidates(candidates []services.WasmCandidate) map[types.HashBytea]role {
 	matched := map[types.HashBytea]role{}
 	for _, cand := range candidates {
@@ -323,6 +342,13 @@ func (v *Validator) matchCandidates(candidates []services.WasmCandidate) map[typ
 		}
 		switch {
 		case matchPoolSpec(cand.SpecEntries):
+			if _, listed := poolWasmHashes[strings.ToLower(cand.Hash.String())]; !listed {
+				log.Warnf("blend: wasm %s matches the Blend pool interface but is not a listed Blend pool WASM; not classified as Blend", cand.Hash)
+				if v.classificationFailures != nil {
+					v.classificationFailures.WithLabelValues(ProtocolID, "unlisted_pool_hash").Inc()
+				}
+				continue
+			}
 			matched[cand.Hash] = rolePool
 		case matchBackstopSpec(cand.SpecEntries):
 			matched[cand.Hash] = roleBackstop

@@ -2,11 +2,16 @@ package blend
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stellar/go-stellar-sdk/network"
 	"github.com/stellar/go-stellar-sdk/xdr"
 	"github.com/stretchr/testify/assert"
@@ -272,6 +277,20 @@ func TestValidator_RealWasm(t *testing.T) {
 		assert.False(t, matchBackstopSpec(specs), "pool contract should not validate as the Blend backstop")
 	})
 
+	t.Run("pool wasm hash is in poolWasmHashes and classifies as Blend", func(t *testing.T) {
+		wasmBytes := loadTestWasm(t, "blend_pool_v2.wasm")
+		sum := sha256.Sum256(wasmBytes)
+		hash := hex.EncodeToString(sum[:])
+		assert.Contains(t, poolWasmHashes, hash, "the pool fixture's hash must be a listed Blend pool WASM")
+
+		specs, err := extractor.ExtractSpec(ctx, wasmBytes)
+		require.NoError(t, err)
+		matched := NewValidator(nil).Match([]services.WasmCandidate{
+			{Hash: indexerTypes.HashBytea(hash), Bytecode: wasmBytes, SpecEntries: specs},
+		})
+		assert.Equal(t, map[indexerTypes.HashBytea]struct{}{indexerTypes.HashBytea(hash): {}}, matched)
+	})
+
 	t.Run("backstop wasm validates as backstop, not pool", func(t *testing.T) {
 		wasmBytes := loadTestWasm(t, "blend_backstop_v2.wasm")
 		specs, err := extractor.ExtractSpec(ctx, wasmBytes)
@@ -349,17 +368,25 @@ func TestBackstopVersionOf(t *testing.T) {
 // Validator construction tests ------------------------------------------------
 
 func TestNewValidator(t *testing.T) {
-	v := NewValidator()
+	v := NewValidator(nil)
 	require.NotNil(t, v)
 	assert.Equal(t, ProtocolID, v.ProtocolID())
 }
 
 // Match tests --------------------------------------------------------------------
 
-func TestValidator_Match_ClaimsPoolAndBackstopHashes(t *testing.T) {
-	v := NewValidator()
+// listedPoolHash is the Blend v2 / v2.1 pool WASM hash, the one entry in
+// poolWasmHashes.
+const listedPoolHash = indexerTypes.HashBytea("a41fc53d6753b6c04eb15b021c55052366a4c8e0e21bc72700f461264ec1350e")
 
-	poolHash := indexerTypes.HashBytea("bb")
+func newFailureCounter() *prometheus.CounterVec {
+	return prometheus.NewCounterVec(prometheus.CounterOpts{Name: "test_wasm_classification_failures_total"}, []string{"protocol_id", "reason"})
+}
+
+func TestValidator_Match_ClaimsPoolAndBackstopHashes(t *testing.T) {
+	v := NewValidator(nil)
+
+	poolHash := listedPoolHash
 	backstopHash := indexerTypes.HashBytea("aa")
 
 	matched := v.Match([]services.WasmCandidate{
@@ -371,11 +398,59 @@ func TestValidator_Match_ClaimsPoolAndBackstopHashes(t *testing.T) {
 }
 
 func TestValidator_Match_NoMatch(t *testing.T) {
-	v := NewValidator()
+	v := NewValidator(nil)
 	matched := v.Match([]services.WasmCandidate{
 		{Hash: indexerTypes.HashBytea("aabb"), SpecEntries: sep41LikeSpec()},
 	})
 	assert.Empty(t, matched)
+}
+
+func TestValidator_Match_PoolWasmHashes(t *testing.T) {
+	unlistedHash := indexerTypes.HashBytea("bb")
+
+	t.Run("pool spec with an unlisted hash is not claimed and is counted", func(t *testing.T) {
+		failures := newFailureCounter()
+		matched := NewValidator(failures).Match([]services.WasmCandidate{
+			{Hash: unlistedHash, SpecEntries: fullPoolSpec()},
+		})
+		assert.Empty(t, matched)
+		assert.Equal(t, 1.0, testutil.ToFloat64(failures.WithLabelValues(ProtocolID, "unlisted_pool_hash")))
+	})
+
+	t.Run("pool spec with an unlisted hash is not claimed as the backstop either", func(t *testing.T) {
+		spec := fullPoolSpec()
+		spec = append(spec, fullBackstopSpec()...)
+		matched := NewValidator(nil).Match([]services.WasmCandidate{
+			{Hash: unlistedHash, SpecEntries: spec},
+		})
+		assert.Empty(t, matched)
+	})
+
+	t.Run("pool spec with the listed hash is claimed", func(t *testing.T) {
+		failures := newFailureCounter()
+		matched := NewValidator(failures).Match([]services.WasmCandidate{
+			{Hash: listedPoolHash, SpecEntries: fullPoolSpec()},
+		})
+		assert.Equal(t, map[indexerTypes.HashBytea]struct{}{listedPoolHash: {}}, matched)
+		assert.Zero(t, testutil.CollectAndCount(failures))
+	})
+
+	t.Run("listed hash in upper case is claimed", func(t *testing.T) {
+		upper := indexerTypes.HashBytea(strings.ToUpper(string(listedPoolHash)))
+		matched := NewValidator(nil).Match([]services.WasmCandidate{
+			{Hash: upper, SpecEntries: fullPoolSpec()},
+		})
+		assert.Equal(t, map[indexerTypes.HashBytea]struct{}{upper: {}}, matched)
+	})
+
+	t.Run("backstop spec is claimed whatever its hash", func(t *testing.T) {
+		failures := newFailureCounter()
+		matched := NewValidator(failures).Match([]services.WasmCandidate{
+			{Hash: unlistedHash, SpecEntries: fullBackstopSpec()},
+		})
+		assert.Equal(t, map[indexerTypes.HashBytea]struct{}{unlistedHash: {}}, matched)
+		assert.Zero(t, testutil.CollectAndCount(failures))
+	})
 }
 
 // TestValidator_PrefetchApply_NoSideEffects pins that classifying Blend
@@ -384,8 +459,8 @@ func TestValidator_Match_NoMatch(t *testing.T) {
 // transaction and nil models. blend_pools rows come from the processor only.
 func TestValidator_PrefetchApply_NoSideEffects(t *testing.T) {
 	ctx := context.Background()
-	v := NewValidator()
-	poolHash := indexerTypes.HashBytea("cc")
+	v := NewValidator(nil)
+	poolHash := listedPoolHash
 	candidates := []services.WasmCandidate{{Hash: poolHash, SpecEntries: fullPoolSpec()}}
 	contracts := []services.ContractCandidate{
 		{ContractID: indexerTypes.HashBytea("11"), WasmHash: poolHash},

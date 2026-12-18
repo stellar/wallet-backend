@@ -85,7 +85,9 @@ Validators run in protocol ID order, and the first match wins. A WASM claimed by
 
 Live ingestion builds one plan per persist batch (one ledger by default), before any transaction of the batch opens, and reuses it across retries. A retry never repeats RPC calls. A contract classified in one ledger of a batch is claimed under that binding for every later ledger of the same batch.
 
-Failures increment `wallet_ingestion_wasm_classification_failures_total`. Its `reason` label is `spec_extraction_error` or `validate_error`. Its `protocol_id` label is the validator that was running, or `unknown` when spec extraction failed first. The fix for an unclassified WASM is to rerun `protocol-setup`.
+Failures increment `wallet_ingestion_wasm_classification_failures_total`. Its `reason` label is `spec_extraction_error`, `validate_error`, or `unlisted_pool_hash`. Its `protocol_id` label is the validator that was running, or `unknown` when spec extraction failed first. The fix for a WASM left unclassified by `spec_extraction_error` or `validate_error` is to rerun `protocol-setup`.
+
+`unlisted_pool_hash` comes from the Blend validator. It accepts a WASM as a Blend pool only when the WASM has the pool functions and its hash is in the validator's list of Blend pool WASM hashes. A match with any other hash is logged with the hash, counted, and not classified as Blend. Rerunning `protocol-setup` does not change that. A Blend pool release with a new WASM needs its hash added to the list.
 
 `protocol-setup` sets `classification_status` to `in_progress` at the start and to `success` or `failed` at the end. A protocol migration refuses to start until classification is `success`.
 
