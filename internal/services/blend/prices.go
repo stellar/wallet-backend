@@ -22,8 +22,10 @@
 //
 // A price the pool contract itself would reject is never persisted: an
 // oracle-reported timestamp older than MaxPriceAge is skipped as "stale" and
-// a price ≤ 0 as "invalid" (both observable via the fetch-outcome counter,
-// staleness additionally via the oldest-price-age gauge).
+// a price ≤ 0 as "invalid". A price timestamped more than MaxPriceFutureSkew
+// ahead of this service's clock is also skipped as "invalid", since it would
+// otherwise stay fresh indefinitely (all observable via the fetch-outcome
+// counter, staleness additionally via the oldest-price-age gauge).
 //
 // A failure fetching one oracle's decimals or any of its lastprice targets
 // is isolated to that oracle: it never aborts the rest of the pass. All such
@@ -51,6 +53,12 @@ import (
 // pool.rs::load_price panics on prices older than 24h (and on prices ≤ 0),
 // so a price past this age could never be used by the pool it prices for.
 const MaxPriceAge = 24 * time.Hour
+
+// MaxPriceFutureSkew is how far past this service's clock an oracle-reported
+// timestamp may be and still be accepted: the allowance for clock difference
+// between the oracle's ledger time and this service's clock. A price dated
+// further ahead is never persisted and never served as fresh.
+const MaxPriceFutureSkew = 5 * time.Minute
 
 // PriceSnapshotConfig configures a PriceSnapshotService.
 type PriceSnapshotConfig struct {
@@ -216,14 +224,16 @@ func (s *PriceSnapshotService) SnapshotOnce(ctx context.Context) error {
 // snapshotOracle fetches decimals() once for oracle, then lastprice(asset)
 // for each of targets, skipping (not erroring on) a SEP-40 Option::None
 // response, a price the pool contract would reject as stale (older than
-// MaxPriceAge against now) or invalid (≤ 0). A decimals() failure aborts
-// this oracle's whole batch — every target's price is meaningless without
-// it — but is isolated to this oracle by the caller. A single target's
+// MaxPriceAge against now) or invalid (≤ 0), and a price timestamped more
+// than MaxPriceFutureSkew after now (also counted invalid). A decimals()
+// failure aborts this oracle's whole batch — every target's price is
+// meaningless without it — but is isolated to this oracle by the caller. A single target's
 // lastprice failure is isolated to that target: the rest of this oracle's
 // targets are still attempted. The second return value is the age in
 // seconds of the oldest positive price decoded (including skipped-as-stale
 // ones — that growth is the dead-oracle signal the gauge exists for;
-// invalid ≤ 0 prices are excluded, their timestamps mean nothing).
+// invalid ≤ 0 prices and prices dated beyond the future allowance are
+// excluded, their timestamps mean nothing).
 func (s *PriceSnapshotService) snapshotOracle(ctx context.Context, oracle string, targets []blenddata.PriceTarget, now int64) ([]blenddata.OraclePrice, int64, error) {
 	decimalsVal, err := s.metadata.FetchSingleField(ctx, oracle, "decimals")
 	if err != nil {
@@ -269,6 +279,13 @@ func (s *PriceSnapshotService) snapshotOracle(ctx context.Context, oracle string
 			continue
 		}
 		if priceData.Price.Sign() <= 0 {
+			s.metrics.FetchesTotal.WithLabelValues("invalid").Inc()
+			continue
+		}
+		// Checked first and as uint64, so no u64 timestamp can wrap: now is a
+		// positive unix time, so the bound cannot overflow, and every timestamp
+		// that passes fits the int64 arithmetic below.
+		if priceData.Timestamp > uint64(now)+uint64(MaxPriceFutureSkew/time.Second) {
 			s.metrics.FetchesTotal.WithLabelValues("invalid").Inc()
 			continue
 		}

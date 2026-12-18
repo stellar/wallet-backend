@@ -15,7 +15,9 @@ type BlendPriceMetrics struct {
 	// the Comet leg: one success per derived row, one error per failed
 	// attempt), labeled by result: success, error, none (SEP-40 Option::None
 	// — no price recorded yet), stale (oracle-reported timestamp older than
-	// the pool contract's 24h rejection window), or invalid (price ≤ 0).
+	// the pool contract's 24h rejection window), or invalid (price ≤ 0, or
+	// oracle-reported timestamp more than 5 minutes ahead of this service's
+	// clock).
 	// PromQL: rate(wallet_blend_price_fetches_total{result="error"}[$__rate_interval])
 	FetchesTotal *prometheus.CounterVec
 	// PricesTracked is the row count written by the most recent snapshot pass.

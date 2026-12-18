@@ -752,6 +752,31 @@ func TestBackstopPricesByAddress(t *testing.T) {
 	}
 }
 
+// TestIsFreshPrice covers both freshness bounds: a stored price is usable from
+// exactly MaxPriceAge old up to exactly MaxPriceFutureSkew ahead of now.
+func TestIsFreshPrice(t *testing.T) {
+	const now = int64(1_700_000_000)
+	maxAge := int64(blendrates.MaxPriceAge.Seconds())
+	maxSkew := int64(blendrates.MaxPriceFutureSkew.Seconds())
+
+	testCases := []struct {
+		name      string
+		timestamp int64
+		want      bool
+	}{
+		{name: "now", timestamp: now, want: true},
+		{name: "exactly at the age limit", timestamp: now - maxAge, want: true},
+		{name: "one second past the age limit", timestamp: now - maxAge - 1, want: false},
+		{name: "exactly at the future limit", timestamp: now + maxSkew, want: true},
+		{name: "one second past the future limit", timestamp: now + maxSkew + 1, want: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isFreshPrice(blenddata.OraclePrice{PriceTimestamp: tc.timestamp}, now))
+		})
+	}
+}
+
 func TestAccountResolver_BlendPositions_EmptyAccount(t *testing.T) {
 	account := keypair.MustRandom().Address()
 	m := metrics.NewMetrics(prometheus.NewRegistry())

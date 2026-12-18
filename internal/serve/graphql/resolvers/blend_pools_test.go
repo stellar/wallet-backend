@@ -625,6 +625,32 @@ func TestQueryResolver_BlendPools(t *testing.T) {
 		assert.Nil(t, alphaAfter.NetApy)
 	})
 
+	t.Run("a future-dated price is treated exactly like a missing one", func(t *testing.T) {
+		// Date r1's (assetA2) price 1h ahead, past MaxPriceFutureSkew: the API
+		// must null the same fields a deleted or stale row does.
+		execTestDB(t, `UPDATE blend_oracle_prices SET price_timestamp = EXTRACT(EPOCH FROM NOW())::bigint + 3600
+			WHERE oracle_contract_id = $1 AND asset_contract_id = $2`,
+			types.AddressBytea(oracleA), types.AddressBytea(assetA2))
+		t.Cleanup(func() {
+			execTestDB(t, `UPDATE blend_oracle_prices SET price_timestamp = EXTRACT(EPOCH FROM NOW())::bigint
+				WHERE oracle_contract_id = $1 AND asset_contract_id = $2`,
+				types.AddressBytea(oracleA), types.AddressBytea(assetA2))
+		})
+
+		alphaAfter, err := resolver.BlendPool(testCtx, poolA)
+		require.NoError(t, err)
+		require.NotNil(t, alphaAfter)
+
+		require.NotNil(t, alphaAfter.Reserves[0].SuppliedUsd)
+		assert.InDelta(t, 25.0, *alphaAfter.Reserves[0].SuppliedUsd, 1e-9)
+		assert.Nil(t, alphaAfter.Reserves[1].SuppliedUsd)
+		assert.Nil(t, alphaAfter.Reserves[1].BorrowedUsd)
+		assert.Nil(t, alphaAfter.SuppliedUsd)
+		assert.Nil(t, alphaAfter.BorrowedUsd)
+		assert.Nil(t, alphaAfter.InterestApy)
+		assert.Nil(t, alphaAfter.NetApy)
+	})
+
 	t.Run("an emissions-only backstop pool row nulls backstopUsd, a missing row stays a genuine 0", func(t *testing.T) {
 		// BatchUpsertEmissions creates blend_backstop_pools rows carrying only
 		// the emis_* columns (balance columns keep their '0' defaults), and
@@ -681,6 +707,20 @@ func TestQueryResolver_BlendPools(t *testing.T) {
 		assert.InDelta(t, 0.88, *byAddr[poolB].BackstopUsd, 1e-9)
 		require.NotNil(t, byAddr[poolA].NetApy, "BLND comes from the v2.1 backstop, so Pool Alpha's emissions stay priced")
 		assert.InDelta(t, 35.04758444233353, *byAddr[poolA].NetApy, 1e-9)
+	})
+
+	t.Run("future-dated LP rows null backstopUsd like stale ones", func(t *testing.T) {
+		execTestDB(t, `UPDATE blend_oracle_prices SET price_timestamp = EXTRACT(EPOCH FROM NOW())::bigint + 3600
+			WHERE oracle_contract_id = $1`, types.AddressBytea(v2Backstop))
+		t.Cleanup(func() {
+			execTestDB(t, `UPDATE blend_oracle_prices SET price_timestamp = EXTRACT(EPOCH FROM NOW())::bigint
+				WHERE oracle_contract_id = $1`, types.AddressBytea(v2Backstop))
+		})
+
+		alphaAfter, err := resolver.BlendPool(testCtx, poolA)
+		require.NoError(t, err)
+		require.NotNil(t, alphaAfter)
+		assert.Nil(t, alphaAfter.BackstopUsd, "v2 LP price is dated past the future limit")
 	})
 
 	t.Run("a pool whose backstop is not pinned has a null version and backstopUsd", func(t *testing.T) {
