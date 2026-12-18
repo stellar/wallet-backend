@@ -345,6 +345,28 @@ func TestSnapshotOnce_DecimalsAboveCapRejected(t *testing.T) {
 	assert.Equal(t, 1.0, testutil.ToFloat64(bpm.FetchesTotal.WithLabelValues("error")))
 }
 
+// A pass that panics is reported as an error, so the Run loop logs it and
+// keeps going instead of ending the process.
+func TestSnapshotPass_RecoversPanic(t *testing.T) {
+	ctx, pool, oraclePrices, cleanup := newPriceSnapshotFixture(t)
+	defer cleanup()
+
+	oracle := randomContractAddr(t)
+	poolA := randomContractAddr(t)
+	insertBlendPool(t, ctx, pool, poolA, oracle)
+	insertBlendReserve(t, ctx, pool, poolA, randomContractAddr(t), 0)
+
+	meta := services.NewContractMetadataServiceMock(t)
+	meta.On("FetchSingleField", mock.Anything, oracle, mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) { panic("boom") }).Return(u32ScVal(7), nil).Maybe()
+
+	bpm := metrics.NewMetrics(prometheus.NewRegistry()).BlendPrices
+	svc := newTestSnapshotService(t, oraclePrices, meta, "", nil, bpm)
+
+	err := svc.snapshotPass(ctx)
+	require.ErrorContains(t, err, "panic: boom")
+}
+
 // TestSnapshotOnce_StalePriceSkipped covers the staleness guard: a price
 // whose oracle-reported timestamp is older than MaxPriceAge is not persisted
 // (the pool contract would reject it anyway), counted as a "stale" fetch

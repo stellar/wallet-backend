@@ -38,6 +38,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/support/log"
@@ -139,11 +140,22 @@ func (s *PriceSnapshotService) Run(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		if err := s.SnapshotOnce(ctx); err != nil {
+		if err := s.snapshotPass(ctx); err != nil {
 			log.Ctx(ctx).Warnf("blend: price snapshot pass failed: %v", err)
 		}
 		timer.Reset(s.interval)
 	}
+}
+
+// snapshotPass runs one SnapshotOnce pass and turns a panic into an error, so
+// a failing pass cannot end the process this task shares with live ingestion.
+func (s *PriceSnapshotService) snapshotPass(ctx context.Context) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
+		}
+	}()
+	return s.SnapshotOnce(ctx)
 }
 
 // SnapshotOnce runs a single price-snapshot pass: discover targets, fetch
