@@ -15,6 +15,8 @@ package datamigrations
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/alitto/pond/v2"
 	"github.com/jackc/pgx/v5"
@@ -55,9 +57,43 @@ var All = []Migration{
 	operationsSuccessful{},
 }
 
+// onRequest holds the migrations an operator turns on by running them, such as a
+// protocol's history. The live ingester records a boundary for one only after a run has
+// asked for it, and writes that migration's rows itself from the boundary on.
+var onRequest []Migration
+
+// RegisterOnRequest adds a migration that is turned on by running it. It is called from
+// package init functions, before main starts.
+func RegisterOnRequest(m Migration) {
+	onRequest = append(onRequest, m)
+}
+
+// OnRequest returns the migrations that are turned on by running them, by name.
+func OnRequest() []Migration {
+	out := slices.Clone(onRequest)
+	slices.SortFunc(out, func(a, b Migration) int { return strings.Compare(a.Name(), b.Name()) })
+	return out
+}
+
+// IsOnRequest reports whether the named migration is turned on by running it.
+func IsOnRequest(name string) bool {
+	return slices.ContainsFunc(onRequest, func(m Migration) bool { return m.Name() == name })
+}
+
+// Preparer is implemented by a migration that has a condition to check before a run
+// starts it.
+type Preparer interface {
+	Prepare(ctx context.Context, deps Deps) error
+}
+
 // Find returns the migration with the given name.
 func Find(name string) (Migration, bool) {
 	for _, m := range All {
+		if m.Name() == name {
+			return m, true
+		}
+	}
+	for _, m := range onRequest {
 		if m.Name() == name {
 			return m, true
 		}
