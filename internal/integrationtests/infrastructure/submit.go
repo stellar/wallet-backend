@@ -189,6 +189,57 @@ func submitFeeBumpFixture(ctx context.Context, env *TestEnvironment) error {
 	return nil
 }
 
+// SubmitFailedTransactionFixture submits a transaction of two payments from
+// env.TxSourceAccountKP to env.PrimaryAccountKP that fails on chain: the first payment
+// can be made and gets op_success, the second exceeds the source's balance and gets
+// op_underfunded. Core rolls both back and charges only the fee. It returns the
+// confirmed result.
+func SubmitFailedTransactionFixture(ctx context.Context, env *TestEnvironment) (entities.RPCGetTransactionResult, error) {
+	rpcService := env.RPCService
+	seq, err := rpcService.GetAccountLedgerSequence(env.TxSourceAccountKP.Address())
+	if err != nil {
+		return entities.RPCGetTransactionResult{}, fmt.Errorf("getting source sequence: %w", err)
+	}
+	source := txnbuild.SimpleAccount{AccountID: env.TxSourceAccountKP.Address(), Sequence: seq}
+	tx, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
+		SourceAccount: &source,
+		Operations: []txnbuild.Operation{
+			&txnbuild.Payment{Destination: env.PrimaryAccountKP.Address(), Amount: "1", Asset: txnbuild.NativeAsset{}},
+			&txnbuild.Payment{Destination: env.PrimaryAccountKP.Address(), Amount: "900000000000", Asset: txnbuild.NativeAsset{}},
+		},
+		BaseFee:              txnbuild.MinBaseFee,
+		Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewInfiniteTimeout()},
+		IncrementSequenceNum: true,
+	})
+	if err != nil {
+		return entities.RPCGetTransactionResult{}, fmt.Errorf("building transaction: %w", err)
+	}
+	tx, err = tx.Sign(networkPassphrase, env.TxSourceAccountKP)
+	if err != nil {
+		return entities.RPCGetTransactionResult{}, fmt.Errorf("signing transaction: %w", err)
+	}
+	txXDR, err := tx.Base64()
+	if err != nil {
+		return entities.RPCGetTransactionResult{}, fmt.Errorf("encoding transaction: %w", err)
+	}
+
+	res, err := rpcService.SendTransaction(txXDR)
+	if err != nil {
+		return entities.RPCGetTransactionResult{}, fmt.Errorf("sending transaction: %w", err)
+	}
+	if res.Status != entities.PendingStatus {
+		return entities.RPCGetTransactionResult{}, fmt.Errorf("transaction %s was not accepted: status %s, errorResultXdr=%+v", res.Hash, res.Status, res.ErrorResultXDR)
+	}
+	txResult, err := WaitForTransactionConfirmation(ctx, rpcService, res.Hash)
+	if err != nil {
+		return entities.RPCGetTransactionResult{}, fmt.Errorf("waiting for confirmation: %w", err)
+	}
+	if txResult.Status != entities.FailedStatus {
+		return entities.RPCGetTransactionResult{}, fmt.Errorf("transaction %s should fail on chain: status=%s", res.Hash, txResult.Status)
+	}
+	return txResult, nil
+}
+
 // SorobanRefundSurplusStroops is the resource fee the Soroban refund fixture declares above what
 // simulation requires. Core refunds the unspent resource fee after apply, so declaring a surplus
 // guarantees a post-apply refund large enough to make the balance assertion discriminating: if the

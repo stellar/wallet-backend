@@ -9,6 +9,7 @@ For an operator moving a running deployment to a later wallet-backend release. A
 - [Filling `transaction_hashes` for history ingested before it existed](#filling-transaction_hashes-for-history-ingested-before-it-existed)
 - [Version skew](#version-skew)
 - [Release notes](#release-notes)
+  - [Operations of failed transactions](#operations-of-failed-transactions)
   - [Transaction memos](#transaction-memos)
 - [Rolling back](#rolling-back)
 - [Where in the code](#where-in-the-code)
@@ -140,6 +141,16 @@ DROP PROCEDURE populate_transaction_hashes(BIGINT);
 ## Release notes
 
 Changes that affect the upgrade itself, newest first.
+
+### Operations of failed transactions
+
+The release stores `successful = false` on every operation of a failed transaction, and ships the `2026-12-01-operations-successful` [data migration](data-migrations.md) for history. Core gives an operation of a failed transaction `op_success` when the operation itself did not fail, but rolls back its effects with the rest of the transaction. Earlier releases stored such an operation with `successful = true`.
+
+Until the data migration reaches it, an operation of a failed transaction ingested by an earlier release reports `Operation.successful` as `true`. Follow the normal [procedure](#procedure), then run the data migration. When `2026-11-10-transactions-memo` is not `done` yet, pass both names to one run, so each ledger is read once:
+
+```bash
+wallet-backend data-migrate run 2026-11-10-transactions-memo 2026-12-01-operations-successful
+```
 
 ### Transaction memos
 
