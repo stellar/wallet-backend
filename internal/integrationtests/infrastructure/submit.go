@@ -257,7 +257,7 @@ func submitSorobanRefundFixture(ctx context.Context, env *TestEnvironment) error
 	if err != nil {
 		return fmt.Errorf("encoding simulation transaction: %w", err)
 	}
-	sim, err := rpcService.SimulateTransaction(simXDR, entities.RPCResourceConfig{})
+	sim, err := rpcService.SimulateTransaction(simXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeDefault)
 	if err != nil {
 		return fmt.Errorf("simulating transaction: %w", err)
 	}

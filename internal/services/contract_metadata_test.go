@@ -64,7 +64,7 @@ func TestFetchSingleField(t *testing.T) {
 		mockRPCService := NewRPCServiceMock(t)
 		contractID := "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
 
-		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything).Return(
+		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything, mock.Anything).Return(
 			entities.RPCSimulateTransactionResult{}, errors.New("network error"),
 		)
 
@@ -83,7 +83,7 @@ func TestFetchSingleField(t *testing.T) {
 		mockRPCService := NewRPCServiceMock(t)
 		contractID := "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
 
-		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything).Return(
+		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything, mock.Anything).Return(
 			entities.RPCSimulateTransactionResult{Error: "contract not found"},
 			nil,
 		)
@@ -103,7 +103,7 @@ func TestFetchSingleField(t *testing.T) {
 		mockRPCService := NewRPCServiceMock(t)
 		contractID := "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
 
-		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything).Return(
+		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything, mock.Anything).Return(
 			entities.RPCSimulateTransactionResult{Results: []entities.RPCSimulateHostFunctionResult{}},
 			nil,
 		)
@@ -124,7 +124,7 @@ func TestFetchSingleField(t *testing.T) {
 
 		expectedScVal := xdr.ScVal{Type: xdr.ScValTypeScvString, Str: ptrToScString("TestToken")}
 
-		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything).Return(
+		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything, mock.Anything).Return(
 			entities.RPCSimulateTransactionResult{
 				Results: []entities.RPCSimulateHostFunctionResult{{XDR: expectedScVal}},
 			},
@@ -171,10 +171,10 @@ func TestFetchSingleField(t *testing.T) {
 		contractID := "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
 
 		// Two transient failures (a "latency" message we whitelisted) then success.
-		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything).Return(
+		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything, mock.Anything).Return(
 			entities.RPCSimulateTransactionResult{}, errors.New("[-32603] latency since last known ledger closed is too high"),
 		).Twice()
-		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything).Return(
+		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything, mock.Anything).Return(
 			entities.RPCSimulateTransactionResult{
 				Results: []entities.RPCSimulateHostFunctionResult{
 					{XDR: xdr.ScVal{Type: xdr.ScValTypeScvString, Str: ptrToScString("OK")}},
@@ -202,7 +202,7 @@ func TestFetchSingleField(t *testing.T) {
 		contractID := "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
 
 		// Permanent-shaped error (no transient marker) — must bail on first attempt.
-		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything).Return(
+		mockRPCService.On("SimulateTransaction", mock.Anything, mock.Anything, mock.Anything).Return(
 			entities.RPCSimulateTransactionResult{}, errors.New("invalid contract: function not found"),
 		).Once()
 

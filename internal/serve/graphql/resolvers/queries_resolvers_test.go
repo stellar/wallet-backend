@@ -145,7 +145,7 @@ func TestQueryResolver_SimulateStateChanges_errorCodes(t *testing.T) {
 				simulationService: stubSimulationService{err: fmt.Errorf("simulating: %w", tt.svcErr)},
 			}}
 
-			_, err := resolver.SimulateStateChanges(context.Background(), "any-xdr")
+			_, err := resolver.SimulateStateChanges(context.Background(), "any-xdr", nil)
 			require.Error(t, err)
 
 			var gqlErr *gqlerror.Error
@@ -154,12 +154,34 @@ func TestQueryResolver_SimulateStateChanges_errorCodes(t *testing.T) {
 		})
 	}
 
+	t.Run("a bad tokenIds argument is rejected as BAD_USER_INPUT before simulating", func(t *testing.T) {
+		// A nil service panics if the resolver reaches the simulation.
+		resolver := &queryResolver{&Resolver{}}
+		tooMany := make([]string, maxSimulatedTokenIDs+1)
+		for i := range tooMany {
+			tooMany[i] = testSimToken
+		}
+
+		for name, tokenIDs := range map[string][]string{
+			"not a contract ID": {testSimToken, testSimAccount},
+			"too many":          tooMany,
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, err := resolver.SimulateStateChanges(context.Background(), "any-xdr", tokenIDs)
+
+				var gqlErr *gqlerror.Error
+				require.ErrorAs(t, err, &gqlErr)
+				assert.Equal(t, "BAD_USER_INPUT", gqlErr.Extensions["code"])
+			})
+		}
+	})
+
 	t.Run("unexpected error carries no client-safe code (presenter will mask it)", func(t *testing.T) {
 		resolver := &queryResolver{&Resolver{
 			simulationService: stubSimulationService{err: errors.New("rpc unreachable")},
 		}}
 
-		_, err := resolver.SimulateStateChanges(context.Background(), "any-xdr")
+		_, err := resolver.SimulateStateChanges(context.Background(), "any-xdr", nil)
 		require.Error(t, err)
 
 		// Falls to the default branch: a plain wrapped error, not a coded gqlerror.

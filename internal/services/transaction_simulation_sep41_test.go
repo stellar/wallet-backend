@@ -60,7 +60,7 @@ func TestTransactionSimulationService_customSEP41Token(t *testing.T) {
 
 	txXDR := invokeContractTxXDR(t, contractID)
 	rpcMock := &services.RPCServiceMock{}
-	rpcMock.On("SimulateTransaction", txXDR, entities.RPCResourceConfig{}).
+	rpcMock.On("SimulateTransaction", txXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeRecordAllowNonRoot).
 		Return(entities.RPCSimulateTransactionResult{
 			LatestLedger:   2900148,
 			MinResourceFee: "100",
@@ -116,7 +116,7 @@ func TestTransactionSimulationService_customSEP41Token(t *testing.T) {
 
 		upgradeTxXDR := invokeContractTxXDR(t, contractID)
 		rpcMock := &services.RPCServiceMock{}
-		rpcMock.On("SimulateTransaction", upgradeTxXDR, entities.RPCResourceConfig{}).
+		rpcMock.On("SimulateTransaction", upgradeTxXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeRecordAllowNonRoot).
 			Return(entities.RPCSimulateTransactionResult{
 				LatestLedger:   2900150,
 				MinResourceFee: "100",
@@ -143,7 +143,7 @@ func TestTransactionSimulationService_customSEP41Token(t *testing.T) {
 
 		bindTxXDR := invokeContractTxXDR(t, freshID)
 		rpcMock := &services.RPCServiceMock{}
-		rpcMock.On("SimulateTransaction", bindTxXDR, entities.RPCResourceConfig{}).
+		rpcMock.On("SimulateTransaction", bindTxXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeRecordAllowNonRoot).
 			Return(entities.RPCSimulateTransactionResult{
 				LatestLedger:   2900151,
 				MinResourceFee: "100",
@@ -172,7 +172,7 @@ func TestTransactionSimulationService_customSEP41Token(t *testing.T) {
 
 		hiddenTxXDR := invokeContractTxXDR(t, contractID)
 		rpcMock := &services.RPCServiceMock{}
-		rpcMock.On("SimulateTransaction", hiddenTxXDR, entities.RPCResourceConfig{}).
+		rpcMock.On("SimulateTransaction", hiddenTxXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeRecordAllowNonRoot).
 			Return(entities.RPCSimulateTransactionResult{
 				LatestLedger:   2900152,
 				MinResourceFee: "100",
@@ -200,7 +200,7 @@ func TestTransactionSimulationService_customSEP41Token(t *testing.T) {
 		)
 		unknownTxXDR := invokeContractTxXDR(t, unknownID)
 		rpcMock := &services.RPCServiceMock{}
-		rpcMock.On("SimulateTransaction", unknownTxXDR, entities.RPCResourceConfig{}).
+		rpcMock.On("SimulateTransaction", unknownTxXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeRecordAllowNonRoot).
 			Return(entities.RPCSimulateTransactionResult{
 				LatestLedger:   2900149,
 				MinResourceFee: "100",

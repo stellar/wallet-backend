@@ -33,7 +33,7 @@ func TestTransactionSimulationService_sacApprove(t *testing.T) {
 
 	txXDR := invokeContractTxXDR(t, contractID)
 	rpcMock := &services.RPCServiceMock{}
-	rpcMock.On("SimulateTransaction", txXDR, entities.RPCResourceConfig{}).
+	rpcMock.On("SimulateTransaction", txXDR, entities.RPCResourceConfig{}, entities.RPCAuthModeRecordAllowNonRoot).
 		Return(entities.RPCSimulateTransactionResult{
 			LatestLedger:   2900148,
 			MinResourceFee: "100",

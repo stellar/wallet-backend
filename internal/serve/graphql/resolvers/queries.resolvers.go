@@ -69,7 +69,10 @@ func (r *queryResolver) BlendPool(ctx context.Context, address string) (*graphql
 // SimulateStateChanges is the resolver for the simulateStateChanges field.
 // It delegates to the transaction simulation service and maps its sentinel
 // errors onto the GraphQL error convention (extensions.code).
-func (r *queryResolver) SimulateStateChanges(ctx context.Context, transactionXdr string) (*graphql1.SimulatedStateChanges, error) {
+func (r *queryResolver) SimulateStateChanges(ctx context.Context, transactionXdr string, tokenIds []string) (*graphql1.SimulatedStateChanges, error) {
+	if err := validateSimulatedTokenIDs(tokenIds); err != nil {
+		return nil, err
+	}
 	result, err := r.simulationService.SimulateStateChanges(ctx, transactionXdr)
 	if err != nil {
 		switch {
@@ -97,7 +100,7 @@ func (r *queryResolver) SimulateStateChanges(ctx context.Context, transactionXdr
 	if err != nil {
 		return nil, fmt.Errorf("converting simulated state changes: %w", err)
 	}
-	tokens, err := r.resolveSimulatedTokens(ctx, result.StateChanges)
+	tokens, err := r.resolveSimulatedTokens(ctx, result.StateChanges, tokenIds)
 	if err != nil {
 		return nil, fmt.Errorf("resolving simulated token metadata: %w", err)
 	}

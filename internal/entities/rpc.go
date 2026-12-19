@@ -107,7 +107,21 @@ type RPCParams struct {
 	Pagination     RPCPagination     `json:"pagination,omitempty"`
 	LedgerKeys     []string          `json:"keys,omitempty"`
 	ResourceConfig RPCResourceConfig `json:"resourceConfig,omitempty"`
+	AuthMode       RPCAuthMode       `json:"authMode,omitempty"`
 }
+
+// RPCAuthMode is the authMode parameter of simulateTransaction.
+type RPCAuthMode string
+
+const (
+	// RPCAuthModeDefault lets RPC choose: it enforces the auth a transaction
+	// carries, and records the auth a transaction without any would need.
+	RPCAuthModeDefault RPCAuthMode = ""
+	// RPCAuthModeRecordAllowNonRoot records auth like the default does, and
+	// also when an address's auth is first required by a nested call. RPC
+	// refuses it for a transaction that carries auth.
+	RPCAuthModeRecordAllowNonRoot RPCAuthMode = "record_allow_nonroot"
+)
 
 type RPCResourceConfig struct {
 	InstructionLeeway int `json:"instructionLeeway,omitempty"`
