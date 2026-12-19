@@ -25,7 +25,7 @@ Because nothing is deleted, removing a contract from the list shows everything a
 
 ## When to hide a token
 
-- It matches a protocol's interface, but its balances cannot be derived from its events the way the processor derives them. The Comet LP pool `CAS3FL6TLZKDGGSISDBWGGPXT3NRR4DYTZD7YOD3HMYO6LTJUVGRVEAM` is on the built-in list for this reason: it mints LP shares without emitting an event, so SEP-41 event arithmetic drives its balances negative.
+- It matches a protocol's interface, but its balances cannot be derived from its events the way the processor derives them. The Comet LP pool `CAS3FL6TLZKDGGSISDBWGGPXT3NRR4DYTZD7YOD3HMYO6LTJUVGRVEAM` is on the built-in list for this reason: it mints LP shares without emitting an event, so SEP-41 event arithmetic drives its balances negative. The Comet v1.1.0 pool `CASYAKK3SHDN6S2E6IUOBVRXT3KKPVQCVQO4GNBDTVE6XZQQMW4UMIHE` is listed too: it has the same token interface, and its balances have not been checked against contract storage.
 - It is a malicious token you do not want shown.
 
 ## Add or remove a token

@@ -288,17 +288,20 @@ func decodeContractAddr(hash types.HashBytea) (string, bool) {
 }
 
 // requiredFunctions defines all required functions for SEP-41 token standard
-// compliance. A contract must implement all of these functions with the exact
-// signatures specified.
+// compliance. A contract must implement all of these functions with these
+// parameter types, in this order, and these output types. Parameter names are
+// left unset so they are not compared: Soroban invocations pass arguments by
+// position, and implementations name them differently (id or account,
+// expiration_ledger or live_until_ledger).
 var requiredFunctions = []wasmspec.FunctionSpec{
 	{
 		Name:            "balance",
-		ExpectedInputs:  []wasmspec.InputSpec{{Name: "id", TypeName: "Address"}},
+		ExpectedInputs:  []wasmspec.InputSpec{{TypeName: "Address"}},
 		ExpectedOutputs: []string{"i128"},
 	},
 	{
 		Name:            "allowance",
-		ExpectedInputs:  []wasmspec.InputSpec{{Name: "from", TypeName: "Address"}, {Name: "spender", TypeName: "Address"}},
+		ExpectedInputs:  []wasmspec.InputSpec{{TypeName: "Address"}, {TypeName: "Address"}},
 		ExpectedOutputs: []string{"i128"},
 	},
 	{
@@ -319,62 +322,62 @@ var requiredFunctions = []wasmspec.FunctionSpec{
 	{
 		Name: "approve",
 		ExpectedInputs: []wasmspec.InputSpec{
-			{Name: "from", TypeName: "Address"},
-			{Name: "spender", TypeName: "Address"},
-			{Name: "amount", TypeName: "i128"},
-			{Name: "expiration_ledger", TypeName: "u32"},
+			{TypeName: "Address"},
+			{TypeName: "Address"},
+			{TypeName: "i128"},
+			{TypeName: "u32"},
 		},
 		ExpectedOutputs: []string{},
 	},
 	{
 		Name: "transfer",
 		ExpectedInputs: []wasmspec.InputSpec{
-			{Name: "from", TypeName: "Address"},
-			{Name: "to", TypeName: "Address"},
-			{Name: "amount", TypeName: "i128"},
+			{TypeName: "Address"},
+			{TypeName: "Address"},
+			{TypeName: "i128"},
 		},
 	},
-	// CAP-67 variant: (from: Address, to_muxed: MuxedAddress, amount: i128) -> ()
+	// CAP-67 variant: the recipient is a MuxedAddress.
 	{
 		Name: "transfer",
 		ExpectedInputs: []wasmspec.InputSpec{
-			{Name: "from", TypeName: "Address"},
-			{Name: "to_muxed", TypeName: "MuxedAddress"},
-			{Name: "amount", TypeName: "i128"},
+			{TypeName: "Address"},
+			{TypeName: "MuxedAddress"},
+			{TypeName: "i128"},
 		},
 	},
 	{
 		Name: "transfer_from",
 		ExpectedInputs: []wasmspec.InputSpec{
-			{Name: "spender", TypeName: "Address"},
-			{Name: "from", TypeName: "Address"},
-			{Name: "to", TypeName: "Address"},
-			{Name: "amount", TypeName: "i128"},
+			{TypeName: "Address"},
+			{TypeName: "Address"},
+			{TypeName: "Address"},
+			{TypeName: "i128"},
 		},
 		ExpectedOutputs: []string{},
 	},
 	{
 		Name: "burn",
 		ExpectedInputs: []wasmspec.InputSpec{
-			{Name: "from", TypeName: "Address"},
-			{Name: "amount", TypeName: "i128"},
+			{TypeName: "Address"},
+			{TypeName: "i128"},
 		},
 		ExpectedOutputs: []string{},
 	},
 	{
 		Name: "burn_from",
 		ExpectedInputs: []wasmspec.InputSpec{
-			{Name: "spender", TypeName: "Address"},
-			{Name: "from", TypeName: "Address"},
-			{Name: "amount", TypeName: "i128"},
+			{TypeName: "Address"},
+			{TypeName: "Address"},
+			{TypeName: "i128"},
 		},
 		ExpectedOutputs: []string{},
 	},
 }
 
 // matchSEP41Spec is the pure SEP-41 signature check. Returns true iff the
-// supplied contract spec implements every required SEP-41 function with an
-// exact-match signature. Suitable for unit testing in isolation; production
+// supplied contract spec implements every required SEP-41 function with the
+// required parameter and output types. Suitable for unit testing in isolation; production
 // callers reach this via Validator.Validate.
 func matchSEP41Spec(contractSpec []xdr.ScSpecEntry) bool {
 	return wasmspec.Match(contractSpec, requiredFunctions)

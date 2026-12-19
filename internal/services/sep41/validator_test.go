@@ -88,20 +88,64 @@ func TestIsContractCodeSEP41(t *testing.T) {
 		assert.False(t, result)
 	})
 
-	t.Run("returns false for balance with wrong input name", func(t *testing.T) {
+	t.Run("ignores parameter names", func(t *testing.T) {
 		addressType := createScSpecTypeDef(xdr.ScSpecTypeScSpecTypeAddress)
+		muxedAddressType := createScSpecTypeDef(xdr.ScSpecTypeScSpecTypeMuxedAddress)
 		i128Type := createScSpecTypeDef(xdr.ScSpecTypeScSpecTypeI128)
+		u32Type := createScSpecTypeDef(xdr.ScSpecTypeScSpecTypeU32)
 
-		balanceFunc := createScSpecFunctionEntry("balance",
-			[]xdr.ScSpecFunctionInputV0{createFunctionInput("address", addressType)},
-			[]xdr.ScSpecTypeDef{i128Type},
-		)
+		testCases := []struct {
+			name     string
+			function string
+			inputs   []xdr.ScSpecFunctionInputV0
+			outputs  []xdr.ScSpecTypeDef
+		}{
+			{
+				name:     "balance(account)",
+				function: "balance",
+				inputs:   []xdr.ScSpecFunctionInputV0{createFunctionInput("account", addressType)},
+				outputs:  []xdr.ScSpecTypeDef{i128Type},
+			},
+			{
+				name:     "allowance(owner, spender)",
+				function: "allowance",
+				inputs: []xdr.ScSpecFunctionInputV0{
+					createFunctionInput("owner", addressType),
+					createFunctionInput("spender", addressType),
+				},
+				outputs: []xdr.ScSpecTypeDef{i128Type},
+			},
+			{
+				name:     "approve(..., live_until_ledger)",
+				function: "approve",
+				inputs: []xdr.ScSpecFunctionInputV0{
+					createFunctionInput("from", addressType),
+					createFunctionInput("spender", addressType),
+					createFunctionInput("amount", i128Type),
+					createFunctionInput("live_until_ledger", u32Type),
+				},
+				outputs: []xdr.ScSpecTypeDef{},
+			},
+			{
+				name:     "transfer(from, to: MuxedAddress, amount)",
+				function: "transfer",
+				inputs: []xdr.ScSpecFunctionInputV0{
+					createFunctionInput("from", addressType),
+					createFunctionInput("to", muxedAddressType),
+					createFunctionInput("amount", i128Type),
+				},
+				outputs: []xdr.ScSpecTypeDef{},
+			},
+		}
 
-		spec := createPartialSEP41Spec([]string{"balance"})
-		spec = append(spec, balanceFunc)
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := createPartialSEP41Spec([]string{tc.function})
+				spec = append(spec, createScSpecFunctionEntry(tc.function, tc.inputs, tc.outputs))
 
-		result := matchSEP41Spec(spec)
-		assert.False(t, result)
+				assert.True(t, matchSEP41Spec(spec))
+			})
+		}
 	})
 
 	t.Run("returns false for balance with wrong input type", func(t *testing.T) {
@@ -136,15 +180,15 @@ func TestIsContractCodeSEP41(t *testing.T) {
 		assert.False(t, result)
 	})
 
-	t.Run("returns false for transfer with reordered inputs", func(t *testing.T) {
+	t.Run("returns false for transfer with reordered parameter types", func(t *testing.T) {
 		addressType := createScSpecTypeDef(xdr.ScSpecTypeScSpecTypeAddress)
 		i128Type := createScSpecTypeDef(xdr.ScSpecTypeScSpecTypeI128)
 
 		transferFunc := createScSpecFunctionEntry("transfer",
 			[]xdr.ScSpecFunctionInputV0{
-				createFunctionInput("to", addressType),
-				createFunctionInput("from", addressType),
 				createFunctionInput("amount", i128Type),
+				createFunctionInput("from", addressType),
+				createFunctionInput("to", addressType),
 			},
 			[]xdr.ScSpecTypeDef{},
 		)
@@ -240,6 +284,14 @@ func TestValidator_RealWasm(t *testing.T) {
 
 		assert.True(t, matchSEP41Spec(specs), "token contract should validate as SEP-41")
 		assert.Equal(t, "SEP41", validator.ProtocolID())
+	})
+
+	t.Run("token declaring transfer(from, to: MuxedAddress, amount) validates as SEP-41", func(t *testing.T) {
+		wasmBytes := loadTestWasm(t, filepath.Join("blend", "comet.wasm"))
+		specs, err := extractor.ExtractSpec(ctx, wasmBytes)
+		require.NoError(t, err)
+
+		assert.True(t, matchSEP41Spec(specs), "parameter names are not part of the SEP-41 match")
 	})
 
 	t.Run("increment contract does not validate as SEP-41", func(t *testing.T) {
