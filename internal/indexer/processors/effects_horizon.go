@@ -80,7 +80,7 @@ func Effects(operation *TransactionOperationWrapper) ([]EffectOutput, error) {
 	case xdr.OperationTypeChangeTrust:
 		err = wrapper.addChangeTrustEffects()
 	case xdr.OperationTypeAllowTrust:
-		wrapper.addAllowTrustEffects()
+		err = wrapper.addAllowTrustEffects()
 	case xdr.OperationTypeManageData:
 		err = wrapper.addManageDataEffects()
 	case xdr.OperationTypeSetTrustLineFlags:
@@ -304,7 +304,7 @@ func (e *effectsWrapper) addChangeTrustEffects() error {
 	return nil
 }
 
-func (e *effectsWrapper) addAllowTrustEffects() {
+func (e *effectsWrapper) addAllowTrustEffects() error {
 	source := e.operation.SourceAccount()
 	op := e.operation.Operation.Body.MustAllowTrustOp()
 	asset := op.Asset.ToAsset(source.ToAccountId())
@@ -316,27 +316,62 @@ func (e *effectsWrapper) addAllowTrustEffects() {
 		panic(fmt.Errorf("failed to add asset details: %w", err))
 	}
 
-	switch {
-	case xdr.TrustLineFlags(op.Authorize).IsAuthorized():
-		e.addMuxed(&source, EffectTrustlineFlagsUpdated, details)
-		// Forward compatibility
-		setFlags := xdr.Uint32(xdr.TrustLineFlagsAuthorizedFlag)
-		e.addTrustLineFlagsEffect(&source, &op.Trustor, asset, &setFlags, nil)
-	case xdr.TrustLineFlags(op.Authorize).IsAuthorizedToMaintainLiabilitiesFlag():
-		e.addMuxed(
-			&source,
-			EffectTrustlineFlagsUpdated,
-			details,
-		)
-		// Forward compatibility
-		setFlags := xdr.Uint32(xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag)
-		e.addTrustLineFlagsEffect(&source, &op.Trustor, asset, &setFlags, nil)
-	default:
-		e.addMuxed(&source, EffectTrustlineFlagsUpdated, details)
-		// Forward compatibility, show both as cleared
-		clearFlags := xdr.Uint32(xdr.TrustLineFlagsAuthorizedFlag | xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag)
-		e.addTrustLineFlagsEffect(&source, &op.Trustor, asset, nil, &clearFlags)
+	// AllowTrust replaces the trustline's authorization bits rather than adding
+	// to them, so moving between AUTHORIZED and AUTHORIZED_TO_MAINTAIN_LIABILITIES
+	// turns the previous level off, and requesting the current level changes
+	// nothing. The operation only carries the requested level, so the flags that
+	// were turned on and off come from the trustline's state before and after the
+	// operation. When nothing changed, or the trustline is not in the ledger
+	// changes (on a real ledger, only when an AllowTrust on protocol <= 2 targets
+	// the issuer itself, which changes nothing), no flags are recorded.
+	set, cleared, err := e.allowTrustAuthFlagChanges(op.Trustor, asset)
+	if err != nil {
+		return err
 	}
+
+	var setFlags, clearFlags *xdr.Uint32
+	if set != 0 {
+		setFlags = &set
+	}
+	if cleared != 0 {
+		clearFlags = &cleared
+	}
+
+	e.addMuxed(&source, EffectTrustlineFlagsUpdated, details)
+	// Forward compatibility
+	e.addTrustLineFlagsEffect(&source, &op.Trustor, asset, setFlags, clearFlags)
+	return nil
+}
+
+// trustLineAuthFlags are the trustline flags that AllowTrust overwrites.
+const trustLineAuthFlags = xdr.TrustLineFlagsAuthorizedFlag | xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag
+
+// allowTrustAuthFlagChanges returns the authorization flags that the operation
+// turned on (set) and turned off (cleared) on the trustor's trustline for asset,
+// from the trustline's state before and after the operation. Other trustline
+// flags, such as clawback, are never included. Both are 0 when no authorization
+// flag changed, and when the operation's ledger changes hold no update to that
+// trustline.
+func (e *effectsWrapper) allowTrustAuthFlagChanges(trustor xdr.AccountId, asset xdr.Asset) (set, cleared xdr.Uint32, err error) {
+	changes, err := e.operation.Changes()
+	if err != nil {
+		return 0, 0, fmt.Errorf("getting operation changes: %w", err)
+	}
+
+	tlAsset := asset.ToTrustLineAsset()
+	for _, change := range changes {
+		if change.Type != xdr.LedgerEntryTypeTrustline || change.Pre == nil || change.Post == nil {
+			continue
+		}
+		before := change.Pre.Data.MustTrustLine()
+		after := change.Post.Data.MustTrustLine()
+		if !before.AccountId.Equals(trustor) || !before.Asset.Equals(tlAsset) {
+			continue
+		}
+		authFlags := xdr.Uint32(trustLineAuthFlags)
+		return after.Flags &^ before.Flags & authFlags, before.Flags &^ after.Flags & authFlags, nil
+	}
+	return 0, 0, nil
 }
 
 func (e *effectsWrapper) addManageDataEffects() error {
