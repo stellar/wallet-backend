@@ -318,33 +318,23 @@ func (e *effectsWrapper) addAllowTrustEffects() error {
 
 	// AllowTrust replaces the trustline's authorization bits rather than adding
 	// to them, so moving between AUTHORIZED and AUTHORIZED_TO_MAINTAIN_LIABILITIES
-	// turns the previous level off. The operation only carries the requested
-	// level, so the bit that was turned off comes from the trustline's state
-	// before and after the operation.
-	clearedFlags, found, err := e.allowTrustClearedAuthFlags(op.Trustor, asset)
+	// turns the previous level off, and requesting the current level changes
+	// nothing. The operation only carries the requested level, so the flags that
+	// were turned on and off come from the trustline's state before and after the
+	// operation. When nothing changed, or the trustline is not in the ledger
+	// changes (on a real ledger, only when an AllowTrust on protocol <= 2 targets
+	// the issuer itself, which changes nothing), no flags are recorded.
+	set, cleared, err := e.allowTrustAuthFlagChanges(op.Trustor, asset)
 	if err != nil {
 		return err
 	}
 
-	var setFlags *xdr.Uint32
-	switch {
-	case xdr.TrustLineFlags(op.Authorize).IsAuthorized():
-		flags := xdr.Uint32(xdr.TrustLineFlagsAuthorizedFlag)
-		setFlags = &flags
-	case xdr.TrustLineFlags(op.Authorize).IsAuthorizedToMaintainLiabilitiesFlag():
-		flags := xdr.Uint32(xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag)
-		setFlags = &flags
-	default:
-		// Deauthorize: clear only the authorization flags that were on. If the
-		// trustline is not in the ledger changes, show both as cleared.
-		if !found {
-			clearedFlags = xdr.Uint32(trustLineAuthFlags)
-		}
+	var setFlags, clearFlags *xdr.Uint32
+	if set != 0 {
+		setFlags = &set
 	}
-
-	var clearFlags *xdr.Uint32
-	if clearedFlags != 0 {
-		clearFlags = &clearedFlags
+	if cleared != 0 {
+		clearFlags = &cleared
 	}
 
 	e.addMuxed(&source, EffectTrustlineFlagsUpdated, details)
@@ -356,16 +346,16 @@ func (e *effectsWrapper) addAllowTrustEffects() error {
 // trustLineAuthFlags are the trustline flags that AllowTrust overwrites.
 const trustLineAuthFlags = xdr.TrustLineFlagsAuthorizedFlag | xdr.TrustLineFlagsAuthorizedToMaintainLiabilitiesFlag
 
-// allowTrustClearedAuthFlags returns the authorization flags that were set on
-// the trustor's trustline for asset before the operation and are not set after
-// it, and whether the operation's ledger changes hold an update to that
-// trustline. cleared is 0 when no authorization flag was turned off (e.g. the
-// trustline was already at the requested level or was unauthorized), and when
-// found is false.
-func (e *effectsWrapper) allowTrustClearedAuthFlags(trustor xdr.AccountId, asset xdr.Asset) (cleared xdr.Uint32, found bool, err error) {
+// allowTrustAuthFlagChanges returns the authorization flags that the operation
+// turned on (set) and turned off (cleared) on the trustor's trustline for asset,
+// from the trustline's state before and after the operation. Other trustline
+// flags, such as clawback, are never included. Both are 0 when no authorization
+// flag changed, and when the operation's ledger changes hold no update to that
+// trustline.
+func (e *effectsWrapper) allowTrustAuthFlagChanges(trustor xdr.AccountId, asset xdr.Asset) (set, cleared xdr.Uint32, err error) {
 	changes, err := e.operation.Changes()
 	if err != nil {
-		return 0, false, fmt.Errorf("getting operation changes: %w", err)
+		return 0, 0, fmt.Errorf("getting operation changes: %w", err)
 	}
 
 	tlAsset := asset.ToTrustLineAsset()
@@ -378,9 +368,10 @@ func (e *effectsWrapper) allowTrustClearedAuthFlags(trustor xdr.AccountId, asset
 		if !before.AccountId.Equals(trustor) || !before.Asset.Equals(tlAsset) {
 			continue
 		}
-		return before.Flags &^ after.Flags & xdr.Uint32(trustLineAuthFlags), true, nil
+		authFlags := xdr.Uint32(trustLineAuthFlags)
+		return after.Flags &^ before.Flags & authFlags, before.Flags &^ after.Flags & authFlags, nil
 	}
-	return 0, false, nil
+	return 0, 0, nil
 }
 
 func (e *effectsWrapper) addManageDataEffects() error {

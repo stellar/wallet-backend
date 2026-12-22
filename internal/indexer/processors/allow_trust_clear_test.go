@@ -14,9 +14,10 @@ import (
 // stellar-core's AllowTrust replaces the trustline's authorization bits
 // (AllowTrustOpFrame clears TRUSTLINE_AUTH_FLAGS before setting the new level),
 // so moving a trustline between AUTHORIZED and AUTHORIZED_TO_MAINTAIN_LIABILITIES
-// turns the previous flag off. The CLEAR is derived from the trustline's state
-// before and after the operation.
-func TestAllowTrustLevelChangeRecordsClear(t *testing.T) {
+// turns the previous flag off. SET and CLEAR are derived from the trustline's
+// state before and after the operation, so a request that changes nothing, or
+// meta without the trustline, records no flags.
+func TestAllowTrustRecordsAuthFlagChanges(t *testing.T) {
 	issuer := xdr.MustAddress("GDRW375MAYR46ODGF2WGANQC2RRZL7O246DYHHCGWTV2RE7IHE2QUQLD")
 	src := issuer.ToMuxedAccount()
 	code := xdr.AssetCode4{'U', 'S', 'D', 0}
@@ -96,96 +97,103 @@ func TestAllowTrustLevelChangeRecordsClear(t *testing.T) {
 		wantClear int16
 	}{
 		{
-			name:      "authorized to maintain liabilities from authorized",
+			name:      "authorized to maintain liabilities records set and clear",
 			level:     maintain,
 			changes:   trustlineChanges(asset, auth, maintain),
 			wantSet:   types.FlagBitAuthorizedToMaintainLiabilities,
 			wantClear: types.FlagBitAuthorized,
 		},
 		{
-			name:      "authorized from authorized to maintain liabilities",
+			name:      "maintain liabilities to authorized records set and clear",
 			level:     auth,
 			changes:   trustlineChanges(asset, maintain, auth),
 			wantSet:   types.FlagBitAuthorized,
 			wantClear: types.FlagBitAuthorizedToMaintainLiabilities,
 		},
 		{
-			name:      "clawback flag is never cleared",
+			name:      "authorized to maintain liabilities keeps clawback flag",
 			level:     maintain,
 			changes:   trustlineChanges(asset, auth|clawback, maintain|clawback),
 			wantSet:   types.FlagBitAuthorizedToMaintainLiabilities,
 			wantClear: types.FlagBitAuthorized,
 		},
 		{
-			name:    "previously unauthorized records set only",
+			name:    "unauthorized to authorized records set only",
 			level:   auth,
 			changes: trustlineChanges(asset, 0, auth),
 			wantSet: types.FlagBitAuthorized,
 		},
 		{
-			// stellar-core sets the trustline's flags even when they do not
-			// change, so the meta can still hold an unchanged trustline.
-			name:    "already at level records set only",
+			name:    "unauthorized to maintain liabilities records set only",
+			level:   maintain,
+			changes: trustlineChanges(asset, 0, maintain),
+			wantSet: types.FlagBitAuthorizedToMaintainLiabilities,
+		},
+		{
+			// Whether or not stellar-core writes the unchanged trustline to the
+			// meta, nothing changed, so no flags are recorded.
+			name:    "authorized to authorized records nothing",
 			level:   auth,
 			changes: trustlineChanges(asset, auth, auth),
-			wantSet: types.FlagBitAuthorized,
 		},
 		{
-			// Defensive: meta without the trustline (e.g. protocol <= 2, where
-			// AllowTrust on the source account itself returns before loading it).
-			name:    "no trustline change records set only",
+			name:    "maintain liabilities to maintain liabilities records nothing",
+			level:   maintain,
+			changes: trustlineChanges(asset, maintain, maintain),
+		},
+		{
+			// Meta without the trustline: on protocol <= 2, AllowTrust on the
+			// source account itself succeeds and returns before loading anything,
+			// so nothing changed.
+			name:    "no trustline change records nothing",
 			level:   auth,
 			changes: noChanges,
-			wantSet: types.FlagBitAuthorized,
 		},
 		{
-			name:    "same trustor other asset is ignored",
+			// Only a different trustline changed, so nothing is recorded. Picking
+			// it up would record SET and CLEAR.
+			name:    "same trustor other asset records nothing",
 			level:   maintain,
 			changes: trustlineChanges(otherAsset, auth, maintain),
-			wantSet: types.FlagBitAuthorizedToMaintainLiabilities,
 		},
 		{
-			name:    "same asset other trustor is ignored",
+			name:    "same asset other trustor records nothing",
 			level:   maintain,
 			changes: trustlineChangesFor(otherTrustor, asset, auth, maintain),
-			wantSet: types.FlagBitAuthorizedToMaintainLiabilities,
 		},
 		{
-			name:      "deauthorize from authorized clears authorized",
+			name:      "authorized to unauthorized records clear only",
 			level:     0,
 			changes:   trustlineChanges(asset, auth, 0),
 			wantClear: types.FlagBitAuthorized,
 		},
 		{
-			name:      "deauthorize from authorized to maintain liabilities clears it",
+			name:      "maintain liabilities to unauthorized records clear only",
 			level:     0,
 			changes:   trustlineChanges(asset, maintain, 0),
 			wantClear: types.FlagBitAuthorizedToMaintainLiabilities,
 		},
 		{
-			name:      "deauthorize keeps clawback flag",
+			name:      "authorized to unauthorized keeps clawback flag",
 			level:     0,
 			changes:   trustlineChanges(asset, auth|clawback, clawback),
 			wantClear: types.FlagBitAuthorized,
 		},
 		{
-			name:    "deauthorize when already unauthorized records nothing",
+			name:    "unauthorized to unauthorized records nothing",
 			level:   0,
 			changes: trustlineChanges(asset, 0, 0),
 		},
 		{
-			// Fallback: without the trustline in the meta, the flags that were on
-			// are unknown, so both are shown as cleared.
-			name:      "deauthorize with no trustline change clears both",
-			level:     0,
-			changes:   noChanges,
-			wantClear: types.FlagBitAuthorized | types.FlagBitAuthorizedToMaintainLiabilities,
+			name:    "no trustline change on deauthorize records nothing",
+			level:   0,
+			changes: noChanges,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Expect exactly one SET row and one CLEAR row, each only when it has flags.
+			// Expect at most one SET row and one CLEAR row, each only when it has flags.
 			var want []authRow
 			if tc.wantSet != 0 {
 				want = append(want, authRow{reason: types.StateChangeReasonSet, flags: tc.wantSet})
